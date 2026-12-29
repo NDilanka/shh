@@ -53,12 +53,12 @@ def inspect_and_resize(screen):
     origin = Point(info.viewport.left, info.viewport.top)
     color, char, count = w.WORD(), w.WCHAR(), w.DWORD()
     assert kernel.ReadConsoleOutputCharacterW(output, ctypes.byref(char), 1, origin, ctypes.byref(count))
-    assert count.value == 1 and char.value == "R"
+    assert count.value == 1 and char.value == "R", (count.value, ord(char.value), origin.x, origin.y)
     assert kernel.ReadConsoleOutputAttribute(output, ctypes.byref(color), 1, origin, ctypes.byref(count))
-    assert count.value == 1 and color.value & 7 == 4
+    assert count.value == 1 and color.value & 7 == 4, (count.value, color.value)
     rect = info.viewport
     rect.bottom -= 2
-    assert rect.bottom > rect.top and kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect))
+    assert rect.bottom > rect.top and kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
 
 
 def run(exe, mode, expected):
@@ -81,7 +81,7 @@ def run(exe, mode, expected):
                 else:
                     keyboard(source, "\x03")
             assert proc.wait(timeout=10) == expected, (mode, proc.returncode)
-            assert state() == before, (mode, "mode or code page not restored")
+            assert state() == before, (mode, "mode or code page not restored", state(), before)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -91,8 +91,9 @@ def run(exe, mode, expected):
 if len(sys.argv) == 2:
     assert ctypes.sizeof(Event) == 20
     for case, code in [("normal", 0), ("cancel", 22), ("reset", 19)]:
-        subprocess.run([sys.executable, __file__, sys.argv[1], case, str(code)], timeout=25,
-                       creationflags=subprocess.CREATE_NEW_CONSOLE, check=True)
+        p = subprocess.run([sys.executable, __file__, sys.argv[1], case, str(code)], timeout=25,
+                           creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
+        assert p.returncode == 0, (case, p.stderr.decode(errors="replace"))
         print(case, "passed with original console modes and code pages")
     assert subprocess.run([sys.argv[1], "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
     print("Non-console input and output refused")
