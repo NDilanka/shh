@@ -1,0 +1,103 @@
+namespace files.git
+
+priv fn valid_alias(alias: str) -> bool {
+    if alias.is_empty() || alias.len() > 255 || !std.text.is_ascii_alnum(alias.byte(0)) { return false }
+    for i in 1..alias.len() {
+        let b = alias.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn remote(url: str) -> (str, str) fails { std.Malformed } {
+    if !url.starts_with("shh://") || url.len() > 8192 || url.contains("?") || url.contains("#") {
+        fail std.Malformed { at: 0 }
+    }
+    let slash = url.find_from("/", 6) catch { NotFound => fail std.Malformed { at: 0 } }
+    if slash <= 6 || slash > 261 || slash + 1 == url.len() { fail std.Malformed { at: 0 } }
+    let alias = url[6..slash]
+    if !valid_alias(alias) { fail std.Malformed { at: 6 } }
+    let path = ""
+    std.enc.push_percent_decode(mut path, url[slash..])?
+    if path.contains("\x00") || path.contains("\n") || path.contains("\r") { fail std.Malformed { at: 0 } }
+    (alias.clone(), move path)
+}
+
+priv fn line() -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    // CONNECT switches stdin directly to the pack protocol. Do not read ahead.
+    while b.len() < 128 {
+        let c: [u8; 1] = [0]
+        if std.os.Libc.read(0, mut c)? == 0 { fail std.Malformed { at: 0 } }
+        if c[0] == '\n' { return b.to_str()? }
+        b.push_byte(c[0])
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn serve(url: str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.os.Errno, std.Malformed } {
+    let (alias, path) = remote(url)?
+    if line()? != "capabilities" { fail std.Malformed { at: 0 } }
+    std.os.print("connect\n\n")?
+    let service = match line()? {
+        "connect git-upload-pack" => "git-upload-pack",
+        "connect git-receive-pack" => "git-receive-pack",
+        "" => return,
+        _ => fail std.Malformed { at: 0 },
+    }
+    std.os.print("\n")?
+    let .Some(bin) = std.sys.which("shh", .BinaryOnly) else { fail std.os.Errno { code: std.os.ENOENT } }
+    std.sys.exec_replace(bin, ["shh", alias, "--", service, path], std.sys.Env.snapshot())?
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        let args: Vec<str> = []
+        loop {
+            let .Some(raw_arg) = std.sys.Env.arg_bytes(args.len()) else { break }
+            if args.len() == 4 { return 255 }
+            let word = raw_arg.to_str() catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("shh: Git and sync operands must be valid UTF-8")
+                    return 255
+                }
+            }
+            args.push(move word)
+        }
+        let .Some(raw) = std.sys.Env.arg0_bytes() else { return 255 }
+        let name = raw.to_str() ?? ""
+        if name == "git-shh-push" || name.ends_with("/git-shh-push") {
+            return push(args) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("shh: cannot prepare Git push")
+                    255
+                }
+            }
+        }
+        if name == "shh-sync" || name.ends_with("/shh-sync") { return sync(args) }
+        if args.len() != 2 {
+            std.os.eprint("usage: git-remote-shh remote shh://alias/path\n") ?? ()
+            return 255
+        }
+        serve(args[1]) catch {
+            std.Malformed => {
+                std.os.eprint("git-remote-shh: invalid URL or unsupported request\n") ?? ()
+                return 255
+            },
+            std.os.Errno { code } => {
+                std.os.eprint("git-remote-shh: cannot start shh or exchange data (errno $code)\n") ?? ()
+                return 255
+            }
+        }
+        0
+    }
+}
+
+test "helper preserves a single literal path and refuses options and invalid encoding" {
+    let (alias, path) = remote("shh://my-box/private%20repo%27s.git")?
+    assert alias == "my-box"
+    assert path == "/private repo's.git"
+    for url in ["ssh://box/path", "shh://-o/x", "shh://box", "shh://user@box/x", "shh://box/x%00", "shh://box/x%xx"] {
+        assert (try remote(url)).is_err()
+    }
+}

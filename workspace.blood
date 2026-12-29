@@ -5,6 +5,7 @@ Workspace {
         "forward",
         "forward/local",
         "files",
+        "files/git",
         "files/local",
         "link",
         "link/quic",
