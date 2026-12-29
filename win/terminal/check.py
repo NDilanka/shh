@@ -21,6 +21,15 @@ class Screen(ctypes.Structure):
                 ("viewport", Rect), ("max_size", Point)]
 
 
+class Extended(ctypes.Structure):
+    _fields_ = [("length", w.ULONG), *Screen._fields_, ("popup", w.WORD),
+                ("fullscreen", w.BOOL), ("palette", w.DWORD * 16)]
+
+
+class Cursor(ctypes.Structure):
+    _fields_ = [("size", w.DWORD), ("visible", w.BOOL)]
+
+
 class Event(ctypes.Structure):
     _fields_ = [("type", w.WORD), ("down", w.BOOL), ("repeat", w.WORD),
                 ("key", w.WORD), ("scan", w.WORD), ("char", w.WCHAR), ("state", w.DWORD)]
@@ -57,7 +66,26 @@ def keyboard(file, text):
     assert count.value == len(events)
 
 
-def inspect_and_resize(screen):
+def main_snapshot(screen, seed=False):
+    output = handle(screen)
+    info, cursor, count = Screen(), Cursor(), w.DWORD()
+    assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(info))
+    origin = Point(info.viewport.left, info.viewport.top)
+    if seed:
+        for row, text in [(0, "Main screen"), (2, "Keep this line")]:
+            pos = Point(origin.x, origin.y + row)
+            assert kernel.WriteConsoleOutputCharacterW(output, text, len(text), pos, ctypes.byref(count))
+            assert count.value == len(text)
+        assert kernel.SetConsoleCursorPosition(output, Point(origin.x + 6, origin.y + 2))
+        assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(info))
+    assert kernel.GetConsoleCursorInfo(output, ctypes.byref(cursor))
+    chars = ctypes.create_unicode_buffer(3 * info.size.x)
+    assert kernel.ReadConsoleOutputCharacterW(output, chars, len(chars), origin, ctypes.byref(count))
+    assert count.value == len(chars) and chars[:11] == "Main screen"
+    return chars[:], info.cursor.x, info.cursor.y, bool(cursor.visible)
+
+
+def inspect_and_resize(screen, alternate=False):
     output = handle(screen)
     info = Screen()
     assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(info))
@@ -69,7 +97,15 @@ def inspect_and_resize(screen):
     assert count.value == 1 and color.value & 7 == 4, (count.value, color.value)
     rect = info.viewport
     rect.bottom -= 2
-    assert rect.bottom > rect.top and kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
+    if alternate:
+        # Alternate buffers are sized to their viewport. The extended setter
+        # resizes both and takes exclusive right/bottom coordinates.
+        extended = Extended(length=ctypes.sizeof(Extended))
+        assert kernel.GetConsoleScreenBufferInfoEx(output, ctypes.byref(extended))
+        extended.viewport = Rect(rect.left, rect.top, rect.right + 1, rect.bottom + 1)
+        assert kernel.SetConsoleScreenBufferInfoEx(output, ctypes.byref(extended)), kernel.GetLastError()
+    else:
+        assert kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
     assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(check))
     observed = check.viewport.bottom - check.viewport.top
@@ -84,19 +120,28 @@ def run(exe, mode, expected):
 
         before = state()
         assert before[0] & 4 and kernel.FlushConsoleInputBuffer(handle(source))
+        alternate = mode.startswith("alt-")
+        if alternate:
+            snapshot = main_snapshot(out, seed=True)
         proc = subprocess.Popen([exe, mode], stdin=source, stdout=out, stderr=subprocess.PIPE)
         try:
             if mode != "reset":
                 assert proc.stderr.readline().strip() == b"ready", proc.poll()
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
-                if mode == "normal":
+                if alternate:
+                    inspect_and_resize(out, alternate=True)
+                    keyboard(source, "\x03" if mode == "alt-cancel" else "a")
+                elif mode == "normal":
                     inspect_and_resize(out)
                     keyboard(source, "a\x03\u2713")
                 else:
                     keyboard(source, "\x03")
             assert proc.wait(timeout=10) == expected, (mode, proc.returncode)
             assert state() == before, (mode, "mode or code page not restored", state(), before)
+            if alternate:
+                restored = main_snapshot(out)
+                assert restored == snapshot, (mode, restored[1:], snapshot[1:])
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -105,11 +150,14 @@ def run(exe, mode, expected):
 
 if len(sys.argv) == 2:
     assert ctypes.sizeof(Event) == 20
-    for case, code in [("normal", 0), ("cancel", 22), ("reset", 19)]:
+    for case, code in [("normal", 0), ("cancel", 22), ("reset", 19),
+                       ("alt-normal", 0), ("alt-cancel", 22), ("alt-reset", 19)]:
         p = subprocess.run([sys.executable, __file__, sys.argv[1], case, str(code)], timeout=25,
                            creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
         assert p.returncode == 0, (case, p.stderr.decode(errors="replace"))
         print(case, "passed with original console modes and code pages")
+        if case.startswith("alt-"):
+            print("Alternate draw and two-row resize preserved main text and cursor")
     assert subprocess.run([sys.argv[1], "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
     print("Non-console input and output refused")
 else:

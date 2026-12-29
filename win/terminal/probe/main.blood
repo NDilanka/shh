@@ -5,7 +5,27 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     fails { std.sys.IoError } {
     let (a, b) = link.pair()?
     defer a.close()
-    if mode == "reset" {
+    let alternate = mode.starts_with("alt-")
+    if alternate {
+        // Host.open_options has already selected the alternate screen.
+        if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { b.close(); return 17 }
+        let initial = c.size()
+        std.sys.Stdio.eprintln("ready")
+        let keys = std.bytes.Bytes.new()
+        for _ in 0..240 {
+            let ready = c.poll(a.borrow(), 5, 80)
+            if ready < 0 { b.close(); return 20 }
+            if ready & 4 != 0 { let _ = c.read(mut keys) }
+            if c.size() == initial - (2u64 << 16) && !keys.is_empty() { break }
+        }
+        if c.size() != initial - (2u64 << 16) { b.close(); return 29 }
+        if mode == "alt-cancel" {
+            b.close()
+            return if keys.view_of().eq(b"\x03") { 22 } else { 23 }
+        }
+        if !keys.view_of().eq(b"a") { b.close(); return 24 }
+    }
+    if mode == "reset" || mode == "alt-reset" {
         b.reset()
         if c.poll(a.borrow(), 1, 2000) != 1 { return 11 }
         let data = std.bytes.Bytes.new()
@@ -25,6 +45,7 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     if !got.view_of().eq(payload) { return 15 }
     a.finish()?
     if winconsole.socket_poll(b.borrow(), 1, 2000) != 1 || b.read(mut got, 1)? != 0 { return 16 }
+    if alternate { return 0 }
     // Like a fresh shell picture, leave the host's alternate buffer before
     // resizing the main console viewport.
     if !c.write(b"\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
