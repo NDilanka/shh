@@ -63,6 +63,10 @@ priv fn frame(mut s: Stream) -> std.bytes.Bytes needs { std.sys.Net } fails { st
 
 /// Send a v1 opener. Only send payload after reply returns Accept.
 pub fn Stream.open(mut s: Stream, kind: str, params: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    put_frame(mut s, opener(kind, params)?)?
+}
+
+pub fn opener(kind: str, params: [u8]) -> Vec<u8> fails { std.sys.IoError } {
     if kind.len() > 64 || params.len() > CHUNK { fail invalid() }
     let e = cbor.Encoder.new()
     e.map(3)
@@ -72,10 +76,13 @@ pub fn Stream.open(mut s: Stream, kind: str, params: [u8]) needs { std.sys.Net }
     e.text(kind)
     e.text("params")
     e.bytes(params)
-    put_frame(mut s, e.finish())?
+    let data = e.finish()
+    if data.len() > CHUNK { fail invalid() }
+    move data
 }
 
-priv fn parse(data: [u8]) -> Option<(str, Vec<u8>)> fails { cbor.Error } {
+pub fn parse_opener(data: [u8]) -> Option<(str, Vec<u8>)> fails { cbor.Error } {
+    if data.len() > CHUNK { return .None }
     let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
     if d.map(data)? != .Some(3) || d.text(data)? != "v" || d.u64(data)? != 1
         || d.text(data)? != "kind" { return .None }
@@ -90,7 +97,7 @@ priv fn parse(data: [u8]) -> Option<(str, Vec<u8>)> fails { cbor.Error } {
 /// Check the operation and resource scope before accepting, and again before effects.
 pub fn Stream.request(mut s: Stream, principal: Principal) -> Request needs { std.sys.Net } fails { std.sys.IoError } {
     let data = frame(mut s)?
-    let .Some((kind, params)) = (parse(data.view_of()) ?? .None) else {
+    let .Some((kind, params)) = (parse_opener(data.view_of()) ?? .None) else {
         s.refuse(400, "invalid opener")?
         fail invalid()
     }

@@ -1,0 +1,40 @@
+namespace trial
+
+priv fn command(p: std.sync.Channel<link.Stream>) needs { std.sys.Net, std.sys.Process, forward.Posix }
+    fails { std.sys.IoError, std.sync.ChannelClosed, forward.Error } {
+    let stream = p.recv()?
+    defer stream.close()
+    let principal = link.Principal { device: "fixture", generation: 1, rights: ["exec"] }
+    let request = stream.request(principal)?
+    forward.serve(mut stream, request, "/bin/sh")?
+}
+
+priv fn execute(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Process, forward.Posix,
+        std.sys.Stdio, handshake.OpenSSL, quic.Native, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let left = std.sync.Channel.new<link.Stream>(1)
+    defer left.close_drain { move extra => extra.close() }
+    let right = std.sync.Channel.new<link.Stream>(1)
+    defer right.close_drain { move extra => extra.close() }
+    let handler = std.sync.Channel.new<link.Stream>(1)
+    defer handler.close_drain { move extra => extra.close() }
+    let stream = start(left, right, handler)?
+    scope {
+        let wire = fork { let status: Option<()> = try run(left, right); status.is_some() }
+        let worker = fork { let status: Option<()> = try command(handler); status.is_some() }
+        let result: Option<forward.Exit> = try forward.client(mut stream, args, false, -1, 1, 2)
+        stream.close()
+        let connected = wire.join_ok()
+        let completed = worker.join_ok()
+        if connected && completed && result is .Some(exit) { return exit.status() }
+        std.sys.Stdio.eprintln("encrypted command fixture: result unknown (wire=$connected, worker=$completed, result=${result.is_some()})")
+        255
+    }
+}
+
+test "authenticated exec round trip preserves parameters and exit code" {
+    provide { std.sys.Host, forward.Posix, handshake.OpenSSL, quic.Native, std.tasks.PoolTasks } {
+        assert execute(["/bin/sh", "-c", "test \"$$1\" = 'two words' && exit 42", "fixture", "two words"])? == 42
+    }
+}
