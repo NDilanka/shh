@@ -1,0 +1,204 @@
+namespace term
+
+@derive(Copy, Eq)
+pub enum Mode { Create, Attach, View, History }
+
+@derive(Copy)
+priv enum Outcome { Exit(u8), Reconnect, Failed }
+
+pub struct Client {
+    priv mode: Mode
+    priv session: str
+    priv tty: i32
+    priv lease: Vec<u8> = []
+    priv acknowledged: u64 = 0
+    priv sent: u64 = 0
+    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Client.start(mode: Mode, session: str) -> Client needs { Tty } fails { std.sys.IoError } {
+    if (mode == .Create && !session.is_empty()) || (mode != .Create && !valid_id(session)) { fail std.sys.io(.Invalid, "terminal session") }
+    let tty = if mode == .History { 1 } else { Tty.raw(RESET) }
+    if tty < 0 { fail std.sys.io(.Invalid, "a local terminal is required") }
+    Client { mode, session: session.clone(), tty }
+}
+
+pub fn Client.close(move c: Client) needs { Sys, Tty, std.sys.Stdio } {
+    if c.mode != .History {
+        let _ = Tty.restore()
+        let _ = Sys.close(c.tty)
+    }
+    if !c.typed.is_empty() {
+        std.sys.Stdio.eprintln("shh: last input unknown; check the session before typing again")
+    }
+    c.typed.zeroize()
+}
+
+priv fn params(c: Client, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_byte(c.session.len().to_u8())
+    out.push_str(c.session)
+    match c.mode {
+        .History => notice(mut out, HISTORY, 0),
+        .View => notice(mut out, VIEW, 0),
+        .Attach | .Create => if c.lease.is_empty() {
+            notice(mut out, SIZE, size)
+        } else {
+            frame(mut out, RESUME, size, c.lease)
+        },
+    }
+    move out
+}
+
+priv struct Pump {
+    priv size: u64
+    priv ready: bool = false
+    priv shown: bool = false
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv paint: Option<u64> = .None
+    priv cursor: u64 = 0
+}
+
+priv fn accept_offset(mut c: Client, offset: u64) -> bool {
+    if offset < c.acknowledged || offset > c.sent { return false }
+    c.typed.consume(offset - c.acknowledged)
+    c.acknowledged = offset
+    true
+}
+
+priv fn process(mut c: Client, mut p: Pump) -> Option<Outcome> needs { std.sys.Stdio } {
+    while p.incoming.len() >= HEADER && p.output.is_empty() {
+        let h = header(p.incoming.view_of())
+        if h.length > MAX_PICTURE { return .Some(.Failed) }
+        let end = HEADER + h.length
+        if p.incoming.len() < end { break }
+        let data = p.incoming.view_of()[HEADER..end]
+        if h.kind == READY && !p.ready && c.mode != .History {
+            if c.mode != .View {
+                if h.length <= LEASE || h.length > LEASE + 255 { return .Some(.Failed) }
+                let session = std.text.from_utf8_slice(data[LEASE..]) catch {
+                    std.Malformed { .. } => return .Some(.Failed),
+                }
+                if !valid_id(session) { return .Some(.Failed) }
+                if c.session.is_empty() {
+                    c.session = session.clone()
+                    std.sys.Stdio.eprintln("shh: terminal $session; detached jobs keep running\r")
+                }
+                if c.session != session { return .Some(.Failed) }
+                if c.lease.is_empty() {
+                    c.lease = data[0..LEASE].to_vec()
+                } else if !data[0..LEASE].eq(c.lease) || !accept_offset(mut c, h.number) {
+                    return .Some(.Failed)
+                }
+                c.acknowledged = h.number
+                c.sent = h.number
+                notice(mut p.outgoing, CONFIRMED, c.acknowledged)
+            }
+            p.ready = true
+        } else if h.kind == UNKNOWN && p.ready && h.length == 0 {
+            std.sys.Stdio.eprintln("shh: the previous writer's last input was unconfirmed; check before repeating it\r")
+        } else if h.kind == APPLIED && p.ready && h.length == 0 && accept_offset(mut c, h.number) {
+            notice(mut p.outgoing, CONFIRMED, c.acknowledged)
+        } else if h.kind == PICTURE && p.ready {
+            p.output.push_bytes(data)
+            p.cursor = h.number
+            p.paint = .Some(h.number)
+        } else if h.kind == OUTPUT && (p.shown || c.mode == .History) {
+            if h.length == 0 || h.length > CHUNK || h.number < h.length || h.number - h.length != p.cursor {
+                return .Some(.Failed)
+            }
+            p.cursor = h.number
+            p.output.push_bytes(data)
+            if c.mode != .History { p.paint = .Some(h.number) }
+        } else if h.kind == GAP && c.mode == .History && h.length == 0 && h.number >= p.cursor {
+            std.sys.Stdio.eprintln("shh: scrollback gap, missing bytes ${p.cursor}..${h.number}")
+            p.cursor = h.number
+        } else if h.kind == FINISHED && h.length == 0 && h.number <= 255 && (p.shown || c.mode == .History) {
+            return .Some(.Exit(h.number.to_u8()))
+        } else {
+            return .Some(.Failed)
+        }
+        p.incoming.consume(end)
+    }
+    .None
+}
+
+priv fn queue_input(mut c: Client, mut p: Pump) {
+    let at = c.sent - c.acknowledged
+    if at < c.typed.len() && p.outgoing.len() < CHUNK {
+        let n = std.num.min(c.typed.len() - at, MAX_INPUT)
+        frame(mut p.outgoing, INPUT, c.sent, c.typed.view_of()[at..at + n])
+        c.sent += n
+    }
+}
+
+priv fn pump(mut c: Client, mut stream: link.Stream, size: u64) -> Outcome needs { Sys, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Pump { size }
+    let writer = c.mode == .Create || c.mode == .Attach
+    stream.set_nonblocking(true)?
+    while true {
+        if process(mut c, mut p) is .Some(result) { return result }
+        if p.output.is_empty() && p.paint is .Some(cursor) {
+            notice(mut p.outgoing, PAINTED, cursor)
+            p.paint = .None
+            p.shown = true
+        }
+        if writer && p.shown {
+            let current = Sys.size(c.tty)
+            if current != p.size && valid_size(current) && p.outgoing.len() < CHUNK {
+                notice(mut p.outgoing, SIZE, current)
+                p.size = current
+            }
+            queue_input(mut c, mut p)
+        }
+        let interests: u32 = 0
+        if p.output.is_empty() && p.outgoing.len() < CHUNK { interests |= 1 }
+        if stream.pending() || !p.outgoing.is_empty() { interests |= 2 }
+        if c.mode == .View || (writer && p.shown && c.typed.len() < 65536) { interests |= 4 }
+        if !p.output.is_empty() { interests |= 8 }
+        let poll = Sys.poll([stream.borrow().raw_fd(), c.tty], interests, 80)
+        if poll < 0 { return .Failed }
+        if (poll & 4) != 0 && c.mode == .View {
+            let keys = std.bytes.Bytes.new()
+            if receive(c.tty, mut keys) <= 0 { return .Failed }
+            for k in keys.view_of() { if k == 3 { return .Exit(0) } }
+        } else if (poll & 4) != 0 && writer {
+            let got = receive(c.tty, mut c.typed)
+            if got == 0 || got == -1 { return .Failed }
+        }
+        if (poll & 8) != 0 && !flush(c.tty, mut p.output) { return .Failed }
+        if (poll & 2) != 0 { push(mut stream, mut p.outgoing)? }
+        if (poll & 1) != 0 && (interests & 1) != 0 && !pull(mut stream, mut p.incoming)? { return .Reconnect }
+    }
+    .Failed
+}
+
+/// Send this opener and wait for acceptance before calling run.
+pub fn Client.opener(c: Client) -> (str, Vec<u8>) needs { Sys } {
+    let kind = if c.mode == .Create && c.session.is_empty() { "terminal" } else { "attach" }
+    (kind, params(c, Sys.size(c.tty)).into_vec())
+}
+
+pub fn Client.session(c: Client) -> str { c.session.clone() }
+
+pub fn create_params(rows: u16, cols: u16) -> Vec<u8> {
+    let c = Client { mode: .Create, tty: -1, session: "" }
+    params(c, (rows.to_u64() << 16) | cols.to_u64()).into_vec()
+}
+
+/// The caller retains the client and authenticates a fresh stream on Resume.
+/// A lost create reply never starts a second job.
+pub fn run(mut client: Client, mut stream: link.Stream) -> link.Continuation needs { Sys, std.sys.Net, std.sys.Stdio } {
+    let outcome = pump(mut client, mut stream, Sys.size(client.tty)) ?? .Reconnect
+    match outcome {
+        .Exit(status) => if (try finish(mut stream, true)).is_ok() { .Done { status } } else { .Unknown },
+        .Reconnect if !client.lease.is_empty() => {
+            let (kind, params) = client.opener()
+            .Resume { kind: move kind, params: move params }
+        },
+        .Reconnect | .Failed => .Unknown,
+    }
+}

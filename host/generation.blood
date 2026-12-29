@@ -97,11 +97,3 @@ priv fn latest() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malfor
     if n > 1 { return evidence(tree_path(dir, n)?)? }
     evidence("work")?
 }
-
-priv fn integrate(files: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.os.Libc }
-    fails { std.sys.IoError, std.Malformed, std.os.Errno, Unavailable } {
-    let dir = workspace()?
-    let dest = stage_tree(dir, "output")?
-    if !unchanged(files)? { return false }
-    publish(dir, 1, dest)?
-}

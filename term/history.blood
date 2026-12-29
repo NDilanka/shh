@@ -1,0 +1,57 @@
+namespace term
+
+// The VT viewport is not a transcript. Keep PTY bytes independently, even
+// while detached or skipping intermediate paints on a congested stream.
+priv const RETENTION: u64 = 128 * 1024 * 1024
+priv struct Transcript {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv end: u64 = 0
+    priv capacity: u64 = RETENTION
+}
+
+priv fn retain(mut log: Transcript, data: [u8]) {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let start = log.end % log.capacity
+        let n = std.num.min(log.capacity - start, data.len() - pos)
+        if log.bytes.len() < log.capacity {
+            log.bytes.push_bytes(data[pos..pos + n])
+        } else {
+            log.bytes.copy_from_slice(start, data, pos, n)
+        }
+        log.end += n
+        pos += n
+    }
+}
+
+priv fn replay(log: Transcript, mut cursor: u64, until: u64, mut out: std.bytes.Bytes) {
+    let first = log.end - log.bytes.len()
+    if cursor < first {
+        cursor = std.num.min(first, until)
+        notice(mut out, GAP, cursor)
+    }
+    if cursor < until {
+        let start = cursor % log.capacity
+        let n = std.num.min(CHUNK, std.num.min(log.capacity - start, until - cursor))
+        cursor += n
+        frame(mut out, OUTPUT, cursor, log.bytes.view_of()[start..start + n])
+    }
+}
+
+test "wrapped history announces exactly where the retained bytes start" {
+    let log = Transcript { capacity: 7 }
+    retain(mut log, "1234")
+    retain(mut log, "567890")
+    let cursor: u64 = 0
+    let out = std.bytes.Bytes.new()
+    replay(log, mut cursor, log.end, mut out)
+    assert header(out.view_of()).kind == GAP
+    assert header(out.view_of()).number == 3
+    assert cursor == 7
+    assert out.view_of()[26] == 52
+    out.clear()
+    replay(log, mut cursor, log.end, mut out)
+    assert cursor == 10
+    assert out.view_of()[13] == 56
+    assert out.view_of()[15] == 48
+}

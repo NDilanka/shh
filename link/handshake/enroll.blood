@@ -1,0 +1,212 @@
+namespace handshake
+
+@derive(std.Json)
+pub struct Machine {
+    pub seed: Vec<u8>
+    pub der: Vec<u8>
+}
+
+@derive(std.Json)
+pub struct Grant {
+    pub label: str = ""
+    pub rights: Vec<str> = []
+    pub read_root: str = ""
+    pub write_root: str = ""
+    pub target: str = ""
+}
+
+@derive(std.Json)
+pub struct Device {
+    pub id: str
+    pub grant: Grant
+    pub generation: u64
+    pub last_used: i64
+    pub revoked: bool
+    pub pending: bool
+}
+
+pub fn Device.principal(d: Device) -> link.Principal {
+    link.Principal {
+        device: d.id.clone(), generation: d.generation,
+        rights: if d.revoked { [] } else { d.grant.rights.clone() },
+    }
+}
+
+@derive(std.Json)
+priv struct Offer {
+    priv hash: str
+    priv grant: Grant
+    priv issued: i64
+}
+
+@derive(std.Json)
+priv struct Registry {
+    priv machine: Machine
+    priv host: str
+    priv port: u16
+    priv devices: Vec<Device>
+    priv offers: Vec<Offer>
+}
+
+priv fn registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(data) = read_record<Registry>("$root/host.json")? else { fail .Refused }
+    move data
+}
+
+pub fn start(root: str, host: str, port: u16) -> Machine needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let _ = private_address(host, port)?
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let saved = read_record<Registry>("$root/host.json")?
+    let state: Registry = match move saved {
+        .Some(prior) => move prior,
+        .None => {
+            let seed = random_key()?
+            let der = leaf(seed)?
+            let machine = Machine { seed: seed.into_vec(), der: der.into_vec() }
+            Registry { machine, host: "", port: 0, devices: [], offers: [] }
+        },
+    }
+    state.host = host.clone()
+    state.port = port
+    state.offers.clear()
+    persist("$root/host.json", state)?
+    state.machine.clone()
+}
+
+pub fn set_port(root: str, port: u16) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    if port == 0 { fail .Refused }
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let state = registry(root)?
+    if state.port != 0 { fail .Refused }
+    state.port = port
+    persist("$root/host.json", state)?
+}
+
+priv fn check_grant(g: Grant) fails { Error } {
+    if g.label.len() > 128 || g.rights.len() > 24 || g.target.len() > 4096 ||
+        g.read_root.len() > 4096 || g.write_root.len() > 4096 { fail .Refused }
+    for c in g.label.chars() { if c < 32 || c >= 127 { fail .Refused } }
+    for right in g.rights {
+        match right {
+            "exec" | "terminal" | "attach.read" | "attach.write" | "review" | "decide" => (),
+            "file.read" => if !g.read_root.starts_with("/") || g.read_root.contains("\0") { fail .Refused },
+            "file.write" => if !g.write_root.starts_with("/") || g.write_root.contains("\0") { fail .Refused },
+            "forward.local" | "forward.reverse" | "forward.dynamic" | "forward.unix" | "jump" =>
+                if g.target.is_empty() || g.target.contains("\0") { fail .Refused },
+            _ => fail .Refused,
+        }
+    }
+}
+
+priv fn usable(o: Offer, now: i64) -> bool { now >= o.issued && now - o.issued < 300 }
+
+pub fn invite(root: str, grant: Grant) -> str needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
+    check_grant(grant)?
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let data = registry(root)?
+    if data.port == 0 { fail .Refused }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let current = data.offers.filter { o => usable(o, now) }
+    if current.len() >= 128 { fail .Refused }
+    let secret = random_key()?
+    current.push(Offer { hash: std.enc.hex_str(digest(secret)?), grant: grant.clone(), issued: now })
+    data.offers = move current
+    let e = cbor.Encoder.new()
+    e.array(5)
+    e.u64(1)
+    e.text(data.host)
+    e.u64(data.port.to_u64())
+    e.bytes(data.machine.der)
+    e.bytes(secret)
+    let text = std.enc.base64_str(e.finish(), .UrlNoPad)
+    persist("$root/host.json", data)?
+    "shh1:$text"
+}
+
+/// Sign-in and enrollment are different operations. None is a committed
+/// enrollment, never an authenticated work session.
+pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
+    needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let data = registry(root)?
+    if !credentials.machine.eq(data.machine.der) || credentials.key.len() != 32 { fail .Refused }
+    let id = std.enc.hex_str(digest(credentials.key)?)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    for i in 0..data.devices.len() {
+        if data.devices[i].id == id {
+            if data.devices[i].revoked || !credentials.invite.is_empty() { fail .Refused }
+            data.devices[i].last_used = now
+            persist("$root/host.json", data)?
+            return .Some(data.devices[i].clone())
+        }
+    }
+    if credentials.invite.len() != 32 { fail .Refused }
+    let hash = std.enc.hex_str(digest(credentials.invite)?)
+    for i in 0..data.offers.len() {
+        if usable(data.offers[i], now) && data.offers[i].hash == hash {
+            let offer = data.offers.remove(i) ?? { fail Error.Refused }
+            let generation = data.devices.len() + 1
+            data.devices.push(Device {
+                id: id.clone(), grant: offer.grant.clone(), generation,
+                last_used: now, revoked: false, pending: false,
+            })
+            // Consumption and membership are one synced replacement under
+            // the same lock, with no acceptance before the directory flush.
+            persist("$root/host.json", data)?
+            return .None
+        }
+    }
+    fail .Refused
+}
+
+pub fn devices(root: str) -> Vec<Device> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let data = registry(root)?
+    data.devices.clone()
+}
+
+pub fn current(root: str, principal: link.Principal) -> Device needs { std.os.Libc } fails { Error, std.os.Errno } {
+    for d in devices(root)? {
+        if d.id == principal.device && d.generation == principal.generation && !d.revoked {
+            return d.clone()
+        }
+    }
+    fail .Refused
+}
+
+pub fn remove(root: str, id: str) -> link.Revocation needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let data = registry(root)?
+    for i in 0..data.devices.len() {
+        if data.devices[i].id == id {
+            if !data.devices[i].revoked {
+                data.devices[i].revoked = true
+                data.devices[i].pending = true
+                data.offers.clear()
+                persist("$root/host.json", data)?
+            }
+            return link.Revocation { device: id.clone(), generation: data.devices[i].generation }
+        }
+    }
+    fail .Refused
+}
+
+pub fn completed(root: str, removal: link.Revocation) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = locked(root)?
+    defer std.os.close_quiet(move lock)
+    let data = registry(root)?
+    for i in 0..data.devices.len() {
+        if data.devices[i].id == removal.device && data.devices[i].generation == removal.generation && data.devices[i].revoked {
+            data.devices[i].pending = false
+            persist("$root/host.json", data)?
+            return
+        }
+    }
+    fail .Refused
+}

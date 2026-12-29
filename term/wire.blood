@@ -1,0 +1,70 @@
+namespace term
+
+priv const HEADER: u64 = 13
+priv const MAX_PICTURE: u64 = 4_194_304
+priv const MAX_INPUT: u64 = 4096
+priv const CHUNK: u64 = 8192
+
+priv const SIZE: u8 = 1
+priv const INPUT: u8 = 2
+priv const PAINTED: u8 = 3
+priv const CONFIRMED: u8 = 4
+priv const HISTORY: u8 = 5
+priv const RESUME: u8 = 6
+priv const VIEW: u8 = 7
+priv const END: u8 = 8
+priv const PRINCIPAL: u8 = 9
+priv const LEASE: u64 = 16
+
+priv const READY: u8 = 16
+priv const PICTURE: u8 = 17
+priv const OUTPUT: u8 = 18
+priv const APPLIED: u8 = 19
+priv const FINISHED: u8 = 20
+priv const GAP: u8 = 21
+priv const UNKNOWN: u8 = 22
+priv const REPLACED: u8 = 23
+
+@derive(Copy)
+priv struct Header {
+    priv kind: u8
+    priv number: u64
+    priv length: u64
+}
+
+priv fn header(data: [u8]) -> Header {
+    Header {
+        kind: data[0],
+        number: std.bytes.load_u64_be(data, 1),
+        length: std.bytes.load_u32_be(data, 9).to_u64(),
+    }
+}
+
+priv fn frame(mut out: std.bytes.Bytes, kind: u8, number: u64, data: [u8]) {
+    out.push_byte(kind)
+    out.push_u64_be(number)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn notice(mut out: std.bytes.Bytes, kind: u8, number: u64) {
+    frame(mut out, kind, number, [])
+}
+
+priv fn valid_size(size: u64) -> bool {
+    let rows = size >> 16
+    let cols = size & 65535
+    rows > 0 && rows <= 256 && cols > 0 && cols <= 512
+}
+
+test "wire offsets are big endian and lengths describe only the body" {
+    let out = std.bytes.Bytes.new()
+    frame(mut out, INPUT, 257, "x\x00")
+    let h = header(out.view_of())
+    assert h.number == 257
+    assert h.kind == INPUT
+    assert h.length == 2
+    assert out.view_of()[8] == 1
+    assert out.view_of()[7] == 1
+    assert out.len() == 15
+}

@@ -1,0 +1,64 @@
+namespace term
+
+// Reset both input reporting and cursor state before redrawing. CAN also
+// cancels any unfinished escape that reached this device before a repaint.
+priv const RESET: str = "\x18\x1b[?2026l\x1b[?1049l\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[!p\x1b[0m\x1b[?25h\x1b[0 q"
+priv const CLEAR: str = "\x1b[H\x1b[2J"
+
+priv fn picture(mut t: vt.Terminal) -> str {
+    let out = RESET.clone()
+    out.push(CLEAR)
+    if t.is_alt_screen() {
+        // Restoring only the alternate screen loses the shell when vim exits.
+        t.modes.screen = .Primary
+        out.push(t.format_vt(0))
+        t.modes.screen = .Alternate
+        out.push("\x1b[?1049h")
+        out.push(CLEAR)
+    }
+    out.push(t.format_vt(0))
+    let m = t.modes
+    if m.app_cursor { out.push("\x1b[?1h") }
+    if m.app_keypad { out.push("\x1b=") }
+    if m.bracketed_paste { out.push("\x1b[?2004h") }
+    if m.focus_events { out.push("\x1b[?1004h") }
+    if m.reverse_video { out.push("\x1b[?5h") }
+    if m.insert_mode { out.push("\x1b[4h") }
+    if m.newline_mode { out.push("\x1b[20h") }
+    out.push(match m.mouse_tracking {
+        .None => "",
+        .X10 => "\x1b[?9h",
+        .Normal => "\x1b[?1000h",
+        .Button => "\x1b[?1002h",
+        .Any => "\x1b[?1003h",
+    })
+    out.push(match m.mouse_encoding {
+        .X10 => "",
+        .Utf8 => "\x1b[?1005h",
+        .Sgr => "\x1b[?1006h",
+        .Urxvt => "\x1b[?1015h",
+        .SgrPixel => "\x1b[?1016h",
+    })
+    out
+}
+
+priv fn at_boundary(t: vt.Terminal) -> bool {
+    t.parser.state is .Ground && t.parser.utf8_need == 0
+}
+
+test "a full screen attachment restores both buffers and input modes" {
+    let original = vt.Terminal.new(10, 50)
+    original.feed_str("shell>\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?1h\x1b[31mhello 界")
+    let fresh = vt.Terminal.new(10, 50)
+    fresh.feed_str(picture(mut original))
+    assert fresh.is_alt_screen()
+    assert fresh.row_text(0) == original.row_text(0)
+    assert fresh.cursor().col == original.cursor().col
+    assert fresh.style_at(0, 0) == original.style_at(0, 0)
+    assert fresh.modes.bracketed_paste
+    assert fresh.modes.app_cursor
+    assert fresh.modes.mouse_tracking is .Button
+    assert fresh.modes.mouse_encoding is .Sgr
+    fresh.feed_str("\x1b[?1049l")
+    assert fresh.row_text(0).starts_with("shell>")
+}

@@ -1,0 +1,65 @@
+namespace term
+
+test "only current grantees can observe or take over an existing session" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let worker = link.Worker { id: "job", owner: "owner", generation: 1, socket: "unused", kind: "terminal" }
+        let a = link.Access { worker, share: .Read, grantee: "guest", generation: 3 }
+        let p = link.Principal { device: "guest", generation: 3, rights: ["attach.read", "attach.write", "terminal"] }
+        let c = Client { mode: .Attach, session: "job", tty: -1 }
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        client.open("attach", params(c, 24 * 65536 + 80).view_of())?
+        let r = host.request(p)?
+        assert worker_id(r) == .Some("job")
+        assert !allowed(a, r)
+        a.share = .Write
+        assert allowed(a, r)
+        a.generation = 4
+        assert !allowed(a, r)
+        a.generation = 3
+        a.share = .Read
+        c.mode = .View
+        r.params = params(c, 0).into_vec()
+        assert allowed(a, r)
+        a.share = .None
+        assert !allowed(a, r)
+        a.share = .Read
+        r.params.push(0)
+        assert !allowed(a, r)
+        c.session = "elsewhere"
+        r.params = params(c, 0).into_vec()
+        assert !allowed(a, r)
+    }
+}
+
+test "partial PTY receipt keeps only bytes the worker did not accept" {
+    let c = Client { mode: .Attach, session: "job", tty: -1 }
+    c.acknowledged = 10
+    c.sent = 16
+    c.typed.push_str("abcdef")
+    assert !accept_offset(mut c, 9)
+    assert !accept_offset(mut c, 17)
+    assert accept_offset(mut c, 13)
+    assert c.typed.view_of().eq(b"def")
+    assert accept_offset(mut c, 13)
+    assert c.typed.view_of().eq(b"def")
+    assert accept_offset(mut c, 16)
+    assert c.typed.is_empty()
+}
+
+test "a slow display coalesces frames rather than enqueuing the transcript" {
+    let d = Device { opened: true, redraw: false }
+    let s = Session { leader: 1, limit: 0 }
+    for _ in 0..5000 { retain(mut s.history, b"example\r\n") }
+    s.screen.feed_str("last line")
+    assert next_output(mut d, mut s)
+    assert header(d.reply.view_of()).kind == PICTURE
+    assert d.reply.len() < 500
+    assert d.sent == s.history.end
+    d.reply.clear()
+    retain(mut s.history, b"more")
+    assert next_output(mut d, mut s)
+    assert d.reply.is_empty()
+    assert s.history.bytes.len() == 45004
+}

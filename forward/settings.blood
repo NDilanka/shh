@@ -1,0 +1,88 @@
+namespace forward
+
+pub struct Suggestion {
+    pub alias: str
+    pub hostname: str
+    pub user: str = ""
+    pub port: u16 = 0
+    pub jump: str = ""
+}
+
+priv fn assign(mut s: Suggestion, key: str, value: str) fails { Error } {
+    if !simple_name(value) { fail .InvalidCommand }
+    match key {
+        "hostname" => s.hostname = value.clone(),
+        "user" => s.user = value.clone(),
+        "port" => {
+            s.port = port_number(value)?
+            if s.port == 0 { fail .InvalidCommand }
+        }
+        "proxyjump" => {
+            if value == s.alias || std.text.ascii_lower_str(value) == "none" { fail .InvalidCommand }
+            s.jump = value.clone()
+        }
+        _ => fail .InvalidCommand,
+    }
+}
+
+/// Read a conservative literal subset. Unknown routing or matching rules
+/// invalidate the entire suggestion set instead of selecting the wrong peer.
+pub fn suggestions(config: str) -> Vec<Suggestion> fails { Error } {
+    if config.len() > 262144 || config.contains("\0") { fail .InvalidCommand }
+    let rows: Vec<Suggestion> = []
+    let start: u64 = 0
+    let fields: Vec<str> = []
+    let names: Vec<str> = []
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.contains("\\") || line.contains("\"") || line.contains("'") { fail .InvalidCommand }
+        let clean = line.replace("\t", " ").replace("=", " ")
+        let parts: Vec<str> = []
+        for word in clean.split(" ") {
+            if word.starts_with("#") { break }
+            if !word.is_empty() { parts.push(word.clone()) }
+        }
+        if parts.len() < 2 { fail .InvalidCommand }
+        let key = std.text.ascii_lower_str(parts[0])
+        if key == "host" {
+            start = rows.len()
+            fields.clear()
+            for i in 1..parts.len() {
+                let name = std.text.ascii_lower_str(parts[i])
+                if !simple_name(name) || names.len() >= 1024 || names.contains(name) { fail .InvalidCommand }
+                names.push(move name)
+                rows.push(Suggestion { alias: parts[i].clone(), hostname: parts[i].clone() })
+            }
+            continue
+        }
+        if key == "identityfile" || key == "identitiesonly" || key == "addkeystoagent" { continue }
+        if rows.is_empty() || parts.len() != 2 || fields.contains(key) { fail .InvalidCommand }
+        fields.push(key.clone())
+        for i in start..rows.len() { assign(mut rows[i], key, parts[1])? }
+    }
+    rows
+}
+
+/// Only for an explicit import action. No include expansion, key reads or writes.
+pub fn import_ssh() -> Vec<Suggestion> needs { Posix, std.sys.Env } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") || home.contains("\0") { fail .Io }
+    let fd = Posix.config(std.bytes.of_str("$home\0"))
+    if fd < 0 { fail .Io }
+    defer close_fd(mut fd)
+    let data = Vec.filled<u8>(262145, 0)
+    let used: u64 = 0
+    while used < data.len() {
+        let n = Posix.read(fd, mut data.items.slice_mut(used, 262145)) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail .Io
+            }
+        }
+        if n == 0 { break }
+        used += n.to_u64()
+    }
+    let text = std.text.from_utf8_slice(data.view_of()[0..used]) catch { std.Malformed { .. } => fail .InvalidCommand }
+    suggestions(text)?
+}

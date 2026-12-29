@@ -1,0 +1,88 @@
+namespace files.git
+
+priv fn command(words: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command("git")
+    for option in ["-c", "protocol.allow=never", "-c", "protocol.shh.allow=always"] {
+        std.sys.arg(mut c, option)
+    }
+    for word in words { std.sys.arg(mut c, word) }
+    c.stderr = .Inherit
+    c
+}
+
+priv fn oid(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn observe(url: str, branch: str, expected: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let query = command(["ls-remote", "--refs", "--exit-code", "--", url.clone(), branch.clone()])
+    let out = std.sys.run_bytes(query, 8192) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("shh: remote state unknown")
+            return 255
+        }
+    }
+    if out.status is .Code { code: 0 } && !out.truncated {
+        let line = out.stdout.to_str() ?? ""
+        if line == "$expected\t$branch\n" {
+            std.sys.Stdio.eprintln("shh: remote $branch now points to $expected")
+            return 0
+        }
+        let fields = line.split("\t")
+        if fields.len() == 2 && oid(fields[0]) && fields[1] == "$branch\n" {
+            std.sys.Stdio.eprintln("shh: remote $branch now points to a different commit (${fields[0]})")
+            return 1
+        }
+    }
+    if out.status is .Code { code: 2 } {
+        std.sys.Stdio.eprintln("shh: remote did not advertise $branch")
+        return 1
+    }
+    std.sys.Stdio.eprintln("shh: remote state unknown")
+    255
+}
+
+/// Push HEAD once. A failed push stays a failure even when the expected tip is visible.
+pub fn push(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let check = args.len() == 4 && args[0] == "--check"
+    if !check && args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: git shh-push shh://alias/path branch | git shh-push --check shh://alias/path branch oid")
+        return 255
+    }
+    let at: u64 = if check { 1 } else { 0 }
+    let url = args[at]
+    let branch = "refs/heads/${args[at + 1]}"
+    if (try remote(url)).is_err() || branch.len() > 1024 || branch.contains("\x1b") {
+        std.sys.Stdio.eprintln("shh: invalid target")
+        return 255
+    }
+    let valid = std.sys.Process.run_status(command(["check-ref-format", branch.clone()]))?
+    if !(valid.status is .Code { code: 0 }) { return 255 }
+    if check {
+        if !oid(args[3]) { return 255 }
+        return observe(url, branch, args[3])
+    }
+    let head = std.sys.run_bytes(command(["rev-parse", "--verify", "HEAD^{commit}"]), 128)?
+    let expected = (head.stdout.to_str() ?? "").trim()
+    if !(head.status is .Code { code: 0 }) || head.truncated || !oid(expected) { return 255 }
+    std.sys.Stdio.eprintln("shh: pushing $expected to $branch")
+    let send = command(["push", "--no-follow-tags", "--recurse-submodules=no", "--", url.clone(), "$expected:$branch"])
+    send.stdout = .Inherit
+    let response = std.sys.Process.run_status(send) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("shh: push not confirmed; no retry")
+            let _ = observe(url, branch, expected)
+            return 255
+        }
+    }
+    if response.status is .Code { code: 0 } { return 0 }
+    std.sys.Stdio.eprintln("shh: push not confirmed; no retry")
+    let _ = observe(url, branch, expected)
+    if response.status is .Code { code } { return code }
+    255
+}

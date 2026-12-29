@@ -1,0 +1,90 @@
+namespace term.encrypted
+
+// The adapter authenticates a fresh disposable device per connection.
+// A fixed logical identity here models the registry only for these tests.
+priv fn dispatch(handler: std.sync.Channel<link.Stream>, folder: str, action: str)
+    needs { term.Sys, std.sys.Net } fails { std.sys.IoError, std.sync.ChannelClosed } {
+    let stream = handler.recv()?
+    defer stream.close()
+    let share: link.Share = match action {
+        "view" => .Read,
+        "take" => .Write,
+        _ => .None,
+    }
+    let principal = link.Principal {
+        device: if action == "view" { "viewer" } else if action == "take" { "writer" } else { "fixture" },
+        generation: 1,
+        rights: if action == "view" { ["attach.read"] } else { ["terminal", "attach.read", "attach.write"] },
+    }
+    let request = stream.request(principal)?
+    let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
+    let access = link.Access { worker, share, grantee: principal.device.clone(), generation: 1 }
+    term.serve(mut stream, request, .Some(move access))?
+}
+
+priv fn attempt(mut client: term.Client, folder: str, action: str, kind: str, params: Vec<u8>) -> link.Continuation
+    needs { term.Sys, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Unix,
+        std.sys.Stdio, handshake.OpenSSL, quic.Native, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let left = std.sync.Channel.new<link.Stream>(1)
+    defer left.close_drain { move extra => extra.close() }
+    let right = std.sync.Channel.new<link.Stream>(1)
+    defer right.close_drain { move extra => extra.close() }
+    let handler = std.sync.Channel.new<link.Stream>(1)
+    defer handler.close_drain { move extra => extra.close() }
+    let stream = trial.start(left, right, handler)?
+    scope {
+        let wire = fork { (try trial.run(left, right)).is_ok() }
+        let worker = fork {
+            let ok: Option<()> = try dispatch(handler, folder, action)
+            ok.is_some()
+        }
+        let result: link.Continuation = if (try stream.open(kind, params)).is_ok() && (try stream.reply()) is .Ok(.Accept) {
+            term.run(mut client, mut stream)
+        } else { .Unknown }
+        stream.close()
+        let connected = wire.join_ok()
+        let completed = worker.join_ok()
+        if result is .Done { .. } && (!connected || !completed) {
+            std.sys.Stdio.eprintln("encrypted terminal fixture: wire=$connected, worker=$completed")
+            return .Unknown
+        }
+        move result
+    }
+}
+
+priv fn drive(folder: str, action: str) -> u8
+    needs { term.Sys, term.Tty, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Unix,
+        std.sys.Stdio, handshake.OpenSSL, quic.Native, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let mode: term.Mode = match action {
+        "view" => .View,
+        "attach" | "take" => .Attach,
+        "history" => .History,
+        _ => return 255,
+    }
+    let client = term.Client.start(mode, "default")?
+    defer client.close()
+    let (kind, params) = client.opener()
+    for _ in 0..64 {
+        let result = attempt(mut client, folder, action, kind, params)?
+        match result {
+            .Done { status } => return status,
+            .Unknown => return 255,
+            .Resume { kind: next, params: data } => {
+                if next != "attach" { return 255 }
+                kind = next
+                params = data
+            },
+        }
+    }
+    255
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, term.Sys, term.Tty, handshake.OpenSSL, quic.Native, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 { return 255 }
+        drive(args[1], args[0]) ?? 255
+    }
+}

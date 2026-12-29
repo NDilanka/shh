@@ -1,0 +1,309 @@
+"""Disposable Linux builder test. No host network changes or installed service."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import select
+import shutil
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+
+BIN = Path(__file__).resolve().parents[1] / "build"
+HOST = "10.77.0.2"
+CLIENT = "10.77.0.1"
+LO = "127.0.0.1"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def ip(*args):
+    return sp.check_output(["ip", *args], timeout=5)
+
+
+@contextlib.contextmanager
+def network(pid):
+    with open("/proc/self/ns/net") as previous, open(f"/proc/{pid}/ns/net") as target:
+        os.setns(target.fileno(), os.CLONE_NEWNET)
+        try:
+            yield
+        finally:
+            os.setns(previous.fileno(), os.CLONE_NEWNET)
+
+
+@contextlib.contextmanager
+def cable():
+    require(os.getpid() == 1 and os.getuid() != 0 and socket.if_nameindex() == [(1, "lo")],
+            "expected a new private network and PID namespace")
+    peer = sp.Popen(["unshare", "--net", "--keep-caps", "sh", "-ec",
+                     "ip link set lo up; echo ready; exec sleep 600"], stdout=sp.PIPE)
+    try:
+        require(peer.stdout.readline() == b"ready\n", "second private network unavailable")
+        ip("link", "set", "lo", "up")
+        ip("link", "add", "client", "type", "veth", "peer", "name", "host")
+        ip("link", "set", "host", "netns", str(peer.pid))
+        ip("addr", "add", CLIENT + "/30", "dev", "client")
+        ip("link", "set", "client", "up")
+        require(not ip("route", "show", "default"), "client default route")
+        with network(peer.pid):
+            ip("addr", "add", HOST + "/30", "dev", "host")
+            ip("link", "set", "host", "up")
+            require(not ip("route", "show", "default"), "host default route")
+        yield peer.pid
+    finally:
+        peer.terminate()
+        peer.wait(timeout=3)
+
+
+def bindings(programs):
+    paths = dict(programs)
+    for path in programs.values():
+        deps = sp.check_output(["ldd", path], text=True, timeout=5)
+        for lib in re.findall(r"(/\S+) \(0x", deps):
+            paths[lib] = lib
+    return [arg for dest, path in paths.items() for arg in ("--ro-bind", path, dest)]
+
+
+class Endpoint:
+    def __init__(self, base, pid, name):
+        self.home = base / name
+        self.home.mkdir(mode=0o700)
+        self.pid = pid
+        uid, gid = str(os.getuid()), str(os.getgid())
+        passwd = base / "passwd"
+        passwd.write_text(f"test:x:{uid}:{gid}:test:/home/test:/bin/sh\n")
+        programs = {"/bin/sh": "/bin/sh", "/bin/flock": shutil.which("flock"),
+                    "/bin/id": shutil.which("id"), "/bin/" + name: BIN / name}
+        worker = BIN / "shh-term-worker"
+        if name == "shhd" and worker.exists():
+            programs["/bin/shh-term-worker"] = worker
+        self.sandbox = [
+            "setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs",
+            "bwrap", "--unshare-pid", "--unshare-user", "--uid", uid, "--gid", gid,
+            "--unshare-ipc", "--unshare-uts", "--hostname", name, "--die-with-parent",
+            "--clearenv", "--setenv", "PATH", "/bin", "--setenv", "HOME", "/home/test",
+            "--setenv", "SHH_BIND", HOST if name == "shhd" else CLIENT,
+            "--setenv", "USER", "test", "--setenv", "SHELL", "/bin/sh",
+            "--setenv", "TERM", "xterm-256color", "--proc", "/proc", "--dev", "/dev",
+            "--tmpfs", "/tmp", "--ro-bind", passwd, "/etc/passwd",
+            "--bind", self.home, "/home/test", "--chdir", "/home/test", *bindings(programs),
+        ]
+        self.name = name
+        p = self.run("-ec", 'test "$(id -u)" != 0; for x in ssh sshd scp sftp; do '
+                     'if command -v "$x"; then exit 1; fi; done', program="/bin/sh")
+        require(not p.stdout, "unexpected tool in private filesystem")
+        self.run("--help")
+
+    def start(self, *args, program=None, **options):
+        with network(self.pid):
+            return sp.Popen([*self.sandbox, program or self.name, *args], **options)
+
+    def run(self, *args, data=b"", program=None, expected=0, fds=()):
+        p = self.start(*args, program=program, stdin=sp.PIPE, stdout=sp.PIPE,
+                       stderr=sp.PIPE, pass_fds=fds)
+        try:
+            out, err = p.communicate(data, timeout=15)
+        except sp.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise RuntimeError(f"{self.name} {args[0]} timed out") from None
+        require(p.returncode == expected, f"{self.name} {args[0]} returned {p.returncode}")
+        return sp.CompletedProcess(args, p.returncode, out, err)
+
+
+def eventually(predicate, timeout=16):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        require(time.monotonic() < deadline, "timed out waiting for a verified effect")
+        time.sleep(0.05)
+
+
+def exchange(port, target):
+    challenge = secrets.token_bytes(32)
+    with socket.create_connection((LO, port), timeout=2) as caller:
+        caller.sendall(challenge)
+        caller.shutdown(socket.SHUT_WR)
+        with target.accept()[0] as service:
+            service.settimeout(2)
+            require(service.recv(32, socket.MSG_WAITALL) == challenge and not service.recv(1),
+                    "wrong forwarded request or no half-close")
+            service.sendall(challenge[::-1])
+        require(caller.recv(32, socket.MSG_WAITALL) == challenge[::-1], "wrong forwarded reply")
+
+
+def port_free(port):
+    with socket.socket() as test:
+        return test.connect_ex((LO, port)) != 0
+
+
+def lease_held(path):
+    with path.open("a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+
+
+def challenge(fd, home):
+    token = secrets.token_hex(12)
+    os.write(fd, f"printf '%s' '{token}' > proof; printf '%s%s\\n' \"$mark\" '{token}'\n".encode())
+    output = bytearray()
+
+    def answered():
+        if select.select([fd], [], [], 0.05)[0]:
+            output.extend(os.read(fd, 16384))
+        return (b"alive:" + token.encode() in output and (home / "proof").exists()
+                and (home / "proof").read_text() == token and lease_held(home / "lease"))
+
+    eventually(answered)
+
+
+def stop(p):
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except sp.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+def exercise(host, client, stack):
+    share = host.home / "share"
+    share.mkdir()
+    with network(host.pid):
+        target = stack.enter_context(socket.socket())
+        target.bind((LO, 0))
+        target.listen()
+        target.settimeout(3)
+        dest = f"{LO}:{target.getsockname()[1]}"
+        with socket.socket(type=socket.SOCK_DGRAM) as probe:
+            probe.bind((HOST, 0))
+            listen = f"{HOST}:{probe.getsockname()[1]}"
+    daemon = host.start("--listen", listen, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+    stack.callback(stop, daemon)
+
+    def ready():
+        require(daemon.poll() is None, "shhd stopped before it was ready")
+        try:
+            host.run("devices")
+            return True
+        except RuntimeError:
+            return False
+
+    eventually(ready)
+    rights = "terminal,attach.read,attach.write,exec,file.read,file.write,forward.local"
+    invitation = host.run("invite", "--allow", rights, "--root", "/home/test/share",
+                          "--target", dest).stdout
+    require(invitation.startswith(b"shh1:"), "missing invitation")
+    client.run("pair", "mybox", data=invitation)
+    client.run("pair", "spent", data=invitation, expected=255)
+    del invitation
+    devices = re.findall(rb"\b[0-9a-f]{64}\b", host.run("devices").stdout)
+    require(len(devices) == 1, "expected exactly one enrolled device")
+    print("Paired once; second use refused", flush=True)
+
+    master, slave = pty.openpty()
+    stack.callback(os.close, master)
+    terminal = client.start("mybox", stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+    stack.callback(stop, terminal)
+    os.write(master, b"exec 9>lease; flock -n 9 && mark=alive:\n")
+    challenge(master, host.home)
+    job = secrets.token_hex(16)
+    with tempfile.TemporaryFile() as result:
+        fd = result.fileno()
+        p = client.run("--result-fd", str(fd), "--request", job, "mybox", "--", "/bin/sh",
+                       "-c", "printf cmd > ran; printf out; printf err >&2; exit 255",
+                       expected=255, fds=(fd,))
+        result.seek(0)
+        expected = {"id": job, "state": "exit", "code": 255}
+        require(json.load(result) == expected and p.stdout == b"out" and p.stderr == b"err"
+                and (host.home / "ran").read_bytes() == b"cmd", "command or result mismatch")
+        require(json.loads(client.run("status", "mybox", job).stdout) == expected, "wrong status")
+    payload = secrets.token_bytes(262144)
+    (client.home / "source").write_bytes(payload)
+    client.run("cp", "source", "mybox:file")
+    require((share / "file").read_bytes() == payload, "wrong upload")
+    client.run("cp", "mybox:file", "received")
+    require((client.home / "received").read_bytes() == payload, "wrong download")
+
+    with socket.socket() as probe:
+        probe.bind((LO, 0))
+        port = probe.getsockname()[1]
+    listener = client.start("-N", "-L", f"{port}:{dest}", "mybox", stdin=sp.DEVNULL)
+    stack.callback(stop, listener)
+    # Inspect the socket without consuming a connection at the test service.
+    def listening():
+        for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            fields = row.split()
+            if fields[1] == f"0100007F:{port:04X}" and fields[3] == "0A":
+                return fields[9]
+        return None
+
+    eventually(listening)
+    inode = listening()
+    exchange(port, target)
+    print("Terminal, command, status, both copy directions and forwarding verified", flush=True)
+    ip("link", "set", "client", "down")
+    print("Cable disconnected for 60 seconds", flush=True)
+    time.sleep(60)
+    ip("link", "set", "client", "up")
+    restored = time.monotonic()
+    challenge(master, host.home)
+    require(listener.poll() is None and listening() == inode, "forward listener was replaced")
+    exchange(port, target)
+    require(time.monotonic() - restored <= 16, "terminal or listener took over 16 seconds")
+    require(client.run("mybox", "--", "id", "-u").stdout.strip() == str(os.getuid()).encode(),
+            "wrong host UID after reconnect")
+    client.run("cp", "mybox:file", "again")
+    require((client.home / "again").read_bytes() == payload, "wrong post-reconnect download")
+    print("Same terminal and listener answered fresh challenges", flush=True)
+
+    host.run("remove", devices[0].decode())
+    eventually(lambda: terminal.poll() is not None and not lease_held(host.home / "lease")
+               and port_free(port))
+    client.run("mybox", "--", "/bin/sh", "-c", "echo bad > forbidden", expected=255)
+    client.run("cp", "source", "mybox:forbidden", expected=255)
+    require(daemon.poll() is None and not (host.home / "forbidden").exists()
+            and not (share / "forbidden").exists(), "revocation did not stick")
+    print("Removal closed the terminal and listener; new work refused")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-isolation", action="store_true")
+    args = parser.parse_args()
+    require(os.getuid() != 0, "run as an ordinary user")
+    if "SHH_TEST_PARENT_NET" not in os.environ:
+        os.environ["SHH_TEST_PARENT_NET"] = os.readlink("/proc/self/ns/net")
+        os.execvp("unshare", ["unshare", "--map-current-user", "--net", "--pid",
+                              "--mount-proc", "--fork", "--keep-caps", sys.executable, *sys.argv])
+    require(os.readlink("/proc/self/ns/net") != os.environ.pop("SHH_TEST_PARENT_NET"),
+            "network namespace did not change")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as base, cable() as peer, contextlib.ExitStack() as stack:
+        host = Endpoint(Path(base), peer, "shhd")
+        client = Endpoint(Path(base), 1, "shh")
+        print("Two private networks, ordinary users, SSH absent", flush=True)
+        if not args.check_isolation:
+            exercise(host, client, stack)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as error:
+        sys.exit(f"FAIL: {error}")
