@@ -1,7 +1,7 @@
 namespace link
 
 test "example: permission before dispatch, handler accepts before payload" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
         let (client, host) = pair()?
         defer client.close()
         defer host.close()
@@ -22,7 +22,7 @@ test "example: permission before dispatch, handler accepts before payload" {
 }
 
 test "no handler for an ungranted or unknown kind" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
         let reviewer = Principal { device: "phone", generation: 1, rights: ["review", "decide"] }
         for kind in ["terminal", "exec", "file", "attach", "forward-local", "jump", "pair", "control", "other"] {
             let (client, host) = pair()?

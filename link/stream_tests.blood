@@ -1,7 +1,7 @@
 namespace link
 
 test "binary transfer, partial reads, half close and reply" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
         let (client, host) = pair()?
         defer client.close()
         defer host.close()
@@ -22,7 +22,7 @@ test "binary transfer, partial reads, half close and reply" {
 }
 
 test "reset does not pass as FIN" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
         let (a, b) = pair()?
         defer b.close()
         a.reset()
