@@ -1,0 +1,89 @@
+namespace shh
+
+pub fn put(file: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(file, value, .Stable)?
+}
+
+pub fn sign(text: str) -> str needs { std.sys.Fs, crypto.Crypto } fails { std.sys.IoError, crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(std.sys.Fs.read("secret")?)?
+    defer sk.wipe()
+    let sig = std.enc.hex_str(sk.sign(text)?.to_bytes())
+    "$text~$sig"
+}
+
+pub fn digest(value: str) -> str { std.enc.hex_str(std.crypto.sha256(value)) }
+
+priv fn saved() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("decision")? { std.sys.Fs.read_text("decision")? } else { "" }
+}
+
+priv fn result() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("result")? { std.sys.Fs.read_text("result")? } else { "unknown!" }
+}
+
+priv fn snapshot(nonce: str) -> str needs { std.sys.Fs, crypto.Crypto }
+    fails { std.sys.IoError, std.Malformed, crypto.Error } {
+    let prior = saved()?
+    let q = std.sys.Fs.read_text("question")?
+    if prior == "" && !std.sys.Fs.exists("result")? { return sign("V1!$nonce!$q!pending!!")? }
+    let f = prior.split("!")
+    if prior == "" { return sign("V1!$nonce!$q!unavailable!!")? }
+    if f.len() != 5 { fail std.Malformed { at: 0 } }
+    let status = result()?.split("!")
+    let output = if status.len() >= 3 { status[2].clone() } else { "" }
+    let availability = if status.len() == 4 { status[3].clone() } else { "unavailable" }
+    sign("V1!$nonce!$q!${status[0]}!${f[3]}!${f[2]}!${status[1]}!$output!$availability")?
+}
+
+pub fn authenticate(body: str) -> str
+    needs { std.sys.Fs, crypto.Crypto, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, crypto.Error } {
+    if body.len() > 327680 { fail std.Malformed { at: 0 } }
+    let frame = body.split("~")
+    if frame.len() != 2 { fail std.Malformed { at: 0 } }
+    let text = frame[0]
+    let f = text.split("!")
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    let key = f[1]
+    let pk = crypto.ed25519.PublicKey.from_bytes(std.enc.hex_decode_vec(key)?)?
+    let sig = crypto.ed25519.Signature.from_bytes(std.enc.hex_decode_vec(frame[1])?)?
+    if !pk.verify(text, sig) { fail std.Malformed { at: 0 } }
+    if f[0] == "P1" && f.len() == 4 {
+        let until = std.num.parse_i64(std.sys.Fs.read_text("expires")?.trim()) ?? 0
+        if std.sys.Clock.wall().ns / 1000000000 >= until { fail std.Malformed { at: 0 } }
+        let slot = if f[2] == std.sys.Fs.read_text("invite")? { "phone" }
+            else if f[2] == std.sys.Fs.read_text("second")? { "laptop" }
+            else { fail std.Malformed { at: 0 } }
+        if std.sys.Fs.exists(slot)? && std.sys.Fs.read_text(slot)? != key { return "taken" }
+        put(slot, key)?
+        return text.clone()
+    }
+    let phone = if std.sys.Fs.exists("phone")? { std.sys.Fs.read_text("phone")? } else { "" }
+    let laptop = if std.sys.Fs.exists("laptop")? { std.sys.Fs.read_text("laptop")? } else { "" }
+    if key != phone && key != laptop { fail std.Malformed { at: 0 } }
+    return text.clone()
+}
+
+priv fn respond(body: str) -> str
+    needs { std.sys.Fs, crypto.Crypto, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, crypto.Error } {
+    let text = authenticate(body)?
+    if text == "taken" { return sign("taken")? }
+    let f = text.split("!")
+    if f[0] == "P1" { return snapshot(f[3])? }
+    if f.len() == 4 && f[0] == "S1" && (f[3] == "01" || f[3] == "all") { return snapshot(f[2])? }
+    if f.len() != 4 || f[0] != "A1" || (f[2] != "approve" && f[2] != "deny") { fail std.Malformed { at: 0 } }
+    let q = std.sys.Fs.read_text("question")?
+    if f[3] != q { return sign("R1!stale!$q!$text")? }
+    let prior = saved()?
+    if prior == "" {
+        if std.sys.Fs.exists("result")? { return sign("R1!unavailable!$q!$text")? }
+        put("decision", "claim!$text")?
+    } else if prior != "claim!$text" { return sign("R1!conflict!$q!$text")? }
+    for _ in 0u64..500u64 {
+        if std.sys.Fs.exists("result")? { break }
+        std.time.sleep(std.time.nanos(20000000))
+    }
+    let status = result()?.split("!")[0]
+    sign("R1!$status!$q!$text")?
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "files"
+    version: "0.1.0"
+    caps: [.Net]
+    deps: [Dep { name: "link", caps: [.Net] }]
+    ffi: Ffi {
+        symbols: ["SHA256", "readlinkat", "symlinkat", "utimensat", "fgetxattr", "fsetxattr", "fremovexattr", "geteuid"]
+        linux: Link { libs: ["crypto"] }
+    }
+}

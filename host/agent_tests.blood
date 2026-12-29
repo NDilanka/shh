@@ -1,0 +1,20 @@
+namespace shh
+
+test "the exact command and full workspace are bound to each question" {
+    let p = Permission { session: "s", rpc: "r", tool: "t", command: "cp a b" }
+    let q = question(p, "F\t0600\t61\t61\n")?
+    assert q != question(p, "F\t0600\t61\t62\n")?
+    assert q != question(p, "F\t0644\t61\t61\n")?
+    p.command = "cp a c"
+    assert q != question(p, "F\t0600\t61\t61\n")?
+}
+
+test "ambiguous and mismatched permissions are not approvable" {
+    let tool = r#"{"toolUse":{"name":"Execute","id":"t","input":{"command":"cp a b"}},"confirmationType":"exec","details":{"fullCommand":"cp a b"}}"#
+    let request = "{\"type\":\"request\",\"method\":\"droid.request_permission\",\"id\":\"r\",\"params\":{\"toolUses\":[$tool]}}"
+    assert permission(request, "s")?.command == "cp a b"
+    let batch: Option<Permission> = try permission(std.text.replace(request, tool, "$tool,$tool"), "s")
+    assert batch is .None
+    let mismatch: Option<Permission> = try permission(std.text.replace(request, r#""fullCommand":"cp a b""#, r#""fullCommand":"cp a c""#), "s")
+    assert mismatch is .None
+}

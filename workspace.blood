@@ -3,8 +3,17 @@ Workspace {
         "app",
         "forward",
         "forward/lab",
+        "files",
+        "files/local",
         "link",
         "link/quic",
-        "cli",
+        "link/handshake",
+        "host",
+        "server",
+        "judge",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
     ]
 }

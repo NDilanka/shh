@@ -6,9 +6,9 @@ PREFIX := $(abspath build/pin)
 
 .PHONY: native verify
 native: build/native.ready
-	mkdir -p link/quic/.native cli/.native
+	mkdir -p link/quic/.native link/handshake/.native
 	cp -R $(PREFIX)/include $(PREFIX)/lib link/quic/.native/
-	cp -R $(PREFIX)/include $(PREFIX)/lib cli/.native/
+	cp -R $(PREFIX)/include $(PREFIX)/lib link/handshake/.native/
 
 build/$(OSSL).tar.gz:
 	mkdir -p build
@@ -23,7 +23,7 @@ build/$(QUIC).tar.gz:
 verify: build/$(OSSL).tar.gz build/$(QUIC).tar.gz
 	cd build && sha256sum -c ../link/quic/SHA256SUMS
 
-build/native.ready: link/quic/SHA256SUMS cli/native.mk | verify
+build/native.ready: link/quic/SHA256SUMS link/handshake/native.mk | verify
 	tar -C build -xzf build/$(OSSL).tar.gz
 	cd build/$(OSSL) && ./Configure --prefix="$(PREFIX)" --libdir=lib no-shared no-tests no-docs no-apps
 	$(MAKE) -C build/$(OSSL) build_libs

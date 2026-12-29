@@ -1,0 +1,142 @@
+namespace judge
+
+priv fn intact(j: Job, gen: u64) -> bool needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, shh.Unavailable } {
+    if !same_job(j) || shh.generation(j.directory)? != gen { return false }
+    let initial = shh.tree_path(j.directory, 1)?
+    shh.evidence("${j.base}/work")? == shh.evidence(initial)?
+}
+
+priv fn action(j: Job, gen: u64, run: str, original: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, shh.Unavailable } {
+    let tap = std.os.env("SHH_TAP")?
+    let sandbox = std.sys.which("bwrap", .BinaryOnly) ?? ""
+    let cwd = if j.cwd == "." { "/work" } else { "/work/${j.cwd}" }
+    let config = shh.Agent {
+        base: run.clone(), sandbox, cwd: cwd.clone(),
+        prefix: [tap, j.slot.clone(), j.name.clone(), "--"],
+        mount: ["--bind", "$run/output", "/work", "--bind", "${j.base}/audit", "/audit"],
+    }
+    let child = shh.launch_droid(config)?
+    defer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let p = shh.begin(mut child, mut buf, cwd)?
+    if p.command != j.command || shh.evidence("$run/output")? != original { fail shh.Unavailable {} }
+    let scope = shh.Scope { slot: j.slot.clone(), request: j.name.clone(), generation: gen, cwd: j.cwd.clone() }
+    let q = shh.scoped_question(p, original, scope)?
+    let id = shh.digest(q)
+    shh.put("$run/question", q)?
+    shh.put("index/$id", run)?
+    shh.put("${j.directory}/active", run)?
+    while !std.sys.Fs.exists("$run/claim")? {
+        if !same_job(j) { return "stale" }
+        if shh.generation(j.directory)? != gen { return "stale" }
+        std.time.sleep(std.time.nanos(10000000))
+    }
+    let claim = std.sys.Fs.read_text("$run/claim")?.split("!")
+    if claim.len() != 4 || claim[3] != q { fail shh.Unavailable {} }
+    if !(intact(j, gen) ?? false) || (shh.evidence("$run/output") ?? "invalid") != original { return "stale" }
+    barrier(j, "before-delivery")?
+    let result = shh.deliver(mut child, mut buf, p, claim[2] == "approve")?
+    if result == "denied" { return "applied" }
+    result
+}
+
+priv fn attempt(j: Job, gen: u64, run: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, std.os.Errno, shh.Unavailable } {
+    let source = shh.tree_path(j.directory, gen)?
+    let original = shh.evidence(source)?
+    barrier(j, "before-copy")?
+    shh.copy_tree(source, "$run/output")?
+    barrier(j, "after-copy")?
+    if shh.evidence("$run/output")? != original || !intact(j, gen)? { fail shh.Unavailable {} }
+    let state = action(j, gen, run, original)?
+    shh.put("$run/outcome", state)?
+    if state != "completed" && state != "error" { return state }
+    barrier(j, "after-action")?
+    let staged = shh.stage_tree(j.directory, "$run/output")?
+    barrier(j, "before-publish")?
+    if !(intact(j, gen) ?? false) { return "held" }
+    barrier(j, "after-compare")?
+    if !shh.publish(j.directory, gen, staged)? { return "held" }
+    barrier(j, "after-publish")?
+    "applied"
+}
+
+priv fn perform(j: Job) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, shh.Unavailable } {
+    let dir = j.directory
+    std.sys.Fs.make_dir_all(dir)?
+    let active = optional("$dir/active")
+    if active != "" {
+        if std.sys.Fs.exists("$active/claim")? {
+            if !std.sys.Fs.exists("$active/result")? { shh.put("$active/result", "unknown")? }
+            return
+        }
+        shh.put("$active/result", "unavailable")?
+    }
+    if shh.generation(dir)? == 0 {
+        let mounts = std.sys.Fs.read_text("/proc/self/mountinfo")?
+        if mounts.contains(" ${j.base}/work/") || mounts.contains(" ${j.base}/work ") { fail shh.Unavailable {} }
+        let source = shh.stage_tree(dir, "${j.base}/work")?
+        if !shh.publish(dir, 0, source)? { fail shh.Unavailable {} }
+    }
+    while same_job(j) {
+        let gen = shh.generation(dir)?
+        let run = "$dir/run-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        std.sys.Fs.create_dir_mode(run, 0o700)?
+        let status: Option<str> = try attempt(j, gen, run)
+        let outcome = if status is .Some(s) { s.clone() }
+            else if std.sys.Fs.exists("$run/claim")? { "unknown" }
+            else { fail shh.Unavailable {} }
+        shh.put("$run/result", outcome)?
+        if outcome != "stale" || shh.generation(dir)? == gen { return }
+    }
+}
+
+priv fn idle(slot: str, dir: str, name: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, shh.Unavailable } {
+    let tap = std.os.env("SHH_TAP")?
+    let sandbox = std.os.env("SHH_BWRAP")?
+    let base = std.sys.Fs.resolve(dir)?
+    let config = shh.Agent {
+        base, sandbox, prefix: [tap, slot.clone(), name.clone(), "--"],
+        mount: ["--tmpfs", "/work"],
+    }
+    let child = shh.launch_droid(config)?
+    defer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let session = shh.initialize(mut child, mut buf, "/work")?
+    shh.put("$dir/idle-ready", session)?
+    while optional("$dir/idle").trim() == name && !std.sys.Fs.exists("$dir/request.json")? {
+        if child.try_wait()? is .Some { break }
+        std.time.sleep(std.time.nanos(100000000))
+    }
+}
+
+priv fn watch(slot: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError } {
+    let dir = "jobs/$slot"
+    let ticket = ""
+    while true {
+        let name = optional("$dir/idle").trim()
+        if label(name) && !std.sys.Fs.exists("$dir/request.json")? {
+            let session: Option<()> = try idle(slot, dir, name)
+            if session is .None { shh.put("$dir/idle-error", "Droid initialization failed")? }
+            if std.sys.Fs.exists("$dir/idle-ready")? { std.sys.Fs.remove("$dir/idle-ready")? }
+        }
+        let now = optional("$dir/request.json")
+        if now != "" && now != ticket {
+            ticket = now.clone()
+            let parsed: Option<Job> = try job(slot, now)
+            if parsed is .Some(j) {
+                let r: Option<()> = try perform(j)
+                if r is .None { shh.put("$dir/rejected", shh.digest(now))? }
+            } else { shh.put("$dir/rejected", shh.digest(now))? }
+        }
+        std.time.sleep(std.time.nanos(50000000))
+    }
+}
