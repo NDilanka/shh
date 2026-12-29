@@ -67,6 +67,7 @@ Use a fresh 32-character lowercase hexadecimal request ID. If omitted, SHH gener
 | `"state":"exit","code":255` | Remote exit, including 255. Propagate every code exactly. |
 | `"state":"signal","signal":15` | Killed by signal 15. Process status 143. |
 | `"state":"connection"` | No submission on this attempt. A failed query says nothing about an earlier submission. |
+| `"state":"busy"` | Host refused this attempt before acceptance. Retry only with the same request ID. It says nothing about a previous attempt. |
 | `"state":"refused"` or `"state":"not_started"` | Access refused or launch failed. Check rights or the program. |
 | `"state":"running"` or `"state":"unknown"` | No final answer. Check status again, never replay the command. |
 

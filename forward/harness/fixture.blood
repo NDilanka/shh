@@ -131,6 +131,10 @@ priv fn invoke(mut client: link.Stream, args: Vec<str>, call: Option<forward.Inv
             return match result {
                 .Exit(code) => code,
                 .Signal(sig) => 128 + sig,
+                .Busy => {
+                    std.sys.Stdio.eprintln("shh: host busy. This attempt did not start. Retry with the same request ID.")
+                    255
+                }
                 .NotStarted | .Unknown | .Running | .Refused => 255,
             }
         }

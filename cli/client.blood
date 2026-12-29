@@ -64,6 +64,7 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
             std.sys.Stdio.eprintln("shh: remote signal $n. The command may have changed files.")
             128 + n
         },
+        .Busy => error("host busy. This attempt did not start. Retry with the same request ID."),
         .Refused => error("command refused. Check the grant and request ID. Do not repeat an earlier request."),
         .NotStarted => error("command did not start. Check the program and arguments."),
         .Running => error("command still running. Use shh status ${cmd.host} $job."),
