@@ -8,6 +8,7 @@ Workspace {
         "forward/lab",
         "forward/local",
         "files",
+        "files/encrypted",
         "files/git",
         "files/local",
         "link",

@@ -13,8 +13,9 @@ pub enum Error {
     Denied,
 }
 
-pub extern service Native {
-    fn digest(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
+// SHA256 always receives caller-owned storage, never OpenSSL's static output buffer.
+pub shareable extern service Native {
+    priv fn digest(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
     fn readlink(dir: i32, name: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
     fn symlink(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat"
     fn times(dir: i32, name: std.ffi.CStr, values: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"

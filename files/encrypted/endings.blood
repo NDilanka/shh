@@ -1,0 +1,59 @@
+namespace files.encrypted
+
+priv fn read_exact(mut s: link.Stream, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n {
+        let left = n - b.len()
+        if s.read(mut b, left)? == 0 { fail std.sys.io(.UnexpectedEof, "test peer") }
+    }
+    b
+}
+
+priv fn eof(mut s: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let extra = std.bytes.Bytes.new()
+    s.read(mut extra, 1)? == 0
+}
+
+// The real clients must reject an incomplete transfer independently of the
+// outer fixture's pump status. Each control differs only in the final FIN.
+priv fn closing_peer(mut s: link.Stream, mode: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let clean = mode.ends_with(":clean")
+    s.accept()?
+    if mode.starts_with("end:exec") {
+        if !std.bytes.eq(read_exact(mut s, 3)?, [0, 0, 0]) { return false }
+        s.send([3, 0, 1, 0])?
+        if !eof(mut s)? { return false }
+        if clean { s.finish()? }
+        return true
+    }
+    if mode.starts_with("end:upload") {
+        let head = read_exact(mut s, 76)?
+        if head.byte(0) != 1 || std.bytes.load_u64_le(head, 3) != 0 { return false }
+        s.send([6])?
+        if read_exact(mut s, 1)?.byte(0) != 5 || !eof(mut s)? { return false }
+        s.send([6])?
+        if clean { s.finish()? }
+        return true
+    }
+    let short = mode == "end:short"
+    let head = std.bytes.Bytes.new()
+    head.push_byte(1)
+    head.push_u16_le(5)
+    head.push_u64_le(if short { 4 } else { 0 })
+    head.push_u32_le(0o600)
+    head.resize(39, 0)
+    head.push_str("empty")
+    head.resize(if short { 108 } else { 76 }, 0)
+    s.send(head)?
+    if short {
+        if read_exact(mut s, 1)?.byte(0) != 1 { return false }
+        s.send(b"ab")?
+        s.finish()?
+        return true
+    }
+    if read_exact(mut s, 1)?.byte(0) != 6 { return false }
+    s.send([5])?
+    if !clean { return true }
+    s.finish()?
+    read_exact(mut s, 1)?.byte(0) == 6 && eof(mut s)?
+}
