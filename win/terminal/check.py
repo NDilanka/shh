@@ -21,10 +21,6 @@ class Screen(ctypes.Structure):
                 ("viewport", Rect), ("max_size", Point)]
 
 
-class Font(ctypes.Structure):
-    _fields_ = [("index", w.DWORD), ("size", Point)]
-
-
 class Cursor(ctypes.Structure):
     _fields_ = [("size", w.DWORD), ("visible", w.BOOL)]
 
@@ -36,8 +32,6 @@ class Event(ctypes.Structure):
 
 kernel = ctypes.windll.kernel32
 kernel.CreateFileW.restype = w.HANDLE
-kernel.GetConsoleWindow.restype = w.HWND
-kernel.GetConsoleFontSize.restype = Point
 
 
 def screen_buffer():
@@ -99,21 +93,12 @@ def inspect_and_resize(screen, probe=None):
     rect = info.viewport
     rect.bottom -= 2
     if probe:
-        # SetConsoleWindowInfo can succeed without resizing the alternate
-        # buffer. Resize the disposable console's window by two cell heights.
-        font = Font()
-        assert kernel.GetCurrentConsoleFont(output, False, ctypes.byref(font))
-        height = kernel.GetConsoleFontSize(output, font.index).y
-        window, bounds = w.HWND(kernel.GetConsoleWindow()), w.RECT()
-        user = ctypes.windll.user32
-        assert window and height > 0 and user.GetWindowRect(window, ctypes.byref(bounds))
-        width = bounds.right - bounds.left
-        pixels = bounds.bottom - bounds.top - 2 * height
-        assert user.SetWindowPos(window, None, 0, 0, width, pixels, 0x16), kernel.GetLastError()
-        # A window resize and the console's viewport update are asynchronous.
-        ack = probe.stderr.readline().strip()
-        assert user.GetWindowRect(window, ctypes.byref(bounds))
-        assert ack == b"resized", (probe.poll(), width, pixels, height, bounds.bottom - bounds.top)
+        # A headless conhost has no pixel window to drag. Request a resize
+        # on the active VT buffer and require agreement with Win32 readback.
+        resize = f"\x1b[8;{rect.bottom - rect.top + 1};{rect.right - rect.left + 1}t"
+        assert kernel.WriteConsoleW(output, resize, len(resize), ctypes.byref(count), None)
+        assert count.value == len(resize)
+        assert probe.stderr.readline().strip() == b"resized", probe.wait(timeout=3)
     else:
         assert kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
