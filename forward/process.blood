@@ -1,6 +1,10 @@
 namespace forward
 
 pub shareable extern service Posix {
+    priv fn store(directory: [u8]) -> i32 = "shh_forward_store"
+    priv fn record(directory: i32, name: [u8], create: bool) -> i32 = "shh_forward_record"
+    priv fn sync(fd: i32) -> i32 = "fsync"
+    priv fn lock(fd: i32, mode: i32) -> i32 fails { std.os.Errno } = "flock"
     priv fn uid() -> u32 = "geteuid"
     priv fn config(home: [u8]) -> i32 = "shh_forward_config"
     priv fn spawn(args: [u8], mut input: i32, mut output: i32, mut error: i32) -> i32 = "shh_forward_spawn"
@@ -19,6 +23,7 @@ pub shareable extern service Posix {
 }
 
 pub linear struct Child {
+    priv record: i32 = -1
     priv pid: i32 = -1
     priv input: i32 = -1
     priv output: i32 = -1
@@ -54,6 +59,7 @@ pub fn Child.stop(mut child: Child) -> bool needs { Posix } {
                 }
             }
             child.pid = -1
+            if (try record_result(child.record, waited(status))).is_err() { return false }
             return killed
         }
     }

@@ -1,5 +1,47 @@
 namespace forward
 
+test "request keys use exact 128-bit lowercase hex and JSON separates signal, exit and loss" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert valid_id(id)
+    assert !valid_id(id[1..]) && !valid_id("${id}0")
+    assert !valid_id("0123456789abcdef0123456789abcdeF")
+    assert result_json(id, .Exit(255)) == "{\"id\":\"$id\",\"state\":\"exit\",\"code\":255}"
+    assert result_json(id, .Signal(15)) == "{\"id\":\"$id\",\"state\":\"signal\",\"signal\":15}"
+    assert result_json(id, .Unknown) == "{\"id\":\"$id\",\"state\":\"unknown\"}"
+}
+
+test "claim lookup is scoped to the current principal and grant" {
+    provide { std.sys.Host, Posix } {
+        let root = std.r#test.TempDir.with_prefix("commands")?
+        defer root.close_quiet()
+        let id = "f0123456789abcde0123456789abcdef"
+        let principal = link.Principal { device: "first", generation: 1, rights: ["exec"] }
+        let cmd = command(["true"], false)?
+        let first = claim(root.path(), principal, id, cmd)?
+        match move first {
+            .Owned(handle) => {
+                let Record { fd } = move handle
+                defer { let _ = Posix.close(fd) }
+                record_result(fd, .Exit(42))?
+            }
+            .Previous(_) => assert false,
+        }
+        for i in 0..3 {
+            if i == 1 { principal.generation = 2 }
+            if i == 2 { principal.generation = 1; principal.device = "other" }
+            let result = claim(root.path(), principal, id, b"")?
+            match move result {
+                .Previous(outcome) => assert outcome == (if i == 0 { Outcome.Exit(42) } else { Outcome.Unknown }),
+                .Owned(handle) => {
+                    let Record { fd } = move handle
+                    let _ = Posix.close(fd)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
 test "preserve literal words and distinguish shell text" {
     let words = command(["printf", "%s", "", "a\nb", "'"], false)?
     assert words.view_of().eq(b"\0printf\0%s\0\0a\nb\0'\0")

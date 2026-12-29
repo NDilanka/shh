@@ -4,13 +4,15 @@ priv fn job(socket: str) -> link.Worker {
     link.Worker { id: "job", owner: "test-device", generation: 1, kind: "exec", socket: socket.clone() }
 }
 
-priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<u16>, jump: u16, control: str)
+priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<u16>, jump: u16, control: str, store: str)
     needs { forward.Posix, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Fs } fails { forward.Error } {
     defer stream.close()
     let principal = link.Principal { device: "test-device", generation: 1,
         rights: ["exec", "forward.local", "forward.reverse", "forward.unix", "forward.dynamic", "jump"] }
     let request = stream.request(principal) catch { std.sys.IoError { .. } => fail .Io }
-    if !control.is_empty() {
+    if !store.is_empty() {
+        forward.serve_request(mut stream, request, "/bin/sh", store) catch { std.sys.IoError { .. } => fail .Io, _ => ? }
+    } else if !control.is_empty() {
         forward.serve_live(mut stream, request, job(control), .Exec { shell: "/bin/sh" }) catch {
             std.sys.IoError { .. } => fail .Io, _ => ?
         }
@@ -33,7 +35,12 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
     let ports: Vec<u16> = []
     let jump: u16 = 0
     let control: str = ""
-    if args[0] == "live" && args.len() == 3 {
+    let store: str = ""
+    if (args[0] == "status" && args.len() == 3) || (args[0] == "submit" && args.len() >= 5)
+        || (args[0] == "drop" && args.len() == 5) {
+        store = args[1].clone()
+        if !store.starts_with("/") || !forward.valid_id(args[2]) { fail forward.Error.InvalidCommand }
+    } else if args[0] == "live" && args.len() == 3 {
         control = args[1].clone()
         if control.is_empty() { fail forward.Error.InvalidCommand }
     } else if args[0] == "revoke" && args.len() == 2 {
@@ -67,10 +74,41 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
     scope {
         let worker = fork {
             let stream = pipe.recv() catch { std.sync.ChannelClosed { .. } => fail forward.Error.Io }
-            host(move stream, policy, ports, jump, control)?
+            host(move stream, policy, ports, jump, control, store)?
         }
         defer { let _ = worker.join() }
         defer client.close()
+        if !store.is_empty() {
+            let id = args[2]
+            if args[0] == "status" {
+                let result = forward.status(mut client, id)?
+                std.sys.Stdio.write_out("${forward.result_json(id, result)}\n")?
+                return 0
+            }
+            let fd = std.num.parse_u64(args[3]) ?? 0
+            if fd < 3 || fd > 2147483647 { fail forward.Error.InvalidCommand }
+            if args[0] == "drop" {
+                let request = std.bytes.Bytes.new()
+                request.push_byte(32)
+                request.push_str(id)
+                request.push_bytes(forward.command([args[4].clone()], true)?)
+                client.open("exec", request.view_of())?
+                if client.reply()? is .Refuse { .. } { fail forward.Error.Refused }
+                let first = std.bytes.Bytes.new()
+                while first.len() < 5 {
+                    if client.read(mut first, 5)? == 0 { fail forward.Error.Unknown }
+                }
+                forward.write_result(fd.to_i32(), id, .Unknown)?
+                fail forward.Error.Unknown
+            }
+            let result = forward.submit(mut client, id, args.slice(4, args.len()), args.len() == 5, 0, 1, 2)?
+            forward.write_result(fd.to_i32(), id, result)?
+            return match result {
+                .Exit(code) => code,
+                .Signal(sig) => 128 + sig,
+                .NotStarted | .Unknown | .Running | .Refused => 255,
+            }
+        }
         if call is .Some(tool) {
             let result = forward.tool(mut client, tool, protocol)?
             if result is .Signal(sig) { std.sys.Stdio.eprintln("shh: remote signal $sig") }

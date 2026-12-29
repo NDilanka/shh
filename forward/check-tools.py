@@ -68,3 +68,15 @@ transfer_method = piped
         assert expected in result.stdout, result.stdout
         assert (root / "proof").read_text() == "disposable\n"
     print("Ansible playbook changed=1 followed by changed=0")
+    for retries in (0, 1):
+        env["ANSIBLE_SSH_RETRIES"] = str(retries)
+        for module in ("raw", "shell"):
+            record = root / f"{module}-{retries}"
+            cmd = f"echo effect >> {record}; echo 'receipt 0'; exit 255"
+            is_raw = module == "raw"
+            result = run("ansible", "fixture", "-m", module, "-a", cmd, status=4 if is_raw else 2)
+            assert (b"UNREACHABLE!" if is_raw else b"FAILED | rc=255") in result.stdout, result.stdout
+            expected = 1 + retries if is_raw else 1
+            assert record.read_text() == "effect\n" * expected
+            print(f"{module} retries={retries}: writes={expected}, " +
+                  ("unreachable (known limitation)" if is_raw else "failed 255"))

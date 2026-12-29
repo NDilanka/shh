@@ -53,8 +53,14 @@ priv fn start(params: [u8], shell: str) -> Child needs { Posix } fails { Error }
     spawn(args)
 }
 
+priv fn waited(value: i32) -> Outcome {
+    let sig = value & 127
+    if sig == 0 { .Exit(((value >> 8) & 255).to_u8()) } else { .Signal(sig.to_u8()) }
+}
+
 pub fn Child.result(mut child: Child, mut frame: Frame) -> bool needs { Posix } fails { Error } {
     if child.pid <= 0 {
+        record_result(child.record, .NotStarted)?
         frame.header(FAILED, 0)
         return true
     }
@@ -68,6 +74,7 @@ pub fn Child.result(mut child: Child, mut frame: Frame) -> bool needs { Posix } 
     }
     if pid == 0 { return false }
     child.pid = -1
+    record_result(child.record, waited(value))?
     let sig = value & 127
     frame.header(if sig == 0 { STATUS } else { SIGNAL }, 1)
     frame.bytes[HEADER] = if sig == 0 { ((value >> 8) & 255).to_u8() } else { sig.to_u8() }
@@ -139,12 +146,18 @@ priv fn serve_exec(mut stream: link.Stream, request: link.Request, shell: str, c
         stream.refuse(400, "invalid exec command")?
         fail .InvalidCommand
     }
+    stream.accept()?
+    launch(mut stream, request.params, shell, cancel, -1)?
+}
+
+priv fn launch(mut stream: link.Stream, params: [u8], shell: str, cancel: i32, record: i32)
+    needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
     let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
     defer guard.restore()
-    stream.accept()?
     stream.set_nonblocking(true)?
-    let child = start(request.params, shell)?
+    let child = start(params, shell)?
     defer child.dispose()
+    child.record = record
     if !pump(mut stream, mut child, cancel)? {
         if !child.stop() { fail .Unknown }
         return
@@ -166,6 +179,11 @@ priv fn execute(mut stream: link.Stream, params: [u8], input: i32, output: i32, 
     needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
     stream.open("exec", params)?
     if stream.reply()? is .Refuse { .. } { fail .Refused }
+    exchange(mut stream, input, output, error)?
+}
+
+priv fn exchange(mut stream: link.Stream, input: i32, output: i32, error: i32) -> Exit
+    needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
     let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
     defer guard.restore()
     stream.set_nonblocking(true)?

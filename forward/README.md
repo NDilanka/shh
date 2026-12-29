@@ -4,7 +4,7 @@
 Blood 0.0.26. From the repository root:
 
 ```sh
-make -j2 -f cli/native.mk
+make -j2 -f link/handshake/native.mk
 blood pkg fetch
 blood test --engine native forward/
 blood check forward/
@@ -30,6 +30,7 @@ They bring up only the isolated namespace's own loopback.
 
 ```sh
 python3 forward/check-exec.py ./exec-local --large
+python3 forward/check-results.py ./exec-local
 python3 forward/check-tools.py ./tool-local
 python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
@@ -77,6 +78,50 @@ worker ID and socket path in a private directory for each job, and an exact
 per-device, per-generation host policy. `forward.revoke(worker, removal)`
 requires an owner/generation match and a same-UID cleanup acknowledgment.
 Unconfirmed cleanup is `.Incomplete`, not success. No durable jobs in this API.
+
+## Tracked commands and result descriptors
+
+`forward.submit(mut stream, id, args, shell, 0, 1, 2)` and
+`forward.status(mut stream, id)` each open a fresh `exec` stream. Submit
+once, then query. `forward.valid_id` requires exactly 32 lowercase hex
+digits. The CLI supplies the ID or generates 128 random bits before dialing.
+Pass the checked host request to `forward.serve_request(mut stream, request,
+account_shell, store)`, or use the `Tracked` policy with `serve_live`.
+`store` must be a dedicated absolute 0700 directory on a local filesystem.
+Keep this directory private: its 0600 records include **exact command
+arguments**, which may be sensitive. Never delete or replace claims while
+IDs can recur. A device with `exec` controls this account, including its
+files; this is not tamper-proof storage.
+
+The host persists an exclusive claim and syncs the directory before launch.
+The key is the verified device, grant generation and ID. Duplicate submissions
+return metadata only. Different command bytes are refused. A query never
+starts work. Missing, incomplete or abandoned claims return `unknown`.
+The process group still ends on a reset. If cleanup observes its actual exit
+or signal that result can be queried; the ledger does not store stdout/stderr.
+`running` means the claim is active, not that any particular side effect has
+occurred. A new caller-generated ID is a **new operation**, not a retry.
+
+`forward.write_result(fd, id, outcome)` writes one JSON line on a descriptor
+>= 3, independent of the remote command's stdout/stderr. `result_json`
+returns the object without a newline. A real exit 255 remains 255 and yields
+`{"id":"…","state":"exit","code":255}`. Other states are `signal` with a
+`signal` number, `refused`, `not_started`, `running` and `unknown`. A client
+that never dispatched must distinguish its own `connection` error before
+`submit`; after a possible dispatch, a lost reply means `unknown`, never
+`not_started`. To exercise the API without credentials:
+
+```sh
+d=$(mktemp -d)
+id=0123456789abcdef0123456789abcdef
+./exec-local submit "$d" "$id" 3 'exit 255' 3>"$d/result"
+./exec-local status "$d" "$id"
+```
+
+Tracked params start with byte 32 (submit) or 33 (query), 32 ASCII ID bytes,
+then the original command bytes on submit only. After acceptance, byte 1
+enters the normal command stream. Byte 2 returns just state and value bytes
+(1 exit, 2 signal, 3 not started, 4 running, 5 unknown, 6 refused).
 
 ## Forwarding API
 
@@ -127,9 +172,20 @@ fail closed. The Ansible test sets `ssh_args = -T`, `pipelining = True`,
 control sockets, compression or a PTY. The local test alias is `fixture`.
 
 Call `forward.import_ssh()` **only** on an explicit request. It reads a
-regular owner-only-source `~/.ssh/config` (no symlinks or hard links), never
+regular owner-owned `~/.ssh/config` (no symlinks or hard links), never
 opens a key or follows an include and never writes settings. It suggests
 literal `Host`, `HostName`, `User`, `Port` (0 means unspecified) and a single
 `ProxyJump` alias. Identity-file directives are not imported. Unsupported
 matching, shell commands, duplicate names or conflicting fields reject the
 whole import. A suggestion supplies no trust or authorization.
+
+### Ansible 2.19.15: raw and shell are different
+
+The two-pass `lineinfile` play changes the file once. `shell` reports exit
+255 as a task failure and writes once with either zero or one SSH retry. In
+contrast, stock `raw` treats a genuine exit 255 as unreachable; it wrote once
+with zero retries and **twice** with one retry. Leave retries off for raw,
+non-idempotent work. The built-in SSH plugin does not consume a typed result
+descriptor or assign a stable request ID. Each extra tool invocation is a
+new operation and cannot be deduplicated as a retransmission. `check-tools.py`
+exercises this limitation; it is not an Ansible plugin.
