@@ -1,0 +1,199 @@
+namespace forward
+
+priv const STDIN: u8 = 0
+priv const STDOUT: u8 = 1
+priv const STDERR: u8 = 2
+priv const STATUS: u8 = 3
+priv const SIGNAL: u8 = 4
+priv const FAILED: u8 = 5
+
+@derive(Copy)
+pub enum Exit { Code(u8), Signal(u8) }
+
+pub fn Exit.status(result: Exit) -> u8 {
+    match result {
+        .Code(code) => code,
+        .Signal(sig) => 128 + sig,
+    }
+}
+
+pub fn command(argv: Vec<str>, shell: bool) -> Vec<u8> fails { Error } {
+    if argv.is_empty() || (shell && argv.len() != 1) || (!shell && argv[0].is_empty()) {
+        fail .InvalidCommand
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if shell { 1 } else { 0 })
+    for arg in argv {
+        if arg.len() >= 65000 - b.len() || arg.contains("\0") { fail .InvalidCommand }
+        b.push_str(arg)
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn valid(params: [u8]) -> bool {
+    if params.len() < 2 || params.len() > 65000 || params[params.len() - 1] != 0 { return false }
+    if params[0] == 0 { return params[1] != 0 }
+    if params[0] != 1 { return false }
+    for i in 1..params.len() - 1 {
+        if params[i] == 0 { return false }
+    }
+    true
+}
+
+priv fn start(params: [u8], shell: str) -> Child needs { Posix } fails { Error } {
+    if !valid(params) { fail .InvalidCommand }
+    if params[0] == 0 { return spawn(params[1..params.len()]) }
+    if !shell.starts_with("/") || shell.contains("\0") { fail .InvalidCommand }
+    let args = std.bytes.Bytes.new()
+    args.push_str(shell)
+    args.push_str("\0-c\0")
+    args.push_bytes(params[1..params.len()])
+    spawn(args)
+}
+
+pub fn Child.result(mut child: Child, mut frame: Frame) -> bool needs { Posix } fails { Error } {
+    if child.pid <= 0 {
+        frame.header(FAILED, 0)
+        return true
+    }
+    let value: i32 = 0
+    let pid = Posix.waitpid(child.pid, mut value, 1) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return false }
+            child.pid = -1
+            fail .Io
+        }
+    }
+    if pid == 0 { return false }
+    child.pid = -1
+    let sig = value & 127
+    frame.header(if sig == 0 { STATUS } else { SIGNAL }, 1)
+    frame.bytes[HEADER] = if sig == 0 { ((value >> 8) & 255).to_u8() } else { sig.to_u8() }
+    true
+}
+
+priv fn pump(mut stream: link.Stream, mut child: Child) needs { Posix, std.sys.Net } fails { Error } {
+    let fd = stream.borrow().raw_fd()
+    let inbound = Frame.new()
+    let outbound = Frame.new()
+    let eof = false
+    let done = false
+    let prefer_error = false
+    loop {
+        let drained = child.output < 0 && child.error < 0
+        if drained && !outbound.pending() {
+            if done { return }
+            done = child.result(mut outbound)?
+        }
+        let events = [
+            watch(fd, !inbound.pending(), outbound.pending() || stream.pending()),
+            watch(child.input, false, inbound.pending()),
+            watch(child.output, !outbound.pending(), false),
+            watch(child.error, !outbound.pending(), false),
+        ]
+        // Keep the stream watched for a reset even with a full input pipe.
+        events[0].fd = fd
+        events[0].events = events[0].events | 8192
+        wait(mut events, if drained && !done { 10 } else { -1 })?
+        if events[0].ready & 8248 != 0 { fail .Unknown }
+        if events[0].writable() { outbound.send(mut stream)? }
+        if events[0].readable() && !inbound.pending() && inbound.receive(mut stream)? {
+            if eof || inbound.data.view_of()[0] != STDIN { fail .Protocol }
+            if !inbound.pending() {
+                eof = true
+                close_fd(mut child.input)
+            }
+            if child.input < 0 { inbound.clear() }
+        }
+        if events[1].writable() && !inbound.drain(child.input)? {
+            close_fd(mut child.input)
+            inbound.clear()
+        }
+        if events[3].readable() && (prefer_error || !events[2].readable()) {
+            if !outbound.fill(child.error, STDERR)? { close_fd(mut child.error) }
+            prefer_error = false
+        } else if events[2].readable() {
+            if !outbound.fill(child.output, STDOUT)? { close_fd(mut child.output) }
+            prefer_error = true
+        }
+    }
+}
+
+/// Dispatch only after the link has checked the current user's exec grant.
+pub fn serve(mut stream: link.Stream, request: link.Request, shell: str)
+    needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
+    if request.kind != "exec" || !request.principal.has("exec") {
+        stream.refuse(403, "exec not permitted")?
+        fail .Refused
+    }
+    if !valid(request.params) {
+        stream.refuse(400, "invalid exec command")?
+        fail .InvalidCommand
+    }
+    let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
+    defer guard.restore()
+    stream.accept()?
+    stream.set_nonblocking(true)?
+    let child = start(request.params, shell)?
+    defer child.dispose()
+    pump(mut stream, mut child)?
+    stream.set_nonblocking(false)?
+    stream.finish()?
+    // Drain in-flight input after an early exit so close cannot reset the reply.
+    let scratch = std.bytes.Bytes.new()
+    while stream.read(mut scratch, BLOCK)? != 0 { scratch.clear() }
+}
+
+pub fn client(mut stream: link.Stream, args: Vec<str>, shell: bool, input: i32, output: i32, error: i32) -> Exit
+    needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
+    let params = command(args, shell)?
+    stream.open("exec", params)?
+    if stream.reply()? is .Refuse { .. } { fail .Refused }
+    let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
+    defer guard.restore()
+    stream.set_nonblocking(true)?
+    let reply = relay(mut stream, input, output, error)?
+    stream.set_nonblocking(false)?
+    stream.finish()?
+    let tail = std.bytes.Bytes.new()
+    if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+    reply
+}
+
+/// Keep the request side open after logical EOF; a reset must still cancel the job.
+priv fn relay(mut stream: link.Stream, input: i32, output: i32, error: i32) -> Exit
+    needs { Posix, std.sys.Net } fails { Error } {
+    let fd = stream.borrow().raw_fd()
+    let inbound = Frame.new()
+    let outbound = Frame.new()
+    let eof = input < 0
+    if eof { outbound.header(STDIN, 0) }
+    loop {
+        let target = if inbound.pending() && inbound.data.view_of()[0] == STDOUT { output } else { error }
+        let events = [
+            watch(fd, !inbound.pending(), outbound.pending() || stream.pending()),
+            watch(input, !eof && !outbound.pending(), false),
+            watch(target, false, inbound.pending()),
+        ]
+        wait(mut events, -1)?
+        if events[0].readable() && !inbound.pending() && inbound.receive(mut stream)? {
+            let tag = inbound.data.view_of()[0]
+            if tag == FAILED && !inbound.pending() { fail .Spawn }
+            if tag == STATUS || tag == SIGNAL {
+                if inbound.size != HEADER + 1 { fail .Protocol }
+                let code = inbound.data.view_of()[HEADER]
+                if tag == STATUS { return .Code(code) }
+                if code == 0 || code > 64 { fail .Protocol }
+                return .Signal(code)
+            }
+            if (tag != STDOUT && tag != STDERR) || !inbound.pending() { fail .Protocol }
+        }
+        if events[0].writable() { outbound.send(mut stream)? }
+        if events[1].readable() && !outbound.fill(input, STDIN)? {
+            eof = true
+            outbound.header(STDIN, 0)
+        }
+        if events[2].writable() && !inbound.drain(target)? { fail .Io }
+    }
+}
