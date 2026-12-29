@@ -1,4 +1,4 @@
-namespace forward.fixture
+namespace forward.local
 
 priv fn job(socket: str) -> link.Worker {
     link.Worker { id: "job", owner: "test-device", generation: 1, kind: "exec", socket: socket.clone() }
