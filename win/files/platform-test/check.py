@@ -86,6 +86,9 @@ class TestCopyPlatform(unittest.TestCase):
         self.call("publish", 21, path=directory, remote="data")
         self.assertFalse((directory / ".shh-partials").exists())
         self.call("publish", path=directory, remote="new.bin")
+        installed = (directory / "new.bin").stat()
+        self.assertEqual(installed.st_mtime_ns, 1700000000123456700)
+        self.assertEqual(installed.st_atime_ns, 1700000000123456700)
         self.assertEqual((directory / "new.bin").read_bytes(), PAYLOAD)
         self.assertEqual((directory / "Data").read_bytes(), b"unrelated")
 

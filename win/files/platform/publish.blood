@@ -12,6 +12,20 @@ pub fn validate_metadata(metadata: LocalMetadata, size: u64) fails { Error } {
         || !valid_time(metadata.times.access) || !valid_time(metadata.times.modified) { fail .Unsupported }
 }
 
+priv fn file_time(t: std.os.Timespec) -> std.rt.WinFileTime {
+    let ticks = std.rt.WIN_FILETIME_UNIX_EPOCH_TICKS + t.sec.to_u64() * 10000000 + t.nsec.to_u64() / 100
+    std.rt.WinFileTime { lo: (ticks & 0xffffffff).to_u32(), hi: (ticks >> 32).to_u32() }
+}
+
+priv fn set_times(file: std.os.Fd, times: std.os.FileTimes) needs { Native } fails { Error } {
+    let ok = std.os.with_win32_handle(file.borrow()) { h =>
+        let access = file_time(times.access)
+        let modified = file_time(times.modified)
+        Native.set_time(h, .None, mut access, mut modified)
+    } ?? 0
+    if ok == 0 { fail .Denied }
+}
+
 priv fn unchanged(expected: Option<Stamp>, actual: Option<Stamp>) -> bool {
     match (expected, actual) {
         (.None, .None) => true,
@@ -65,7 +79,7 @@ pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     } ?? fail Error.Unsafe
     defer { let _ = Native.close(handle) }
     if file_id(handle)? != stage.id { fail .Changed }
-    std.os.futimens(stage.file.borrow().raw_fd(), metadata.times)?
+    set_times(stage.file, metadata.times)?
     let _ = ea(stage.file, TOKEN, [], true)?
     let _ = ea(stage.file, BINDING, [], true)?
     std.os.sync(stage.file)?

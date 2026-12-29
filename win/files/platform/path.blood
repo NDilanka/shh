@@ -82,8 +82,8 @@ priv fn close_guards(handles: Vec<u64>) needs { Native } {
 /// Follow a validated local path from its drive root, never through an unpinned ancestor.
 pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
     needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
-    let local = std.text.from_utf8_slice(local) catch { _ => fail Error.Name }
-    let full = absolute(local, cwd)?
+    let text = std.text.from_utf8_slice(local) catch { _ => fail Error.Name }
+    let full = absolute(text, cwd)?
     if full.len() > 32760 || full.ends_with("\\") { fail .Name }
     let root = full[..3].clone()
     let tail = full[3..].clone()
