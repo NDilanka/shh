@@ -1,0 +1,89 @@
+namespace term
+
+/// The registry has already durably reserved the owner, generation and
+/// socket. Only the machine's installed worker sibling is executable here.
+pub fn start(worker: link.Worker, request: link.Request) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if request.kind != "terminal" || !valid_params(request) || !request.principal.has("terminal") ||
+        worker.kind != "terminal" || worker.owner != request.principal.device ||
+        worker.generation != request.principal.generation || !valid_id(worker.id) {
+        fail std.sys.io(.Denied, "terminal creation")
+    }
+    let exe = std.sys.Fs.read_link("/proc/self/exe")?
+    let dir = std.path.parent(exe) ?? ""
+    if dir.is_empty() { fail std.sys.io(.Invalid, "worker directory") }
+    let cmd = std.sys.command("$dir/shh-term-worker")
+    cmd.args = ["worker", worker.socket.clone(), worker.id.clone(), worker.owner.clone(), "${worker.generation}"]
+    let opts = std.sys.SpawnOptions {
+        detached: true, own_group: true, reset_sigpipe: true, stdin: .Null, stdout: .Capture, stderr: .Null,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let response = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut response, 5000000000) ?? 0
+    if n != 5 || !response.view_of().eq(b"ready") {
+        child.abort()
+        fail std.sys.io(.BrokenPipe, "terminal failed to start")
+    }
+    match child.detach() {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: failed, error }) => {
+            failed.abort()
+            fail error
+        },
+    }
+}
+
+pub fn revoke(worker: link.Worker, removal: link.Revocation) -> link.Cleanup needs { Sys } {
+    if worker.kind != "terminal" || removal.device.is_empty() || removal.generation == 0 { return .Incomplete }
+    let fd = Sys.unix(worker.socket, 0)
+    if fd < 0 { return .Incomplete }
+    defer { let _ = Sys.close(fd) }
+    if Sys.nonblock(fd) != 0 { return .Incomplete }
+    let command = std.bytes.Bytes.new()
+    frame(mut command, PRINCIPAL, removal.generation, removal.device)
+    notice(mut command, END, 0)
+    if !flush(fd, mut command) || !command.is_empty() || Sys.poll([fd], 1, 3000) != 1 { return .Incomplete }
+    let ack = std.bytes.Bytes.new()
+    if receive(fd, mut ack) <= 0 { return .Incomplete }
+    if removal.owns(worker) && ack.view_of().eq(b"stopped") { return .Stopped }
+    if !removal.owns(worker) && ack.view_of().eq(b"detached") { return .Detached }
+    .Incomplete
+}
+
+priv fn account(field: i32) -> str needs { Sys } {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(4096, 0)
+    let n = Sys.account(mut buf.slice_mut(0, 4096), field)
+    if n <= 0 { return "" }
+    buf.truncate(n.to_u64())
+    buf.to_str() ?? ""
+}
+
+priv fn worker_main(args: Vec<str>) -> u8
+    needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if args.len() != 5 || !valid_id(args[2]) { return 255 }
+    let worker = link.Worker {
+        socket: args[1].clone(), id: args[2].clone(), kind: "terminal",
+        owner: args[3].clone(), generation: std.num.parse_u64(args[4]) ?? 0,
+    }
+    let user = account(0)
+    let home = account(1)
+    let shell = account(2)
+    if user.is_empty() || !home.starts_with("/") || !shell.starts_with("/") || worker.generation == 0 { return 255 }
+    let options = pty.SpawnOptions {
+        cwd: home.clone(),
+        env: .Clear([
+            ("TERM", "xterm-256color"), ("LANG", "C.UTF-8"), ("HOME", home),
+            ("SHELL", shell.clone()), ("USER", user.clone()), ("LOGNAME", user),
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ]),
+    }
+    worker_loop(worker, shell, options, true)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sys, pty.PtySys, std.os.Libc } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] != "worker" { return 255 }
+        worker_main(args)
+    }
+}

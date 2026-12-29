@@ -1,0 +1,319 @@
+namespace term
+
+priv const WINDOW: u64 = 16384
+
+priv struct Session {
+    priv leader: u32
+    priv age: u64 = 0
+    priv limit: u64
+    priv prompt: bool = false
+    priv screen: vt.Terminal = vt.Terminal.new(24, 80)
+    priv history: Transcript = Transcript {}
+    priv received: u64 = 0
+    priv confirmed: u64 = 0
+    priv status: Option<u64> = .None
+    priv writer: str = ""
+    priv lease: Vec<u8> = []
+}
+
+priv struct Device {
+    priv fd: i32 = -1
+    priv request: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv who: str = ""
+    priv viewer: bool = false
+    priv partial: bool = false
+    priv opened: bool = false
+    priv redraw: bool = true
+    priv waiting: bool = false
+    priv sent: u64 = 0
+    priv painted: u64 = 0
+    priv history_end: Option<u64> = .None
+    priv finished: bool = false
+}
+
+priv fn request(mut d: Device, mut s: Session, p: pty.Pty) -> bool needs { pty.PtySys } {
+    while d.request.len() >= HEADER && d.pending.is_empty() {
+        let h = header(d.request.view_of())
+        if h.length > MAX_INPUT { return false }
+        if d.request.len() < HEADER + h.length { break }
+        if d.viewer && h.kind != PAINTED { return false }
+        if h.kind == INPUT {
+            if !d.opened || s.status.is_some() || h.number != s.received || h.length == 0 { return false }
+            d.pending.push_bytes(d.request.view_of()[HEADER..HEADER + h.length])
+        } else if h.length != 0 {
+            return false
+        } else if h.kind == SIZE && valid_size(h.number) {
+            let rows = h.number >> 16
+            let cols = h.number & 65535
+            if rows != s.screen.rows() || cols != s.screen.cols() {
+                if s.status.is_none() {
+                    p.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) catch {
+                        std.sys.IoError { .. } => return false,
+                    }
+                }
+                s.screen.resize(rows, cols)
+                d.redraw = true
+            }
+        } else if h.kind == PAINTED && d.opened && h.number >= d.painted && h.number <= d.sent {
+            d.painted = h.number
+            if d.sent == d.painted { d.waiting = false }
+        } else if h.kind == CONFIRMED && d.opened && h.number >= s.confirmed && h.number <= s.received {
+            s.confirmed = h.number
+        } else {
+            return false
+        }
+        d.request.consume(HEADER + h.length)
+    }
+    true
+}
+
+priv fn next_output(mut d: Device, mut s: Session) -> bool {
+    if !d.opened || d.finished || !d.reply.is_empty() { return true }
+    if d.history_end is .Some(end) {
+        replay(s.history, mut d.sent, end, mut d.reply)
+        if d.sent == end {
+            notice(mut d.reply, FINISHED, 0)
+            d.finished = true
+        }
+        return true
+    }
+    if d.waiting { return true }
+    let end = s.history.end
+    if (d.partial && d.sent < end) || end - d.sent > WINDOW { d.redraw = true }
+    if d.redraw {
+        if d.sent != d.painted { return true }
+        let bytes = picture(mut s.screen)
+        if bytes.len() > MAX_PICTURE { return false }
+        frame(mut d.reply, PICTURE, end, bytes)
+        d.sent = end
+        d.waiting = true
+        // Never forward the tail of a partially parsed VT command or scalar.
+        d.partial = !at_boundary(s.screen)
+        d.redraw = false
+        return true
+    }
+    if d.sent < end && d.sent - d.painted < WINDOW {
+        replay(s.history, mut d.sent, end, mut d.reply)
+    }
+    if d.sent == end && s.status is .Some(status) {
+        notice(mut d.reply, FINISHED, status)
+        d.finished = true
+    }
+    true
+}
+
+priv fn detach(mut d: Device) needs { Sys } {
+    if d.fd >= 0 { let _ = Sys.close(d.fd) }
+    d = Device {}
+}
+
+priv fn service(mut d: Device, mut s: Session, child: pty.Pty, master: i32, events: i32) -> bool needs { Sys, pty.PtySys } {
+    if (events & 16) != 0 {
+        let n = receive(d.fd, mut d.request)
+        if n == 0 || n == -1 || d.history_end.is_some() || d.request.len() > 2 * CHUNK { return false }
+    }
+    if !request(mut d, mut s, child) { return false }
+    if !d.pending.is_empty() {
+        let n = Sys.write(master, d.pending.view_of())
+        if n == -1 || n == 0 { return false }
+        if n > 0 {
+            d.pending.consume(n.to_u64())
+            s.prompt = false
+            s.received += n.to_u64()
+            if d.pending.is_empty() { notice(mut d.reply, APPLIED, s.received) }
+        }
+    }
+    if !next_output(mut d, mut s) { return false }
+    flush(d.fd, mut d.reply)
+}
+
+priv fn code(status: pty.ExitStatus) -> u64 {
+    match status {
+        .Exited(n) => n.to_u64(),
+        .Signaled(n) => 128 + n.to_u64(),
+        .Unknown => 255,
+    }
+}
+
+priv fn sign_off(mut d: Device, who: str) needs { Sys } {
+    if d.who == who { detach(mut d) }
+}
+
+priv fn open_device(mut next: Device, mut writer: Device, mut viewer: Device, mut history: Device, mut s: Session, worker: link.Worker) -> bool needs { Sys, std.sys.Random, std.sys.Fs } {
+    let n = receive(next.fd, mut next.request)
+    if n == 0 || n == -1 { detach(mut next); return false }
+    if next.request.len() < HEADER { return false }
+    let principal = header(next.request.view_of())
+    if principal.kind != PRINCIPAL || principal.length == 0 || principal.length > 255 || principal.number == 0 {
+        detach(mut next)
+        return false
+    }
+    let at = HEADER + principal.length
+    if next.request.len() < at + HEADER { return false }
+    let id = std.text.from_utf8_slice(next.request.view_of()[HEADER..at]) ?? ""
+    let who = "${principal.number}:$id"
+    let h = header(next.request.view_of()[at..])
+    if h.kind == DESCRIBE {
+        let line = summary(worker, s, writer.fd >= 0 || viewer.fd >= 0, jobs(s.leader))
+        let _ = Sys.write(next.fd, line)
+        detach(mut next)
+        return false
+    }
+    if h.kind == END {
+        if id == worker.owner && principal.number == worker.generation { return true }
+        sign_off(mut writer, who)
+        sign_off(mut viewer, who)
+        sign_off(mut history, who)
+        if who == s.writer { s.lease.clear() }
+        let _ = Sys.write(next.fd, "detached")
+        detach(mut next)
+        return false
+    }
+    if h.kind == HISTORY {
+        detach(mut history)
+        history = Device { fd: next.fd, who, opened: true, history_end: .Some(s.history.end) }
+        next = Device {}
+        return false
+    }
+    if h.kind == VIEW {
+        detach(mut viewer)
+        viewer = Device { fd: next.fd, who, opened: true, viewer: true }
+        notice(mut viewer.reply, READY, 0)
+        next = Device {}
+        return false
+    }
+    if !valid_size(h.number) { detach(mut next); return false }
+    if h.kind == RESUME && h.length == LEASE {
+        if next.request.len() < at + HEADER + LEASE { return false }
+        let ticket = next.request.view_of()[at + HEADER..at + HEADER + LEASE]
+        if s.writer != who || !ticket.eq(s.lease) {
+            notice(mut next.reply, REPLACED, 0)
+            let _ = flush(next.fd, mut next.reply)
+            detach(mut next)
+            return false
+        }
+    } else if h.kind == SIZE && h.length == 0 {
+        s.lease = std.sys.Random.bytes(LEASE) catch {
+            std.os.Errno { .. } => { detach(mut next); return false },
+        }
+        s.writer = who.clone()
+    } else {
+        detach(mut next)
+        return false
+    }
+    // A disconnected writer can resume only its own incarnation. A late
+    // reconnect must never take back the PTY from a newer explicit attach.
+    detach(mut writer)
+    writer = Device { fd: next.fd, who, opened: true }
+    let hello = std.bytes.Bytes.new()
+    hello.push_bytes(s.lease)
+    hello.push_str(worker.id)
+    frame(mut writer.reply, READY, s.received, hello.view_of())
+    if h.kind == SIZE && s.confirmed < s.received { notice(mut writer.reply, UNKNOWN, s.confirmed) }
+    notice(mut writer.request, SIZE, h.number)
+    writer.request.push_bytes(next.request.view_of()[at + HEADER + h.length..])
+    next = Device {}
+    false
+}
+
+priv fn supervise(worker: link.Worker, listener: i32, mut child: pty.Pty, mut ack: i32) -> u8
+    needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(master) = child.wait_handle().as_raw_fd() else { return 255 }
+    if Sys.nonblock(master) != 0 || Sys.nonblock(listener) != 0 { return 255 }
+    let s = Session { leader: child.process_id().raw(), limit: idle_limit(std.sys.Env.var("SHH_IDLE_DAYS") ?? "7") }
+    let d = Device {}
+    let viewer = Device {}
+    let next = Device {}
+    let history = Device {}
+    defer { detach(mut d) }
+    defer { detach(mut viewer) }
+    defer { detach(mut next) }
+    defer { detach(mut history) }
+    let data = std.bytes.Bytes.new()
+    let events: Vec<vt.Event> = []
+    let clock = std.time.Timer.start()
+    let last: u64 = 0
+    while true {
+        let now = clock.elapsed_ms()
+        s.age = now
+        if d.fd >= 0 || viewer.fd >= 0 || history.fd >= 0 { last = now }
+        if s.limit > 0 && now - last >= s.limit {
+            if s.status.is_some() { return 0 }
+            if s.prompt && idle(s.prompt, Sys.foreground(master) == s.leader.to_i32(), jobs(s.leader)) { return 0 }
+            last = now
+        }
+        let pty_fd = if child.is_eof() { -1 } else { master }
+        let interests: u32 = 5 | 64 | 512 | 1024
+        if d.pending.is_empty() && d.reply.len() < CHUNK { interests |= 16 }
+        if !d.pending.is_empty() { interests |= 8 }
+        if !d.reply.is_empty() { interests |= 32 }
+        if !viewer.reply.is_empty() { interests |= 2048 }
+        let timeout: i32 = if child.is_eof() && s.status.is_none() { 10 } else { 10000 }
+        if d.pending.is_empty() && d.request.len() >= HEADER &&
+            d.request.len() >= HEADER + header(d.request.view_of()).length { timeout = 0 }
+        let poll = Sys.poll([listener, pty_fd, d.fd, next.fd, history.fd, viewer.fd], interests, timeout)
+        if poll < 0 { return 255 }
+        if d.fd >= 0 && !service(mut d, mut s, child, master, poll) { detach(mut d) }
+        if viewer.fd >= 0 && !service(mut viewer, mut s, child, master, poll >> 6) { detach(mut viewer) }
+        if (poll & 64) != 0 && next.fd >= 0 {
+            if open_device(mut next, mut d, mut viewer, mut history, mut s, worker) {
+                ack = next.fd
+                next.fd = -1
+                return 0
+            }
+            if d.fd >= 0 && !service(mut d, mut s, child, master, 0) { detach(mut d) }
+        }
+        if (poll & 1) != 0 && next.fd < 0 { next.fd = Sys.accept(listener) }
+        if history.fd >= 0 {
+            let _ = next_output(mut history, mut s)
+            if !flush(history.fd, mut history.reply) || (history.finished && history.reply.is_empty()) {
+                detach(mut history)
+            }
+        }
+        if d.finished && d.reply.is_empty() { return 0 }
+        if (poll & 4) != 0 && !child.is_eof() {
+            data.clear()
+            let n = child.read_some(mut data) catch { std.sys.IoError { .. } => return 255 }
+            if n > 0 {
+                retain(mut s.history, data.view_of())
+                s.screen.feed(data.view_of())
+                events.clear()
+                s.screen.drain_events(mut events)
+                s.prompt = false
+                for event in events {
+                    if event is .PromptMark(mark) { s.prompt = mark is .CommandStart }
+                }
+                last = now
+            }
+        }
+        if child.is_eof() && s.status.is_none() {
+            if child.try_wait() is .Some(status) { s.status = .Some(code(status)) }
+        }
+        if d.fd >= 0 && !next_output(mut d, mut s) { detach(mut d) }
+        if viewer.fd >= 0 && !next_output(mut viewer, mut s) { detach(mut viewer) }
+    }
+    255
+}
+
+priv fn worker_loop(worker: link.Worker, shell: str, options: pty.SpawnOptions, ready: bool) -> u8
+    needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let listener = Sys.unix(worker.socket, 1)
+    if listener < 0 { return 255 }
+    defer {
+        let _ = Sys.close(listener)
+        let _ = try std.sys.Fs.remove(worker.socket)
+    }
+    let child = pty.Pty.spawn(shell, ["-l"], options) catch { std.sys.IoError { .. } => return 255 }
+    let ack: i32 = -1
+    let result = if ready && (try std.sys.Stdio.write_out("ready")).is_err() { 255u8 } else {
+        supervise(worker, listener, mut child, mut ack)
+    }
+    let status = child.kill_and_close()
+    if ack >= 0 {
+        if !(status is .Unknown) { let _ = Sys.write(ack, "stopped") }
+        let _ = Sys.close(ack)
+    }
+    result
+}

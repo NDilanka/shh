@@ -1,0 +1,14 @@
+Package {
+    name: "term"
+    version: "0.1.0"
+    caps: [.Net, .Env, .Stdio, .Random, .Process, .Fs, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "link", caps: [.Net] },
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["shh_term_*"]
+        linux: Link { c_sources: ["linux.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}

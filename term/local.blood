@@ -1,0 +1,101 @@
+namespace term
+
+priv fn local_host(move stream: link.Stream, a: link.Access) needs { Sys, std.sys.Net } fails { std.sys.IoError } {
+    defer stream.close()
+    let principal = link.Principal {
+        device: "fixture", generation: 1, rights: ["terminal", "attach.read", "attach.write"],
+    }
+    let r = stream.request(principal)?
+    serve(mut stream, r, .Some(a.clone()))?
+}
+
+priv fn local_client(folder: str, mode: Mode) -> u8 needs { Sys, Tty, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
+    let access = link.Access { worker, share: .None, grantee: "", generation: 0 }
+    let c = Client.start(mode, "default")?
+    defer c.close()
+    let (kind, body) = c.opener()
+    while true {
+        let result = local_attempt(mut c, access, kind, body)?
+        match result {
+            .Done { status } => return status,
+            .Unknown => return 255,
+            .Resume { kind: resume, params: data } => {
+                if resume != "attach" { return 255 }
+                kind = resume
+                body = data
+            },
+        }
+    }
+    255
+}
+
+priv fn local_attempt(mut c: Client, access: link.Access, kind: str, body: Vec<u8>) -> link.Continuation
+    needs { Sys, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (client, host) = link.pair()?
+    let queue = std.sync.Channel.new<link.Stream>(1)
+    defer queue.close_drain({ move left => left.close() })
+    match queue.send(move host) {
+        .Ok(_) => (),
+        .Err(.Full(left)) | .Err(.Closed(left)) => {
+            left.close()
+            client.close()
+            return .Unknown
+        },
+    }
+    let result = scope {
+        let task = fork {
+            if (try queue.recv()) is .Ok(s) { (try local_host(move s, access)).is_ok() } else { false }
+        }
+        let status: link.Continuation = if (try client.open(kind, body)).is_ok() && (try client.reply()) is .Ok(.Accept) {
+            run(mut c, mut client)
+        } else { .Unknown }
+        client.close()
+        let _ = task.join()
+        status
+    }
+    result
+}
+
+priv fn local_launch(folder: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (client, host) = link.pair()?
+    defer client.close()
+    defer host.close()
+    let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
+    let principal = link.Principal { device: "fixture", generation: 1, rights: ["terminal"] }
+    let open = std.bytes.Bytes.new()
+    open.push_bytes(b"\x01\x00")
+    notice(mut open, SIZE, 24 * 65536 + 80)
+    client.open("terminal", open.view_of())?
+    let r = host.request(principal)?
+    start(worker, r)?
+}
+
+pub fn run_fixture() -> u8 needs { Sys, Tty, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    let args = std.os.args()
+    if args.len() < 2 { return 255 }
+    let folder = args[1]
+    if args[0] == "launch" { return if (try local_launch(folder)).is_ok() { 0 } else { 255 } }
+    if args[0] == "list" {
+        let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
+        let text = describe(worker) ?? "state unknown"
+        return if (try std.sys.Stdio.write_out("$text\n")).is_ok() { 0 } else { 255 }
+    }
+    if args[0] == "serve" && args.len() == 3 {
+        let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
+        let options = pty.SpawnOptions { cwd: folder.clone() }
+        return worker_loop(worker, args[2], options, false)
+    }
+    if args[0] == "remove" && args.len() == 3 {
+        let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
+        let removal = link.Revocation { device: args[2].clone(), generation: 1 }
+        return if removal.confirmed(worker, revoke(worker, removal)) { 0 } else { 255 }
+    }
+    let mode: Mode = match args[0] {
+        "attach" => .Attach,
+        "view" => .View,
+        "history" => .History,
+        _ => return 255,
+    }
+    local_client(folder, mode) ?? 255
+}

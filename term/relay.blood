@@ -1,0 +1,116 @@
+namespace term
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 255 { return false }
+    for ch in id.chars() {
+        if !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+            !(ch >= '0' && ch <= '9') && ch != '-' && ch != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_params(r: link.Request) -> bool {
+    let data = r.params.view_of()
+    if data.len() < 2 + HEADER || data[0] != 1 { return false }
+    let at = data[1].to_u64() + 2
+    if at + HEADER > data.len() { return false }
+    let h = header(data[at..])
+    if data.len() != at + HEADER + h.length { return false }
+    if r.kind == "terminal" {
+        return at == 2 && h.kind == SIZE && valid_size(h.number) && h.length == 0
+    }
+    if r.kind != "attach" || at == 2 { return false }
+    if h.kind == VIEW || h.kind == HISTORY { return h.number == 0 && h.length == 0 }
+    valid_size(h.number) && ((h.kind == SIZE && h.length == 0) || (h.kind == RESUME && h.length == LEASE))
+}
+
+pub fn worker_id(request: link.Request) -> Option<str> {
+    if !valid_params(request) || request.kind != "attach" { return .None }
+    let at = request.params[1].to_u64() + 2
+    let id = std.text.from_utf8_slice(request.params.view_of()[2..at]) ?? ""
+    if valid_id(id) { .Some(move id) } else { .None }
+}
+
+priv fn allowed(a: link.Access, r: link.Request) -> bool {
+    let p = r.principal
+    if a.worker.kind != "terminal" || !valid_id(a.worker.id) || !valid_params(r) { return false }
+    if r.kind == "terminal" { return a.owns(p) && p.has("terminal") }
+    if worker_id(r) != .Some(a.worker.id.clone()) { return false }
+    let kind = r.params[2 + r.params[1].to_u64()]
+    if kind == VIEW || kind == HISTORY { a.can_read(p) } else { a.can_write(p) }
+}
+
+priv fn pull(mut stream: link.Stream, mut data: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = stream.read(mut data, CHUNK) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    n > 0
+}
+
+priv fn push(mut stream: link.Stream, mut data: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = stream.write(data.view_of()) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    data.consume(n)
+}
+
+priv fn relay(mut stream: link.Stream, fd: i32, opener: [u8]) needs { Sys, std.sys.Net } fails { std.sys.IoError } {
+    let upstream = std.bytes.Bytes.new()
+    let downstream = std.bytes.Bytes.new()
+    upstream.push_bytes(opener)
+    let eof = false
+    stream.set_nonblocking(true)?
+    while true {
+        let interests: u32 = 0
+        if !eof && upstream.len() < CHUNK { interests |= 1 }
+        if stream.pending() || !downstream.is_empty() { interests |= 2 }
+        if !eof && downstream.len() < CHUNK { interests |= 4 }
+        if !eof && !upstream.is_empty() { interests |= 8 }
+        if eof && !stream.pending() && downstream.is_empty() {
+            stream.set_nonblocking(false)?
+            stream.finish()?
+            return
+        }
+        let poll = Sys.poll([stream.borrow().raw_fd(), if eof { -1 } else { fd }], interests, -1)
+        if poll < 0 { fail std.sys.io(.BrokenPipe, "terminal poll") }
+        if (poll & 1) != 0 && !pull(mut stream, mut upstream)? { return }
+        if (poll & 2) != 0 { push(mut stream, mut downstream)? }
+        if (poll & 4) != 0 {
+            let got = receive(fd, mut downstream)
+            if got == 0 { eof = true }
+            if got == -1 { fail std.sys.io(.BrokenPipe, "terminal worker") }
+        }
+        if (poll & 8) != 0 && !flush(fd, mut upstream) { fail std.sys.io(.BrokenPipe, "terminal input") }
+    }
+}
+
+/// Host dispatch passes a current grant and closes the stream on removal.
+/// The worker sees only this host-built identity prefix, not peer claims.
+pub fn serve(mut stream: link.Stream, request: link.Request, access: Option<link.Access>) needs { Sys, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(a) = access else {
+        stream.refuse(404, "terminal unavailable")?
+        return
+    }
+    if !allowed(a, request) {
+        stream.refuse(403, "terminal access denied")?
+        return
+    }
+    let fd = Sys.unix(a.worker.socket, 0)
+    if fd < 0 {
+        stream.refuse(404, "terminal unavailable")?
+        return
+    }
+    defer { let _ = Sys.close(fd) }
+    if Sys.nonblock(fd) != 0 {
+        stream.refuse(503, "terminal unavailable")?
+        return
+    }
+    let open = std.bytes.Bytes.new()
+    frame(mut open, PRINCIPAL, request.principal.generation, request.principal.device)
+    let at = request.params[1].to_u64() + 2
+    open.push_bytes(request.params.view_of()[at..])
+    stream.accept()?
+    relay(mut stream, fd, open.view_of())?
+}

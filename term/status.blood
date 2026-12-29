@@ -1,0 +1,100 @@
+namespace term
+
+priv const DESCRIBE: u8 = 10
+priv const DAY_MS: u64 = 86400000
+
+priv fn idle_limit(value: str) -> u64 {
+    if value == "never" { return 0 }
+    let days = std.num.parse_u64(value) ?? 0
+    if days > 3650 { return 0 }
+    days * DAY_MS
+}
+
+priv struct Jobs {
+    priv names: str = ""
+    priv leader: bool = false
+    priv other: bool = false
+    priv complete: bool = false
+}
+
+priv fn process_name(pid: u32) -> str needs { std.sys.Fs } {
+    let comm = std.sys.Fs.read_text("/proc/$pid/comm") ?? ""
+    let text: str = ""
+    for ch in comm.trim().chars() {
+        if ch >= 32 && ch <= 126 { std.text.push_char(mut text, ch) } else { text.push("?") }
+    }
+    if text.is_empty() { "unknown" } else { text }
+}
+
+// The foreground group alone misses stopped jobs and background pipelines.
+// Read names only, never command lines, environment, scrollback or typing.
+priv fn jobs(leader: u32) -> Jobs needs { Sys, std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return Jobs {} }
+    let result = Jobs { complete: true }
+    for entry in entries {
+        let n = std.num.parse_u64(entry.name) ?? 0
+        if n == 0 || n > 2147483647 { continue }
+        let pid = n.to_u32()
+        let sid = Sys.session(pid)
+        if sid < 0 { result.complete = false }
+        if sid != leader.to_i32() { continue }
+        if pid == leader { result.leader = true } else { result.other = true }
+        if result.names.len() < 500 {
+            if !result.names.is_empty() { result.names.push(", ") }
+            result.names.push(process_name(pid))
+        }
+    }
+    result
+}
+
+priv fn idle(prompt: bool, foreground: bool, list: Jobs) -> bool {
+    prompt && foreground && list.complete && list.leader && !list.other
+}
+
+priv fn summary(worker: link.Worker, s: Session, attached: bool, list: Jobs) -> str {
+    let state = if attached { "attached" } else { "detached" }
+    let names = if s.status.is_some() { "exited" } else if list.names.is_empty() { "unknown" } else { list.names.clone() }
+    let extra = if !list.complete || list.names.len() >= 500 { " (partial)" } else { "" }
+    let policy = if s.limit == 0 { "no idle expiry" } else { "idle expiry ${s.limit / DAY_MS}d" }
+    "${worker.id}  $state  age ${s.age / 1000}s  $names$extra  $policy"
+}
+
+pub fn describe(worker: link.Worker) -> Option<str> needs { Sys } {
+    if worker.kind != "terminal" { return .None }
+    let fd = Sys.unix(worker.socket, 0)
+    if fd < 0 { return .None }
+    defer { let _ = Sys.close(fd) }
+    if Sys.nonblock(fd) != 0 { return .None }
+    let cmd = std.bytes.Bytes.new()
+    frame(mut cmd, PRINCIPAL, worker.generation, worker.owner)
+    notice(mut cmd, DESCRIBE, 0)
+    if !flush(fd, mut cmd) || !cmd.is_empty() { return .None }
+    let response = std.bytes.Bytes.new()
+    while response.len() < 1024 {
+        if Sys.poll([fd], 1, 1500) != 1 { return .None }
+        let n = receive(fd, mut response)
+        if n < 0 { return .None }
+        if n == 0 {
+            let text = response.to_str() ?? ""
+            if text.is_empty() { return .None }
+            for ch in text.chars() { if ch < 32 || ch > 126 { return .None } }
+            return .Some(move text)
+        }
+    }
+    .None
+}
+
+test "expiry requires an idle prompt and positive evidence of an empty session" {
+    let list = Jobs { leader: true, complete: true }
+    assert idle(true, true, list)
+    assert !idle(false, true, list)
+    assert !idle(true, false, list)
+    list.other = true
+    assert !idle(true, true, list)
+    list.other = false
+    list.complete = false
+    assert !idle(true, true, list)
+    assert idle_limit("7") == 604800000
+    assert idle_limit("never") == 0
+    assert idle_limit("bad") == 0
+}
