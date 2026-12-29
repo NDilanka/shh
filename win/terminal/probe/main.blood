@@ -29,18 +29,21 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
     std.sys.Stdio.eprintln("ready")
     let keys = std.bytes.Bytes.new()
-    for _ in 0..800 {
+    for _ in 0..240 {
         let ready = c.poll(a.borrow(), 4, 80)
         if ready < 0 { return 20 }
         if ready & 4 != 0 {
             if c.read(mut keys) <= 0 { return 21 }
             if mode == "cancel" { return if keys.view_of().eq(b"\x03") { 22 } else { 23 } }
         }
-        if mode == "normal" && c.size() != size && keys.len() >= 5 {
+        if mode == "normal" && c.size() == size - (2u64 << 16) && keys.len() >= 5 {
             return if keys.view_of().eq(b"a\x03\xe2\x9c\x93") { 0 } else { 24 }
         }
     }
-    25
+    if keys.is_empty() { return 25 }
+    if keys.len() < 5 { return 28 }
+    if c.size() == size { return 29 }
+    30
 }
 
 pub fn main() -> u8 {

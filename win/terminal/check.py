@@ -70,6 +70,9 @@ def inspect_and_resize(screen):
     rect = info.viewport
     rect.bottom -= 2
     assert rect.bottom > rect.top and kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
+    check = Screen()
+    assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(check))
+    assert check.viewport.bottom - check.viewport.top == rect.bottom - rect.top
 
 
 def run(exe, mode, expected):
@@ -86,8 +89,7 @@ def run(exe, mode, expected):
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
                 if mode == "normal":
-                    with screen_buffer() as active:
-                        inspect_and_resize(active)
+                    inspect_and_resize(out)
                     keyboard(source, "a\x03\u2713")
                 else:
                     keyboard(source, "\x03")
