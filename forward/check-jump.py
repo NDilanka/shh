@@ -108,8 +108,11 @@ def exchange(root, boundary, c, wrong):
                         print("wrong C refused" if wrong else "C marker verified", len(sizes), "datagrams")
                     finally:
                         b.stdin.close()
-                        if not b.stderr.closed and not select.select([b.stderr], [], [], 2)[0]:
+                        try:
+                            assert b.wait(timeout=6) == 0, "jump did not finish in both directions"
+                        except subprocess.TimeoutExpired:
                             b.terminate()
+                            raise
         finally:
             if a.poll() is None:
                 a.terminate()

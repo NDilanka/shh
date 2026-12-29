@@ -1,5 +1,30 @@
 namespace forward
 
+test "a terminal result without reverse FIN or a truncated receipt is never success" {
+    provide { std.sys.Host, Posix } {
+        let (client, host) = link.pair()?
+        defer client.close()
+        assert (try host.send(b"\x03\0\x01\0")).is_ok()
+        host.reset()
+        let exit: Option<Exit> = try exchange(mut client, -1, 1, 2)
+        assert exit.is_none()
+        for partial in [true, false] {
+            let (query, record) = link.pair()?
+            defer query.close()
+            if partial {
+                assert (try record.send(b"\x01")).is_ok()
+                assert (try record.finish()).is_ok()
+                record.close()
+            } else {
+                assert (try record.send(b"\x01\0")).is_ok()
+                record.reset()
+            }
+            let outcome: Option<Outcome> = try cached(mut query)
+            assert outcome.is_none()
+        }
+    }
+}
+
 test "request keys use exact 128-bit lowercase hex and JSON separates signal, exit and loss" {
     let id = "0123456789abcdef0123456789abcdef"
     assert valid_id(id)
@@ -17,8 +42,9 @@ test "claim lookup is scoped to the current principal and grant" {
         let id = "f0123456789abcde0123456789abcdef"
         let principal = link.Principal { device: "first", generation: 1, rights: ["exec"] }
         let cmd = command(["true"], false)?
-        let first = claim(root.path(), principal, id, cmd)?
+        let first = claim(root.path(), principal, id, cmd, DEFAULT_CLAIMS)?
         match move first {
+            .Full => assert false,
             .Owned(handle) => {
                 let Record { fd } = move handle
                 defer { let _ = Posix.close(fd) }
@@ -29,8 +55,9 @@ test "claim lookup is scoped to the current principal and grant" {
         for i in 0..3 {
             if i == 1 { principal.generation = 2 }
             if i == 2 { principal.generation = 1; principal.device = "other" }
-            let result = claim(root.path(), principal, id, b"")?
+            let result = claim(root.path(), principal, id, b"", DEFAULT_CLAIMS)?
             match move result {
+                .Full => assert false,
                 .Previous(outcome) => assert outcome == (if i == 0 { Outcome.Exit(42) } else { Outcome.Unknown }),
                 .Owned(handle) => {
                     let Record { fd } = move handle

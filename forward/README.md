@@ -23,6 +23,9 @@ blood build jump_lab.main -o ./jump-lab
 dependency. A normal consumer declares `Dep { name: "forward", caps:
 [.Net, .Process, .Env, .Stdio], allow_ffi: true }` plus `Dep { name: "link", caps: [.Net] }`.
 No extra workspace grants are needed.
+When using the static encrypted adapter, declare `handshake` before `forward`
+in `deps` so GNU ld sees the TLS archives before the digest's `libcrypto`.
+The local build requires OpenSSL 3 development headers and `libcrypto`.
 
 `exec-local` runs both sides over a local `link.pair()`. It does not authenticate,
 contact another machine or implement an SSH fallback. The host uses `/bin/sh`
@@ -42,10 +45,11 @@ python3 forward/check-results.py ./exec-local
 python3 forward/check-tools.py ./tool-local
 python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
+unshare -Urn sh -c 'ip link set lo up && python3 forward/check-recovery.py ./exec-local'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-jump.py ./jump-lab ./exec-local'
 ```
 
-Repeat the five commands with `./exec-wire` and `./tool-wire` in place of
+Repeat the six commands with `./exec-wire` and `./tool-wire` in place of
 `./exec-local` and `./tool-local` to exercise the authenticated QUIC trial
 adapter on loopback. The trial uses disposable keys and a fixed test principal.
 It is not pairing, a production daemon, or an independent security review.
@@ -98,10 +102,34 @@ digits. The CLI supplies the ID or generates 128 random bits before dialing.
 Pass the checked host request to `forward.serve_request(mut stream, request,
 account_shell, store)`, or use the `Tracked` policy with `serve_live`.
 `store` must be a dedicated absolute 0700 directory on a local filesystem.
-Keep this directory private: its 0600 records include **exact command
-arguments**, which may be sensitive. Never delete or replace claims while
-IDs can recur. A device with `exec` controls this account, including its
-files; this is not tamper-proof storage.
+Each private 0600 record contains a format byte, an OpenSSL SHA-256 digest
+and optionally two result bytes. Digest input: u16 length and scoped name
+(device, generation, ID and NUL), then u16 length and the exact encoded
+command, both big-endian. Stdin is streamed after admission, not part of
+the identity. The ledger contains no command text, arguments, stdin or
+output. Metadata still reveals the device, ID, timing and outcome. Someone
+with read access can test guesses about a predictable command. An `exec`
+grant controls the account, so this is not tamper-proof storage.
+
+The default cap counts **4096 entries per dedicated store directory** across
+all devices and generations, including old, partial and unrecognized records.
+Every fresh `submit` (shell or literal argv) consumes one slot, even if the
+child cannot start. A generated ID counts just like a caller-supplied one.
+`status`, duplicate IDs, `forward.client` and `forward.tool` (Git, rsync,
+Ansible) do not allocate claims. Neither does a terminal session.
+
+At capacity the host refuses new claims with code 507. `submit` writes
+`shh: command ledger full; the host must raise the limit without deleting
+claims` to the error descriptor and returns `Refused`. Existing ID queries
+and repeats still work. The host can explicitly call
+`serve_request_limited(mut stream, request, shell, store, 8192)` with the
+**same directory** (hard maximum 65536). This is a host API, not a remote
+flag. Do not delete, rotate or truncate claims to make room. If the hard
+maximum is reached, stop accepting new submissions until a larger durable
+store can preserve every prior claim. Version 1 experiment records, which
+included arguments, remain byte-for-byte unchanged and return `unknown`
+for both status and resubmission. Use only disposable data and private
+directories. Do not promote old test stores to real use.
 
 The host persists an exclusive claim and syncs the directory before launch.
 The key is the verified device, grant generation and ID. Duplicate submissions
@@ -151,6 +179,29 @@ not decoded peer input. Require `forward.local`, `forward.reverse` or
 SOCKS5 supports no-auth CONNECT to 127.0.0.1 or literal `localhost` on a
 listed port only. Bind to a trusted local machine: loopback is not a user ACL.
 
+### Recover a listener, not a byte stream
+
+For reconnecting clients hold `let state = forward.Ports.start(route)?`
+and `defer state.close()`. Open `state.opener()` on an authenticated stream,
+require `Accept`, and call `forward.run_ports(mut state, mut stream,
+cancel_fd, on_ready)`. Only `.Resume { kind, params }` requests a new
+connection. Authenticate again, open exactly that route, require a fresh
+acceptance and call `run_ports` again. A refusal is terminal. A clean close
+finishes both stream directions. There is no replay of accepted sockets,
+in-flight data, or partial application requests. Existing clients see their
+old sockets close; fresh connections use the same local listener.
+
+For reverse endpoints keep one `forward.Bindings.new()` per owner and
+route with `defer bindings.close()`. After every authentication check the
+current policy, then `bindings.serve(mut stream, request, route,
+allowed_ports, cancel_fd)?`. A reset can retain the host listener, including
+an OS-assigned port, while the host waits for a new approved stream. A clean
+shutdown retires it. Do not retain it after revocation, lease expiry, policy
+failure or a generation change. Binding another endpoint on resume is not a
+valid alternative. The fixture injects one hard reset at the stream edge,
+establishes a fresh authenticated trial connection and counts the requests.
+It also tests a changed generation. It does not simulate a daemon restart.
+
 Params: direction byte (reverse = 1), then listener and destination, each a
 big-endian u16 port, byte path length and path. A reverse listener replies
 with its actual u16 port after acceptance. Payload records use the same header
@@ -199,3 +250,10 @@ non-idempotent work. The built-in SSH plugin does not consume a typed result
 descriptor or assign a stable request ID. Each extra tool invocation is a
 new operation and cannot be deduplicated as a retransmission. `check-tools.py`
 exercises this limitation; it is not an Ansible plugin.
+
+`shell` only helps when its structured response arrives. After a lost reply,
+both `raw` and `shell` can write twice if an outer retry starts a new call.
+For a nonrepeatable operation, use the Blood API directly: persist a random
+ID and its intended device before submitting once, disable outer retries and
+call `status` with that ID after interruption. Never deduplicate by command
+text. A termination signal does not undo a write that already happened.

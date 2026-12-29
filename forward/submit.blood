@@ -38,7 +38,15 @@ pub fn submit(mut stream: link.Stream, id: str, args: Vec<str>, shell: bool,
     let cmd = command(args, shell) catch { Error.InvalidCommand => return .NotStarted, _ => ? }
     if !valid_id(id) { return .NotStarted }
     stream.open("exec", envelope(id, cmd)?)?
-    if stream.reply()? is .Refuse { .. } { return .Refused }
+    if stream.reply()? is .Refuse { code, .. } {
+        let result = refused(mut stream)?
+        if code == 507 && error >= 0 {
+            let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
+            defer guard.restore()
+            put(error, b"shh: command ledger full; the host must raise the limit without deleting claims\n")?
+        }
+        return result
+    }
     let response = read_exact(mut stream, 1)?
     match response.view_of()[0] {
         CACHED => cached(mut stream)?,
@@ -59,18 +67,32 @@ pub fn submit(mut stream: link.Stream, id: str, args: Vec<str>, shell: bool,
 pub fn status(mut stream: link.Stream, id: str) -> Outcome
     needs { std.sys.Net } fails { Error, std.sys.IoError } {
     stream.open("exec", envelope(id, b"")?)?
-    if stream.reply()? is .Refuse { .. } { return .Refused }
+    if stream.reply()? is .Refuse { .. } { return refused(mut stream)? }
     let response = read_exact(mut stream, 1)?
     if response.view_of()[0] != CACHED { fail .Protocol }
     cached(mut stream)?
 }
 
-pub fn serve_request(mut stream: link.Stream, request: link.Request, shell: str, store: str)
-    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
-    dispatch(mut stream, request, shell, store, -1)?
+priv fn refused(mut stream: link.Stream) -> Outcome needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    stream.finish()?
+    let tail = std.bytes.Bytes.new()
+    if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+    .Refused
 }
 
-priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, store: str, cancel: i32)
+pub fn serve_request(mut stream: link.Stream, request: link.Request, shell: str, store: str)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    serve_request_limited(mut stream, request, shell, store, DEFAULT_CLAIMS)?
+}
+
+/// `limit` is host policy, never a request parameter. Raise it in place,
+/// without replacing the directory or forgetting any admitted request.
+pub fn serve_request_limited(mut stream: link.Stream, request: link.Request, shell: str, store: str, limit: i32)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    dispatch(mut stream, request, shell, store, -1, limit)?
+}
+
+priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, store: str, cancel: i32, limit: i32)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
     let params = request.params.view_of()
     if params.is_empty() || (params[0] != QUERY && params[0] != SUBMIT) {
@@ -88,11 +110,18 @@ priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, sto
     }
     let id = std.text.from_utf8_slice(params[1..33]) ?? ""
     if !valid_id(id) { stream.refuse(400, "invalid request id")?; fail .InvalidCommand }
-    let admission = claim(store, request.principal, id, params[33..])?
+    let admission = claim(store, request.principal, id, params[33..], limit)?
     match move admission {
+        .Full => {
+            stream.refuse(507, "command ledger full")?
+            let tail = std.bytes.Bytes.new()
+            if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+        }
         .Previous(outcome) => {
             if outcome is .Refused {
                 stream.refuse(409, "request id already used for different content")?
+                let tail = std.bytes.Bytes.new()
+                if stream.read(mut tail, 1)? != 0 { fail .Protocol }
                 return
             }
             stream.accept()?

@@ -1,10 +1,37 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <openssl/evp.h>
 #include <stdbool.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+bool shh_forward_digest(const unsigned char *data, size_t size, unsigned char *out, size_t capacity) {
+    size_t written = 0;
+    return capacity == 32 && EVP_Q_digest(NULL, "SHA256", NULL, data, size, out, &written)
+        && written == capacity;
+}
+
+int shh_forward_count(int dir, int limit) {
+    int copy = openat(dir, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (copy < 0) return -1;
+    DIR *d = fdopendir(copy);
+    if (!d) { close(copy); return -1; }
+    int count = 0;
+    while (count < limit) {
+        errno = 0;
+        struct dirent *entry = readdir(d);
+        if (!entry) {
+            if (errno) count = -1;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) count++;
+    }
+    closedir(d);
+    return count;
+}
 
 int shh_forward_store(const char *path, size_t size) {
     if (!size || path[size - 1]) return -1;

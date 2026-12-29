@@ -109,56 +109,141 @@ pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
 pub fn Listener.close(mut l: Listener) needs { Posix } {
     close_fd(mut l.fd)
     if l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
+    l.inode = 0
 }
 
 /// `route` and `ports` must come from the host's per-device allowlist, not the opener.
 pub fn serve_forward(mut stream: link.Stream, request: link.Request, route: Route, ports: Vec<u16>, cancel: i32)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
-    if !route.allowed(request) || (route.dynamic && ports.is_empty()) {
+    let bindings = Bindings.new()
+    defer bindings.close()
+    bindings.serve(mut stream, request, route, ports, cancel)?
+}
+
+/// One host registration per owner and route. The owner must close it on
+/// removal, expiry or cancellation, also when no stream is attached.
+pub linear struct Bindings {
+    priv owner: str = ""
+    priv generation: u64 = 0
+    priv kind: str = ""
+    priv params: Vec<u8>
+    priv listener: Listener
+    priv retired: bool = false
+}
+
+pub fn Bindings.new() -> Bindings {
+    Bindings { params: [], listener: Listener { path: [] } }
+}
+
+pub fn Bindings.close(move b: Bindings) needs { Posix } {
+    b.listener.close()
+    let Bindings { .. } = move b
+}
+
+/// Supply newly verified permissions, route and allowed destinations for
+/// every attachment. A previous grant is never sufficient to resume.
+pub fn Bindings.serve(mut b: Bindings, mut stream: link.Stream, request: link.Request,
+    route: Route, ports: Vec<u16>, cancel: i32)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    let initial = b.owner.is_empty()
+    if !initial && b.owner != request.principal.device {
+        stream.refuse(403, "forward owner mismatch")?
+        fail .Refused
+    }
+    if b.retired || !route.allowed(request) || (route.dynamic && ports.is_empty())
+        || (!initial && (b.generation != request.principal.generation || b.kind != request.kind
+            || !b.params.view_of().eq(request.params.view_of()))) {
+        b.listener.close()
+        b.retired = true
         stream.refuse(403, "forward not permitted")?
         fail .Refused
     }
-    if route.reverse {
-        let listener = Listener.open(route.listener) catch {
+    if initial && route.reverse {
+        b.listener = Listener.open(route.listener) catch {
             Error.Io => {
                 stream.refuse(409, "listener unavailable")?
                 fail .Io
             }
             _ => ?
         }
-        defer listener.close()
-        stream.accept()?
-        let notice = std.bytes.Bytes.new()
-        notice.push_u16_be(listener.port)
-        stream.send(notice.view_of())?
-        multiplex(mut stream, listener.fd, route, ports, cancel)?
-    } else {
-        stream.accept()?
-        multiplex(mut stream, -1, route, ports, cancel)?
     }
+    if initial {
+        b.owner = request.principal.device.clone()
+        b.generation = request.principal.generation
+        b.kind = request.kind.clone()
+        b.params = request.params.clone()
+    }
+    stream.accept()?
+    if route.reverse {
+        let notice = std.bytes.Bytes.new()
+        notice.push_u16_be(b.listener.port)
+        stream.send(notice.view_of())?
+    }
+    multiplex(mut stream, b.listener.fd, route, ports, cancel)?
+    b.listener.close()
+    b.retired = true
 }
 
-pub fn forward_ports(mut stream: link.Stream, route: Route, cancel: i32, ready: u16 -> ())
-    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+pub linear struct Ports {
+    priv route: Route
+    priv params: Vec<u8>
+    priv listener: Listener
+    priv expected: u16
+}
+
+pub fn Ports.start(route: Route) -> Ports needs { Posix } fails { Error } {
     let params = route.params()?
-    if route.reverse {
-        stream.open(route.kind(), params)?
-        if stream.reply()? is .Refuse { .. } { fail .Refused }
+    let listener = if route.reverse { Listener { path: [] } } else { Listener.open(route.listener)? }
+    Ports { route: route.clone(), params: move params, listener: move listener, expected: route.listener.port }
+}
+
+pub fn Ports.opener(p: Ports) -> (str, Vec<u8>) { (p.route.kind(), p.params.clone()) }
+
+pub fn Ports.close(move p: Ports) needs { Posix } {
+    p.listener.close()
+    let Ports { .. } = move p
+}
+
+priv fn attach_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: u16 -> ())
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    if p.route.reverse {
         let notice = std.bytes.Bytes.new()
         while notice.len() < 2 {
             let need = 2 - notice.len()
             if stream.read(mut notice, need)? == 0 { fail .Unknown }
         }
         let port = std.bytes.load_u16_be(notice.view_of(), 0)
-        if route.listener.port != 0 && route.listener.port != port { fail .Protocol }
+        if (p.expected != 0 && p.expected != port) || (port == 0 && p.route.listener.path.is_empty()) {
+            fail .Protocol
+        }
+        p.expected = port
         ready(port)
-        multiplex(mut stream, -1, route, [], cancel)?
     } else {
-        let listener = Listener.open(route.listener)?
-        defer listener.close()
-        stream.open(route.kind(), params)?
-        if stream.reply()? is .Refuse { .. } { fail .Refused }
-        ready(listener.port)
-        multiplex(mut stream, listener.fd, route, [], cancel)?
+        ready(p.listener.port)
     }
+    multiplex(mut stream, p.listener.fd, p.route, [], cancel)?
+}
+
+/// Only an authenticated, accepted stream enters here. Resume requests the
+/// identical listener, never an old client socket or an outstanding write.
+pub fn run_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: u16 -> ()) -> link.Continuation
+    needs { Posix, std.sys.Net, std.sys.Process } {
+    attach_ports(mut p, mut stream, cancel, ready) catch {
+        Error.Unknown | std.sys.IoError { .. } => {
+            let (kind, params) = p.opener()
+            return .Resume { kind: move kind, params: move params }
+        }
+        Error.Protocol | Error.Io | Error.InvalidCommand | Error.Spawn | Error.Refused => return .Unknown,
+    }
+    .Done { status: 0 }
+}
+
+pub fn forward_ports(mut stream: link.Stream, route: Route, cancel: i32, ready: u16 -> ())
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    let p = Ports.start(route)?
+    defer p.close()
+    let (kind, params) = p.opener()
+    stream.open(kind, params)?
+    if stream.reply()? is .Refuse { .. } { fail .Refused }
+    attach_ports(mut p, mut stream, cancel, ready)?
 }

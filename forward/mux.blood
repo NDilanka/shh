@@ -174,7 +174,14 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
     let incoming = Frame.new()
     let outgoing = Frame.new()
     let slots = Vec.filled<Slot>(SLOTS, Slot.empty())
-    defer { for i in 0..SLOTS { close_fd(mut slots[i].fd) } }
+    defer {
+        for i in 0..SLOTS {
+            if slots[i].fd >= 0 {
+                Posix.abort(slots[i].fd)
+                close_fd(mut slots[i].fd)
+            }
+        }
+    }
     let events = Vec.filled<Event>(SLOTS + 3, watch(-1, false, false))
     let next: u64 = 0
     loop {
@@ -192,13 +199,20 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
         events[SLOTS + 1] = watch(fd, true, sending)
         events[SLOTS + 2] = watch(cancel, true, false)
         wait(mut events.items.slice_mut(0, SLOTS + 3), if !sending && control { 0 } else { -1 })?
-        if events[SLOTS + 2].readable() { return }
+        if events[SLOTS + 2].readable() {
+            end_stream(mut stream, mut incoming)?
+            return
+        }
         if events[SLOTS + 1].writable() { outgoing.send(mut stream)? }
         if events[SLOTS + 1].readable() && incoming.receive(mut stream)? {
             let data = incoming.data.view_of()
             if data.len() < PREFIX { fail .Protocol }
             slots[data[HEADER].to_u64()].receive(listener >= 0, route, ports, data[0], data[PREFIX..])?
             incoming.clear()
+        }
+        if incoming.finished {
+            end_stream(mut stream, mut incoming)?
+            return
         }
         if events[SLOTS].readable() && free < SLOTS {
             let client = Posix.accept(listener) catch {
