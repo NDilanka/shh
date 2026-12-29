@@ -64,7 +64,9 @@ pub fn validate_output(run: str) -> str needs { std.sys.Fs, std.os.Libc } {
     try {
         let root = std.sys.Fs.stat(path)?
         let space = Capacity {}
-        inspect_output(path, "", mut space, root.dev, 0)?
+        let why = inspect_output(path, "", mut space, root.dev, 0)?
+        if why == "" && space.bytes < 1073741824 - 49152 { put("$run/preview", "large")? }
+        why
     } catch {
         std.sys.IoError { kind, .. } => io_reason(kind),
         std.os.Errno { code } => io_reason(std.sys.io_of(code, path).kind),

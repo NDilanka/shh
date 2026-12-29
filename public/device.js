@@ -139,7 +139,7 @@ export async function connect(api, mount) {
       }
       draw();
       // A tailnet or loopback host can be reachable even when Chrome reports offline.
-      if (row.queued) {
+      if (row.queued && action !== 'status') {
         const proof = await post(row.queued.signed);
         const receipt = await verify(row.pin, proof);
         if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');

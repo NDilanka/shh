@@ -1,6 +1,6 @@
 import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {mkdirSync,readFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,unlinkSync} from 'node:fs';
 import {join} from 'node:path';
 import {once} from 'node:events';
 import {createServer} from 'node:net';
@@ -27,6 +27,7 @@ export async function setup(kind){
   write(source,'step.py',`import socket,os,time
 from pathlib import Path
 s=socket.create_connection(('127.0.0.1',${listener.address().port}))
+${kind==='oversize'?"if 'step' in Path('notes.txt').read_text(): open('full','wb').truncate(1073741825)":''}
 with Path('notes.txt').open('a') as f: f.write('step\\n')
 if not os.fork():
     for fd in [0,1,2]: os.close(fd)
@@ -106,6 +107,16 @@ async function exercise(kind){
     const choice=kind==='deny'?'deny':'approve';
     const b=dev.sign(`A1!${dev.key}!${choice}!${second}`);
     const result=await post(job,b);
+    if(kind==='oversize'){
+      assert(result.startsWith('R1!held!'));
+      assert.equal(read(job,'next/reason'),'size');
+      assert.equal(cli('--current'),v2);
+      assert.equal(t.actions(),2);
+      assert.equal(await post(job,b),result);
+      assert.equal(t.actions(),2);
+      console.log('oversize second result held explicitly; no repeated action');
+      return;
+    }
     const status=kind==='change'?'stale':'applied';
     assert(result.startsWith(`R1!${status}!`));
     const n=kind==='approve'?2:1;
@@ -125,13 +136,36 @@ async function exercise(kind){
       assert.equal(read(job,'next/outcome'),'denied');
     }else assert.equal(read(live.slice(2),'notes.txt'),'New work');
     await stop(host);
-    await launch(job,args);
+    if(kind==='approve'){
+      assert.equal(cli('--undo','3'),'ok 4');
+      // Keep the durable switch plan but lose the transient result at both boundaries.
+      unlinkSync(join(job,'result'));
+      unlinkSync(join(job,'next/result'));
+    }
+    const restarted=await launch(job,args);
+    const check=async()=>post(job,dev.sign(`S1!${dev.key}!check!all`));
+    const observed=(await check()).split('!');
+    assert.equal(observed[3],status);
+    if(kind==='approve'){
+      assert.equal(observed[8],'changes');
+      assert(cli('--current').startsWith('4 '));
+    }
     assert.equal(await post(job,a),receipt);
     assert.equal(await post(job,b),result);
     assert.equal(t.actions(),n);
+    if(kind==='approve'){
+      // Inconsistent records are not proof that the action never started.
+      await stop(restarted);
+      unlinkSync(join(job,'next/result'));
+      unlinkSync(join(job,'next/decision'));
+      await launch(job,args);
+      assert.equal((await check()).split('!')[3],'unknown');
+      assert((await post(job,b)).startsWith('R1!unknown!'));
+      assert.equal(t.actions(),n);
+    }
     console.log(kind,'same session, new IDs, no inherited permission, actions',n);
   }finally{await t.finish()}
 }
 if(import.meta.url===new URL('file://'+process.argv[1]).href){
-  for(const kind of process.argv.length>2?process.argv.slice(2):['approve','change','deny','binary','large','invisible','long'])await exercise(kind);
+  for(const kind of process.argv.length>2?process.argv.slice(2):['approve','change','deny','binary','large','invisible','long','oversize'])await exercise(kind);
 }

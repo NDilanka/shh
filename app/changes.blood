@@ -109,6 +109,12 @@ priv fn project_changes(rows: str) -> str fails { std.Malformed, Invalid } {
 }
 
 priv fn result_changes(q: str, fields: Vec<str>) -> str fails { std.Malformed, Invalid } {
+    if fields.len() >= 9 && fields[2] == q && fields[8] == "large" {
+        return "<p>The output exceeds the 48 KiB text preview limit. Open the complete managed version on the host.</p>"
+    }
+    if fields.len() >= 9 && fields[2] == q && fields[8] == "large-changes" {
+        return "<p>The list of changed files exceeds 48 KiB. Review the complete managed version on the host.</p>"
+    }
     if fields.len() < 9 || fields[2] != q || !(fields[8] == "complete" || fields[8] == "changes") {
         return "<p>No full comparison is available here. Check the managed workspace on the host.</p>"
     }

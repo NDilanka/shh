@@ -52,9 +52,9 @@ priv fn versions(rows: Vec<str>) -> str fails { std.Malformed, Invalid } {
     "<p>All changed files. Quoted text shows line breaks as <strong>\\n</strong>.</p>$html"
 }
 
-priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool) -> bool fails { std.Malformed, Invalid } {
+priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool, confirmed: bool) -> bool fails { std.Malformed, Invalid } {
     if r.previous == "" { return true }
-    if !proof || receipt[1] != "applied" || receipt[2] != receipt[6] || receipt[5] != "approve" { return false }
+    if !proof || !confirmed && receipt[1] != "applied" || receipt[2] != receipt[6] || receipt[5] != "approve" { return false }
     let prior = review(receipt[6])?
     prior.previous == "" && prior.baseline == r.baseline && prior.revision == r.previous
 }

@@ -226,15 +226,16 @@ priv fn materialize(p: Project) -> str
         helper.push(x.clone())
     }
     let _ = projection(p, helper)?
+    std.sys.Fs.symlink(path, "output")?
+    let space = Capacity { managed: true }
+    let why = inspect_output(path, p.lower, mut space, std.sys.Fs.stat(path)?.dev, 0)?
+    if why != "" { return why }
     let expected = merged_digest(p)?
     let hash = seal(path)?
     if expected != "$hash  -\n" { return "changed" }
     put("after", hash)?
-    std.sys.Fs.symlink(path, "output")?
-    let space = Capacity { managed: true }
-    let why = inspect_output(path, p.lower, mut space, std.sys.Fs.stat(path)?.dev, 0)?
     std.os.sync_dir(p.root)?
-    why
+    ""
 }
 
 priv fn undo(dir: str, expected: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio }

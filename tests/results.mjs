@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {join} from 'node:path';
 import {mkdirSync,statSync} from 'node:fs';
-import {fixture,launch,read,write,clean,origin,exists,hostBinary} from './harness.mjs';
+import {fixture,launch,read,write,clean,origin,exists,hostBinary,until} from './harness.mjs';
 import {model} from './model.mjs';
 
 const {chromium}=createRequire(import.meta.url)('playwright-core');
@@ -31,17 +31,18 @@ async function review(dir,invitation){
 }
 
 try{
-  for(const name of ['project','deletion','zero']){
+  for(const name of ['project','deletion','zero','large','slow']){
     const dir=fixture();
-    const action=name==='zero'?"python3 -c 'import unittest as u; u.TextTestRunner().run(u.TestSuite())'":
+    const action=name==='large'?'truncate -s 49153 report':
+      name==='slow'?'echo run >> runs && sleep 13':name==='zero'?"python3 -c 'import unittest as u; u.TextTestRunner().run(u.TestSuite())'":
       'rm cart_test.py && chmod u+x app.sh && echo update >> notes.txt';
     const close=await model(dir,action);
     const path=join(dir,'work');
     try{
-      if(name!=='zero'){
+      if(name==='project'||name==='deletion'){
         write(path,'cart_test.py','def test_total(): assert total() == 5\n');
         write(path,'app.sh','echo checked\n');
-      }else{
+      }else if(name==='zero'){
         const oracle=spawnSync('/usr/bin/python3',['-c',
           `import unittest as u; assert u.TextTestRunner().run(u.TestSuite()).testsRun==0`],{cwd:path});
         assert.equal(oracle.status,0);
@@ -69,11 +70,28 @@ try{
         await page.getByText(/No changes since import/).waitFor();
         await shot(page,'baseline-verified');
       }
+      const requests=[];
+      page.on('request',req=>{
+        if(req.url()===origin+'/api')requests.push(req.postData().slice(0,2));
+      });
       await page.locator('[data-action=approve]').click();
+      if(name==='slow'){
+        await page.getByText('Outcome unknown',{exact:true}).waitFor({timeout:14000});
+        await until(()=>exists(dir,'result'));
+        const count=requests.length;
+        await page.locator('[data-action=status]').click();
+        await page.getByText('Signed host update',{exact:true}).waitFor();
+        assert(requests.length>count&&requests.slice(count).every(type=>type==='S1'));
+        assert.equal(requests.filter(type=>type==='A1').length,1);
+        assert.equal(read(dir,'output/runs'),'run');
+      }
       await page.getByText('Command completed',{exact:true}).waitFor();
       await page.getByText(/Test counts not verified/).waitFor();
       assert.equal(read(dir,'outcome'),'completed');
-      if(name!=='zero'){
+      if(name==='large'){
+        await page.getByText(/exceeds the 48 KiB text preview limit/).waitFor();
+        assert.equal(statSync(join(dir,'output/report')).size,49153);
+      }else if(name==='project'||name==='deletion'){
         const result=await page.locator('.result-card').innerText();
         assert(result.includes('Removed')&&result.includes('cart_test.py'));
         assert(result.includes('app.sh')&&result.includes('0600 → 0700'));
@@ -81,7 +99,7 @@ try{
         assert(!exists(dir,'output/cart_test.py')&&exists(path,'cart_test.py'));
         assert(statSync(join(dir,'output/app.sh')).mode&0o100);
         assert(read(dir,'output/notes.txt').endsWith('update'));
-      }else{
+      }else if(name==='zero'){
         await page.getByText('No file changes observed.',{exact:true}).waitFor();
       }
       await shot(page,name+'-result');

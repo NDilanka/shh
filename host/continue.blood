@@ -27,7 +27,7 @@ priv fn changed_inputs(p: Project) -> str needs { std.sys.Fs }
     let before = "${p.root}/base"
     if std.sys.Fs.stat(before)?.mode != std.sys.Fs.stat(p.lower)?.mode { fail Unavailable {} }
     let changes = ""
-    compare_trees(before, p.lower, "", mut changes)?
+    compare_trees(Comparison { before: before.clone(), after: p.lower.clone() }, mut changes)?
     let rows = ""
     let count = 0u64
     for line in changes.split("\n") {

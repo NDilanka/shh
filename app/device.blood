@@ -230,7 +230,8 @@ priv fn outcome(r: Review, value: Outcome) -> str {
     let receipt = "<div class='permit'>${icon("shield")}<div><strong>$stamp</strong><p>Revision ${r.revision[0..12]}</p></div></div>"
     let flag = if state == "stale" { "<div class='flag'>${icon("stop")}Answer refused</div>" } else { "" }
     let link = if state != "queued" { back() } else { "" }
-    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$tests$detail$receipt</article></main>"
+    let check = if state == "unknown" { next("Check status", "status") } else { "" }
+    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$tests$detail$receipt</article>$check</main>"
 }
 
 priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
@@ -259,6 +260,11 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     }
     let receipt = f[5].split("!")
     let proof = receipt.len() == 7 && receipt[0] == "R1" && receipt[4] == key
+    // A later snapshot can settle an unknown receipt only for the same signed
+    // question, device and choice. It does not replace the original receipt.
+    let resolved = proof && receipt[1] == "unknown" && fields[2] == receipt[6] &&
+        fields[4] == receipt[5] && fields[5] == key && (fields[3] == "applied" ||
+        fields[3] == "held" || fields[3] == "stale" || fields[3] == "unavailable")
     let label = escape(f[1])
     let queue = entries(fields)?
     let selected = f[8]
@@ -268,7 +274,7 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
             if item.state != "pending" || item.question == "" { continue }
             let r = review(item.question)?
             if r.revision != selected { continue }
-            let allowed = !r.blocked && f[9] == r.baseline && previous_matches(r, receipt, proof)?
+            let allowed = !r.blocked && f[9] == r.baseline && previous_matches(r, receipt, proof, resolved && fields[3] == "applied")?
             let recognized = r.previous == "" || f[10] == r.revision
             if event == "question" { return "${header(label)}${inspect(r, allowed, recognized)}" }
             if !allowed || !recognized { fail Invalid {} }
@@ -284,7 +290,7 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     if pending != "" && (claim.len() != 4 || claim[1] != key) { fail Invalid {} }
     let q = if pending != "" { claim[3].clone() } else { receipt[6].clone() }
     let r = review(q)?
-    let state = if pending != "" { "queued" } else { receipt[1].clone() }
+    let state = if pending != "" { "queued" } else if resolved { fields[3].clone() } else { receipt[1].clone() }
     let choice = if pending != "" { claim[2].clone() } else { receipt[5].clone() }
     let result = if fields.len() >= 9 && fields[2] == q && state == "unknown" { fields[8].clone() }
         else if fields.len() >= 7 && fields[2] == q { fields[6].clone() } else { "" }
@@ -296,7 +302,7 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     else if state == "applied" && choice == "approve" && result != "" {
         result_changes(q, fields)?
     } else { "" }
-    let view = outcome(r, Outcome { state, choice, result, files: output, proof })
+    let view = outcome(r, Outcome { state, choice, result, files: output, proof: proof && !resolved })
     "${header(label)}$view"
 }
 
