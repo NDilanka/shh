@@ -18,13 +18,13 @@ pub enum Error {
     Unknown
 }
 
-priv fn random_key() -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+pub fn random_key() -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
     let b = std.bytes.Bytes.zeroed(32)
     if OpenSSL.secret(mut b.slice_mut(0, 32)) != 1 { fail .Identity }
     move b
 }
 
-priv fn public_key(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+pub fn public_key(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
     let b = std.bytes.Bytes.zeroed(32)
     if OpenSSL.public_key(seed, mut b.slice_mut(0, 32)) != 1 { fail .Identity }
     move b
@@ -36,7 +36,7 @@ priv fn digest(data: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } 
     move b
 }
 
-priv fn leaf(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+pub fn leaf(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
     let b = std.bytes.Bytes.zeroed(2048)
     let n = OpenSSL.leaf(seed, mut b.slice_mut(0, 2048))
     if n <= 0 { fail .Identity }
@@ -44,7 +44,7 @@ priv fn leaf(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
     move b
 }
 
-priv fn pem(secret: bool, data: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+pub fn pem(secret: bool, data: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
     let b = std.bytes.Bytes.zeroed(12288)
     let n = OpenSSL.pem(if secret { 1 } else { 0 }, data, mut b.slice_mut(0, 12288))
     if n <= 0 { fail .Identity }

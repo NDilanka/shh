@@ -1,0 +1,133 @@
+namespace trial
+
+/// Private test wiring. The fixture generates a new host and a new allowed
+/// device for every attempt. No production entry point depends on this package.
+priv fn enqueue(q: std.sync.Channel<link.Stream>, move stream: link.Stream)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    match move q.try_send(move stream) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            extra.close()
+            fail std.sys.io(.Invalid, "fixture already in use")
+        }
+    }
+}
+
+pub fn start(client: std.sync.Channel<link.Stream>, host: std.sync.Channel<link.Stream>,
+    handler: std.sync.Channel<link.Stream>) -> link.Stream needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (a, b) = link.pair()?
+    errdefer a.close()
+    enqueue(client, move b)?
+    let (c, d) = link.pair()?
+    enqueue(host, move c) catch {
+        e => { d.close(); fail e }
+    }
+    enqueue(handler, move d)?
+    move a
+}
+
+priv fn serve(p: std.sync.Channel<link.Stream>, config: quic.ServerConfig, der: [u8], allowed: [u8], ready: std.sync.Channel<u64>,
+    done: std.sync.Atomic<u64>)
+    needs { handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, quic.Error, handshake.Error, std.sync.ChannelClosed } {
+    let io = p.recv()?
+    defer io.close()
+    let server = quic.Server.bind(std.sys.SocketAddr.localhost(0), config) catch {
+        e => { let _ = ready.send(0); fail e }
+    }
+    defer server.close()
+    let _ = ready.send(server.local_addr().port().to_u64())
+    io.set_nonblocking(true)?
+    let principal: u64 = 0
+    let auth = std.bytes.Bytes.new()
+    let pump = handshake.Pump.new()
+    let active = false
+    let stream = quic.StreamId.from_raw(4)?
+    let wait: u64 = 2
+    while done.load(.Acquire) == 0 {
+        server.drive_once(wait)?
+        while server.next_event() is .Some(ev) {
+            if ev is .StreamReadable { conn_id, stream_id, .. } {
+                if stream_id.raw() == 0 && principal == 0 {
+                    let remaining = 1025 - auth.len()
+                    let r = server.stream_read(conn_id, stream_id, mut auth, remaining)?
+                    if auth.len() > 1024 { fail handshake.Error.Protocol }
+                    if r.fin {
+                        let proof = handshake.credentials(auth, der, server.channel(conn_id)?) catch {
+                            _ => fail handshake.Error.Identity
+                        }
+                        if !proof.invite.is_empty() || !proof.key.view_of().eq(allowed) { fail handshake.Error.Refused }
+                        handshake.confirm(mut server, conn_id)?
+                        principal = conn_id
+                    }
+                } else if principal != 0 && principal == conn_id && stream_id == stream {
+                    active = true
+                } else { fail handshake.Error.Refused }
+            }
+            if ev is .StreamReset { .. } | .PeerClosed { .. } { fail handshake.Error.Unknown }
+        }
+        let progress = active && !pump.done() && pump.host(mut io, mut server, principal, stream)?
+        if pump.done() {
+            done.store(2, .Release)
+            break
+        }
+        wait = if progress { 0 } else { 2 }
+    }
+    if done.load(.Acquire) != 2 { fail handshake.Error.Unknown }
+    server.flush_all()?
+    while done.load(.Acquire) == 2 { server.drive_once(2)? }
+}
+
+priv fn connect(p: std.sync.Channel<link.Stream>, port: u64, der: [u8], seed: [u8], done: std.sync.Atomic<u64>)
+    needs { handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, quic.Error, handshake.Error, std.sync.ChannelClosed } {
+    let io = p.recv()?
+    defer io.close()
+    if port == 0 { fail handshake.Error.Identity }
+    let cfg = quic.ClientConfig {
+        server_name: "shhd.invalid", alpn: ["shh/1"], ca_pem: .Some(handshake.pem(false, der)?),
+    }
+    let client = quic.Client.connect(std.sys.SocketAddr.localhost(port.to_u16()), cfg)?
+    defer client.close(0, "done")
+    handshake.authenticate(mut client, der, seed, b"")?
+    io.set_nonblocking(true)?
+    let pump = handshake.Pump.new()
+    let id = client.open_bidi_stream()?
+    while !pump.done() {
+        let progress = pump.client(mut io, mut client, id)?
+        client.drive_once(if progress { 0 } else { 2 })?
+        while client.next_event() is .Some(ev) {
+            if ev is .ConnectionClosed { .. } | .StreamReset { .. } { fail handshake.Error.Unknown }
+        }
+    }
+    // Both endpoints must consume FIN before the test tears the connection down.
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while done.load(.Acquire) == 0 {
+        if std.sys.Clock.now() >= deadline { fail handshake.Error.Unknown }
+        client.drive_once(2)?
+    }
+}
+
+pub fn run(client: std.sync.Channel<link.Stream>, server: std.sync.Channel<link.Stream>)
+    needs { handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { handshake.Error } {
+    let machine = handshake.random_key()?
+    let der = handshake.leaf(machine)?
+    let seed = handshake.random_key()?
+    let allowed = handshake.public_key(seed)?
+    let config = quic.ServerConfig {
+        cert_pem: handshake.pem(false, der)?, key_pem: handshake.pem(true, machine)?, alpn: ["shh/1"], max_connections: 1,
+    }
+    let ready = std.sync.Channel.new<u64>(1)
+    defer ready.release()
+    let done = std.sync.Atomic.new(0u64)
+    scope {
+        let host = fork {
+            let result: Option<()> = try serve(server, config, der, allowed, ready, done)
+            result.is_some()
+        }
+        let outcome: Option<()> = try connect(client, ready.recv() ?? 0, der, seed, done)
+        done.store(1, .Release)
+        if !host.join_ok() || outcome.is_none() { fail handshake.Error.Unknown }
+    }
+}
