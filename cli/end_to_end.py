@@ -14,12 +14,14 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import time
 
 
 BIN = Path(__file__).resolve().parents[1] / "build"
 HOST = "10.77.0.2"
 CLIENT = "10.77.0.1"
+MOVED = "10.77.0.3"
 LO = "127.0.0.1"
 
 
@@ -53,11 +55,11 @@ def cable():
         ip("link", "set", "lo", "up")
         ip("link", "add", "client", "type", "veth", "peer", "name", "host")
         ip("link", "set", "host", "netns", str(peer.pid))
-        ip("addr", "add", CLIENT + "/30", "dev", "client")
+        ip("addr", "add", CLIENT + "/24", "dev", "client")
         ip("link", "set", "client", "up")
         require(not ip("route", "show", "default"), "client default route")
         with network(peer.pid):
-            ip("addr", "add", HOST + "/30", "dev", "host")
+            ip("addr", "add", HOST + "/24", "dev", "host")
             ip("link", "set", "host", "up")
             require(not ip("route", "show", "default"), "host default route")
         yield peer.pid
@@ -157,9 +159,9 @@ def lease_held(path):
             return True
 
 
-def challenge(fd, home):
+def challenge(fd, home, pid=None):
     token = secrets.token_hex(12)
-    os.write(fd, f"printf '%s' '{token}' > proof; printf '%s%s\\n' \"$mark\" '{token}'\n".encode())
+    os.write(fd, f"printf '%s' $$ > pid; printf '%s' '{token}' > proof; printf '%s%s\\n' \"$mark\" '{token}'\n".encode())
     output = bytearray()
 
     def answered():
@@ -169,6 +171,46 @@ def challenge(fd, home):
                 and (home / "proof").read_text() == token and lease_held(home / "lease"))
 
     eventually(answered)
+    current = int((home / "pid").read_bytes())
+    require(pid is None or pid == current, "different shell process")
+    print(f"  shell PID {current} answered alive:{token} and wrote matching host file", flush=True)
+    return current
+
+
+def outage(host_pid, seconds, master, home):
+    with socket.socket(type=socket.SOCK_DGRAM) as left:
+        left.bind((MOVED, 0))
+        with network(host_pid):
+            right = socket.socket(type=socket.SOCK_DGRAM)
+        with right:
+            right.bind((HOST, 0))
+
+            def verify(up):
+                for a, b in ((left, right), (right, left)):
+                    nonce = secrets.token_bytes(12)
+                    a.sendto(nonce, b.getsockname())
+                    got = bool(select.select([b], [], [], 1 if up else 0.15)[0])
+                    require(got == up and (not got or b.recv(12) == nonce), "unexpected path state")
+
+            verify(True)
+            ip("neigh", "replace", HOST, "lladdr", "02:00:00:00:00:01", "nud", "permanent", "dev", "client")
+            with network(host_pid):
+                ip("neigh", "replace", MOVED, "lladdr", "02:00:00:00:00:02", "nud", "permanent", "dev", "host")
+            verify(False)
+            print(f"Both paths blocked for {seconds} seconds. Queuing one line of input.", flush=True)
+            start = time.monotonic()
+            os.write(master, b"printf queued >> queued\n")
+            time.sleep(seconds)
+            verify(False)
+            require(not (home / "queued").exists(), "work arrived during outage")
+            ip("neigh", "del", HOST, "dev", "client")
+            with network(host_pid):
+                ip("neigh", "del", MOVED, "dev", "host")
+            restored = time.monotonic()
+            require(restored - start >= seconds, "short outage")
+            print(f"Network restored after {restored - start:.2f} seconds", flush=True)
+            verify(True)
+            return restored
 
 
 def stop(p):
@@ -181,7 +223,12 @@ def stop(p):
             p.wait()
 
 
-def exercise(host, client, stack, commands_only):
+def controlling_tty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def exercise(host, client, stack, commands_only, seconds):
     share = host.home / "share"
     share.mkdir()
     with network(host.pid):
@@ -193,20 +240,22 @@ def exercise(host, client, stack, commands_only):
         with socket.socket(type=socket.SOCK_DGRAM) as probe:
             probe.bind((HOST, 0))
             listen = f"{HOST}:{probe.getsockname()[1]}"
-    daemon = host.start("--listen", listen, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
-    stack.callback(stop, daemon)
+    def serve(*args):
+        process = host.start("--listen", listen, *args, stdin=sp.DEVNULL,
+                             stdout=sp.DEVNULL, stderr=sp.PIPE)
+        stack.callback(stop, process)
+        require(select.select([process.stderr], [], [], 6)[0], "service startup timed out")
+        line = process.stderr.readline()
+        require(line.strip() == f"shhd: listening on {listen}".encode(), "shhd failed to start")
+        print(line.decode().strip(), flush=True)
+        return process
 
-    def ready():
-        require(daemon.poll() is None, "shhd stopped before it was ready")
-        try:
-            host.run("devices")
-            return True
-        except RuntimeError:
-            return False
-
-    eventually(ready)
+    daemon = serve("--claim-limit", "1") if commands_only else serve()
+    with socket.socket() as probe:
+        probe.bind((LO, 0))
+        port = probe.getsockname()[1]
     rights = "terminal,attach.read,attach.write,exec,file.read,file.write,forward.local"
-    grants = ["exec"] if commands_only else [rights, "--root", "/home/test/share", "--target", dest]
+    grants = ["exec"] if commands_only else [rights, "--root", "/home/test/share", "--target", f"{port}:{dest}"]
     invitation = host.run("invite", "--allow", *grants).stdout
     require(invitation.startswith(b"shh1:"), "missing invitation")
     host.run("--listen", HOST + ":0", expected=255)
@@ -215,16 +264,23 @@ def exercise(host, client, stack, commands_only):
     del invitation
     devices = re.findall(rb"\b[0-9a-f]{64}\b", host.run("devices").stdout)
     require(len(devices) == 1, "expected exactly one enrolled device")
-    print("Paired once; second use refused", flush=True)
+    print("shh pair mybox  |  paired once; second use refused", flush=True)
 
     if not commands_only:
         master, slave = pty.openpty()
         stack.callback(os.close, master)
-        terminal = client.start("mybox", stdin=slave, stdout=slave, stderr=slave)
+        termios.tcsetwinsize(slave, (28, 100))
+        terminal = client.start("mybox", stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_tty)
         os.close(slave)
         stack.callback(stop, terminal)
+        require(select.select([master], [], [], 6)[0], "no terminal response")
+        initial = os.read(master, 16384)
+        opened = re.search(rb"shh: terminal ([0-9a-f]{32});", initial)
+        require(opened, "missing terminal ID")
+        require(opened[1] + b"  attached" in client.run("list", "mybox").stdout, "session not listed")
+        print("shh mybox  |  terminal", opened[1].decode(), "attached", flush=True)
         os.write(master, b"exec 9>lease; flock -n 9 && mark=alive:\n")
-        challenge(master, host.home)
+        pid = challenge(master, host.home)
     job = secrets.token_hex(16)
     with tempfile.TemporaryFile() as result:
         fd = result.fileno()
@@ -236,8 +292,19 @@ def exercise(host, client, stack, commands_only):
         require(json.load(result) == expected and p.stdout == b"out" and p.stderr == b"err"
                 and (host.home / "ran").read_bytes() == b"cmd", "command or result mismatch")
         require(json.loads(client.run("status", "mybox", job).stdout) == expected, "wrong status")
+        print("shh mybox -- /bin/sh ...  |  remote exit 255 confirmed by shh status", flush=True)
     if commands_only:
         print("Verified remote exit 255, stdout, stderr, status and host file", flush=True)
+        p = client.run("mybox", "printf bad > overflow", expected=255)
+        require(b"ledger full" in p.stderr and not (host.home / "overflow").exists(),
+                "full ledger did not refuse new work")
+        require(json.loads(client.run("status", "mybox", job).stdout) == expected, "lost status")
+        stop(daemon)
+        daemon = serve("--claim-limit", "8")
+        require(json.loads(client.run("status", "mybox", job).stdout) == expected,
+                "receipt missing after expansion")
+        require(client.run("mybox", "printf allowed").stdout == b"allowed", "expansion failed")
+        print("Full ledger refused new work; status and pairing survived expansion", flush=True)
         client.run("pair", "other", data=host.run("invite", "--allow", "exec").stdout)
         live = client.start("mybox", "exec 9>owned; flock 9; exec sleep 45", stdin=sp.DEVNULL,
                             stdout=sp.DEVNULL, stderr=sp.DEVNULL)
@@ -263,10 +330,8 @@ def exercise(host, client, stack, commands_only):
     require((share / "file").read_bytes() == payload, "wrong upload")
     client.run("cp", "mybox:file", "received")
     require((client.home / "received").read_bytes() == payload, "wrong download")
+    print(f"shh cp  |  {len(payload)} bytes matched on upload and download", flush=True)
 
-    with socket.socket() as probe:
-        probe.bind((LO, 0))
-        port = probe.getsockname()[1]
     listener = client.start("-N", "-L", f"{port}:{dest}", "mybox", stdin=sp.DEVNULL)
     stack.callback(stop, listener)
     # Inspect the socket without consuming a connection at the test service.
@@ -280,25 +345,36 @@ def exercise(host, client, stack, commands_only):
     eventually(listening)
     inode = listening()
     exchange(port, target)
-    print("Terminal, command, status, both copy directions and forwarding verified", flush=True)
-    ip("link", "set", "client", "down")
-    print("Cable disconnected for 60 seconds", flush=True)
-    time.sleep(60)
-    ip("link", "set", "client", "up")
-    restored = time.monotonic()
-    challenge(master, host.home)
+    print(f"shh -N -L {port}:{dest} mybox  |  binary reply verified", flush=True)
+    ip("addr", "del", CLIENT + "/24", "dev", "client")
+    ip("addr", "add", MOVED + "/24", "dev", "client")
+    moved = time.monotonic()
+    client.sandbox[client.sandbox.index(CLIENT)] = MOVED
+    require(CLIENT.encode() not in ip("-4", "addr", "show"), "old address remained")
+    print(f"Client moved from {CLIENT} to {MOVED}. Old address removed.", flush=True)
+    challenge(master, host.home, pid)
+    require(listener.poll() is None and listening() == inode, "forward lost on migration")
+    exchange(port, target)
+    require(time.monotonic() - moved <= 16, "migration took over 16 seconds")
+    restored = outage(host.pid, seconds, master, host.home)
+    challenge(master, host.home, pid)
+    require((host.home / "queued").read_bytes() == b"queued", "queued input lost or repeated")
     require(listener.poll() is None and listening() == inode, "forward listener was replaced")
     exchange(port, target)
     require(time.monotonic() - restored <= 16, "terminal or listener took over 16 seconds")
+    require(opened[1] + b"  attached" in client.run("list", "mybox").stdout, "session lost")
     require(client.run("mybox", "--", "id", "-u").stdout.strip() == str(os.getuid()).encode(),
             "wrong host UID after reconnect")
     client.run("cp", "mybox:file", "again")
     require((client.home / "again").read_bytes() == payload, "wrong post-reconnect download")
-    print("Same terminal and listener answered fresh challenges", flush=True)
+    print(f"Queued input arrived once. Same terminal and listener on {port} answered fresh requests.", flush=True)
 
+    print("shhd remove DEVICE_ID  |  revoking the active device", flush=True)
     host.run("remove", devices[0].decode())
     eventually(lambda: terminal.poll() is not None and not lease_held(host.home / "lease")
                and port_free(port))
+    require(listener.wait(timeout=5) == 255, "listener did not report interruption")
+    require(devices[0] + b" removed " in host.run("devices").stdout, "cleanup unconfirmed")
     client.run("mybox", "--", "/bin/sh", "-c", "echo bad > forbidden", expected=255)
     client.run("cp", "source", "mybox:forbidden", expected=255)
     require(daemon.poll() is None and not (host.home / "forbidden").exists()
@@ -310,6 +386,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-isolation", action="store_true")
     parser.add_argument("--commands-only", action="store_true")
+    parser.add_argument("--seconds", choices=[3, 60], type=int, default=60)
     args = parser.parse_args()
     require(os.getuid() != 0, "run as an ordinary user")
     if "SHH_TEST_PARENT_NET" not in os.environ:
@@ -324,7 +401,7 @@ def main():
         client = Endpoint(Path(base), 1, "shh")
         print("Two private networks, ordinary users, SSH absent", flush=True)
         if not args.check_isolation:
-            exercise(host, client, stack, args.commands_only)
+            exercise(host, client, stack, args.commands_only, args.seconds)
 
 
 if __name__ == "__main__":
