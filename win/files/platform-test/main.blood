@@ -2,7 +2,7 @@ namespace windows_copy_trial
 
 priv const VERSION: [u8; 32] = [1u8; 32]
 priv const GRANT: [u8; 32] = [2u8; 32]
-priv const PAYLOAD: [u8] = b"first\x00last\xff"
+priv const PAYLOAD: [u8; 11] = ['f', 'i', 'r', 's', 't', 0, 'l', 'a', 's', 't', 255]
 
 priv fn wait() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("ready\n")?
