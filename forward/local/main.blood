@@ -1,195 +1,24 @@
 namespace forward.local
 
-priv fn job(socket: str) -> link.Worker {
-    link.Worker { id: "job", owner: "test-device", generation: 1, kind: "exec", socket: socket.clone() }
-}
-
-priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<u16>, jump: u16, control: str, store: str)
-    needs { forward.Posix, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Fs } fails { forward.Error } {
-    defer stream.close()
-    let principal = link.Principal { device: "test-device", generation: 1,
-        rights: ["exec", "forward.local", "forward.reverse", "forward.unix", "forward.dynamic", "jump"] }
-    let request = stream.request(principal) catch { std.sys.IoError { .. } => fail .Io }
-    if !store.is_empty() {
-        forward.serve_request(mut stream, request, "/bin/sh", store) catch { std.sys.IoError { .. } => fail .Io, _ => ? }
-    } else if !control.is_empty() {
-        forward.serve_live(mut stream, request, job(control), .Exec { shell: "/bin/sh" }) catch {
-            std.sys.IoError { .. } => fail .Io, _ => ?
-        }
-    } else if jump != 0 {
-        forward.serve_jump(mut stream, request, "fixture", std.sys.SocketAddr.localhost(jump), -1) catch {
-            std.sys.IoError { .. } => fail .Io, _ => ?
-        }
-    } else if route is .Some(r) {
-        forward.serve_forward(mut stream, request, r, ports, -1) catch { std.sys.IoError { .. } => fail .Io, _ => ? }
-    } else {
-        forward.serve(mut stream, request, "/bin/sh") catch { std.sys.IoError { .. } => fail .Io, _ => ? }
-    }
-}
-
-priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> u8
-    needs { forward.Posix, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.tasks.Tasks }
-    fails { forward.Error, std.sys.IoError } {
-    if args.len() < 2 { fail forward.Error.InvalidCommand }
-    let route: Option<forward.Route> = .None
-    let ports: Vec<u16> = []
-    let jump: u16 = 0
-    let control: str = ""
-    let store: str = ""
-    if (args[0] == "status" && args.len() == 3) || (args[0] == "submit" && args.len() >= 5)
-        || (args[0] == "drop" && args.len() == 5) {
-        store = args[1].clone()
-        if !store.starts_with("/") || !forward.valid_id(args[2]) { fail forward.Error.InvalidCommand }
-    } else if args[0] == "live" && args.len() == 3 {
-        control = args[1].clone()
-        if control.is_empty() { fail forward.Error.InvalidCommand }
-    } else if args[0] == "revoke" && args.len() == 2 {
-        let removal = link.Revocation { device: "test-device", generation: 1 }
-        return if forward.revoke(job(args[1]), removal) is .Stopped { 0 } else { 255 }
-    } else if args[0] == "jump" && args.len() == 3 {
-        jump = forward.port_number(args[2])?
-        if jump == 0 { fail forward.Error.InvalidCommand }
-    } else if args[0] == "-L" || args[0] == "-R" || args[0] == "-D" {
-        route = .Some(forward.route(args[0], args[1])?)
-        if args[0] == "-D" {
-            if args.len() != 3 { fail forward.Error.InvalidCommand }
-            ports.push(forward.port_number(args[2])?)
-        }
-    } else if args[0] != "argv" && args[0] != "shell" && args[0] != "cut" && call.is_none() { fail forward.Error.InvalidCommand }
-    let (client, server) = link.pair()?
-    let pipe = std.sync.Channel.new<link.Stream>(1)
-    defer pipe.close_drain { move extra => extra.close() }
-    match move pipe.try_send(move server) {
-        .Ok { .. } => (),
-        .Err(reason) => {
-            match move reason {
-                .Full { item } => item.close(),
-                .Closed { item } => item.close(),
+pub layer Pair: forward.harness.Backend needs { std.sys.Unix, std.sys.Net } {
+    fn open(_left: std.sync.Channel<link.Stream>, _right: std.sync.Channel<link.Stream>,
+        handler: std.sync.Channel<link.Stream>) -> link.Stream fails { std.sys.IoError } {
+        let (client, server) = link.pair()?
+        match move handler.try_send(move server) {
+            .Ok(_) => move client,
+            .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+                extra.close()
+                client.close()
+                fail std.sys.io(.Invalid, "fixture busy")
             }
-            client.close()
-            fail forward.Error.Io
         }
     }
-    let policy = route.clone()
-    scope {
-        let worker = fork {
-            let stream = pipe.recv() catch { std.sync.ChannelClosed { .. } => fail forward.Error.Io }
-            host(move stream, policy, ports, jump, control, store)?
-        }
-        defer { let _ = worker.join() }
-        defer client.close()
-        if !store.is_empty() {
-            let id = args[2]
-            if args[0] == "status" {
-                let result = forward.status(mut client, id)?
-                std.sys.Stdio.write_out("${forward.result_json(id, result)}\n")?
-                return 0
-            }
-            let fd = std.num.parse_u64(args[3]) ?? 0
-            if fd < 3 || fd > 2147483647 { fail forward.Error.InvalidCommand }
-            if args[0] == "drop" {
-                let request = std.bytes.Bytes.new()
-                request.push_byte(32)
-                request.push_str(id)
-                request.push_bytes(forward.command([args[4].clone()], true)?)
-                client.open("exec", request.view_of())?
-                if client.reply()? is .Refuse { .. } { fail forward.Error.Refused }
-                let first = std.bytes.Bytes.new()
-                while first.len() < 5 {
-                    if client.read(mut first, 5)? == 0 { fail forward.Error.Unknown }
-                }
-                forward.write_result(fd.to_i32(), id, .Unknown)?
-                fail forward.Error.Unknown
-            }
-            let result = forward.submit(mut client, id, args.slice(4, args.len()), args.len() == 5, 0, 1, 2)?
-            forward.write_result(fd.to_i32(), id, result)?
-            return match result {
-                .Exit(code) => code,
-                .Signal(sig) => 128 + sig,
-                .NotStarted | .Unknown | .Running | .Refused => 255,
-            }
-        }
-        if call is .Some(tool) {
-            let result = forward.tool(mut client, tool, protocol)?
-            if result is .Signal(sig) { std.sys.Stdio.eprintln("shh: remote signal $sig") }
-            return result.status()
-        }
-        if jump != 0 {
-            forward.jump(mut client, "fixture", forward.port_number(args[1])?, 0) { port =>
-                std.sys.Stdio.eprintln("listening $port")
-            }?
-            return 0
-        }
-        if route is .Some(r) {
-            forward.forward_ports(mut client, r, 0) { port => std.sys.Stdio.eprintln("listening $port") }?
-            return 0
-        }
-        if args[0] == "cut" {
-            client.open("exec", forward.command(args.slice(1, args.len()), true)?)?
-            if client.reply()? is .Refuse { .. } { fail forward.Error.Refused }
-            let first = std.bytes.Bytes.new()
-            if client.read(mut first, 1)? != 1 { fail forward.Error.Protocol }
-            fail forward.Error.Unknown
-        }
-        let first: u64 = if args[0] == "live" { 2 } else { 1 }
-        let state = forward.Client.new(args.slice(first, args.len()), args[0] != "argv")
-        match forward.run(mut state, mut client) {
-            .Done { status } => status,
-            .Unknown | .Resume { .. } => fail forward.Error.Unknown,
-        }
-    }
-}
 
-pub fn fixture(compatibility: bool) -> u8
-    needs { forward.Posix, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.tasks.Tasks } {
-        let args = std.os.args()
-        if !compatibility && args.len() == 1 && args[0] == "import-ssh" {
-            let rows = forward.import_ssh() catch {
-                _ => {
-                    std.sys.Stdio.eprintln("shh: config unreadable, unsupported or ambiguous; no settings imported")
-                    return 255
-                }
-            }
-            for s in rows {
-                std.sys.Stdio.write_out("${s.alias}\t${s.hostname}\t${s.user}\t${s.port}\t${s.jump}\n") catch {
-                    std.sys.IoError { .. } => return 255
-                }
-            }
-            return 0
-        }
-        let call: Option<forward.Invocation> = .None
-        let protocol: str = ""
-        if compatibility {
-            let parsed = forward.compatibility(args) catch {
-                _ => {
-                    std.sys.Stdio.eprintln("shh: unsupported SSH option or invalid destination; no command sent")
-                    return 255
-                }
-            }
-            if parsed.host != "fixture" || (!parsed.user.is_empty() && parsed.user != "fixture")
-                || (parsed.port != 0 && parsed.port != 22) {
-                std.sys.Stdio.eprintln("shh: not the fixture identity")
-                return 255
-            }
-            if parsed.probe {
-                std.sys.Stdio.write_out(b"hostname fixture\nuser fixture\nport 22\n") catch { std.sys.IoError { .. } => return 255 }
-                return 0
-            }
-            if parsed.git { protocol = std.sys.Env.var("GIT_PROTOCOL") ?? "" }
-            call = .Some(move parsed)
-        }
-        run(args, call, protocol) catch {
-            forward.Error.Spawn => {
-                std.sys.Stdio.eprintln("shh: cannot start remote command")
-                255
-            }
-            std.sys.IoError { .. } | forward.Error.Refused | forward.Error.Io | forward.Error.InvalidCommand | forward.Error.Protocol | forward.Error.Unknown => {
-                std.sys.Stdio.eprintln("shh: exec failed, remote result unknown")
-                255
-            }
-        }
+    fn pump(_left: std.sync.Channel<link.Stream>, _right: std.sync.Channel<link.Stream>) -> bool { true }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, forward.Posix, std.tasks.PoolTasks } { fixture(false) }
+    provide { std.sys.Host, forward.Posix, std.tasks.PoolTasks } {
+        provide { Pair } { forward.harness.fixture(false) }
+    }
 }

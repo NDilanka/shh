@@ -1,5 +1,7 @@
 namespace forward.local.ssh
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, forward.Posix, std.tasks.PoolTasks } { forward.local.fixture(true) }
+    provide { std.sys.Host, forward.Posix, std.tasks.PoolTasks } {
+        provide { forward.local.Pair } { forward.harness.fixture(true) }
+    }
 }

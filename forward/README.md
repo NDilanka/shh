@@ -7,10 +7,13 @@ Blood 0.0.26. From the repository root:
 make -j2 -f link/handshake/native.mk
 blood pkg fetch
 blood test --engine native forward/
+blood test --engine native link/trial/
 blood check forward/
 blood lint forward/
 blood build forward.local.main -o ./exec-local
 blood build forward.local.ssh.main -o ./tool-local
+blood build forward.encrypted.main -o ./exec-wire
+blood build forward.encrypted.ssh.main -o ./tool-wire
 blood build jump_lab.main -o ./jump-lab
 ./exec-local argv printf '<%s>\n' 'a b' '' '$(not expanded)'
 ./exec-local shell 'printf out; printf err >&2; exit 42'
@@ -42,10 +45,12 @@ unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-l
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-jump.py ./jump-lab ./exec-local'
 ```
 
+Repeat the five commands with `./exec-wire` and `./tool-wire` in place of
+`./exec-local` and `./tool-local` to exercise the authenticated QUIC trial
+adapter on loopback. The trial uses disposable keys and a fixed test principal.
+It is not pairing, a production daemon, or an independent security review.
 The private sshd test uses its own synthetic account, host key, known hosts,
-config and port. The other tests require no SSH connection. The jump test runs
-a pinned inner QUIC client and server, but the **outer** stream is a local pair.
-It is a transport fixture, not a paired device or an independent security test.
+config and port. All other tests need no SSH connection.
 
 ## Command API
 
@@ -177,7 +182,7 @@ fail closed. The Ansible test sets `ssh_args = -T`, `pipelining = True`,
 control sockets, compression or a PTY. The local test alias is `fixture`.
 
 Call `forward.import_ssh()` **only** on an explicit request. It reads a
-regular owner-owned `~/.ssh/config` (no symlinks or hard links), never
+regular `~/.ssh/config` owned by the user (no symlinks or hard links), never
 opens a key or follows an include and never writes settings. It suggests
 literal `Host`, `HostName`, `User`, `Port` (0 means unspecified) and a single
 `ProxyJump` alias. Identity-file directives are not imported. Unsupported
