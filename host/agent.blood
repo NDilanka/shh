@@ -28,6 +28,9 @@ pub struct Agent {
 
 pub fn launch_droid(config: Agent) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { std.sys.IoError, std.NotFound } {
+    if !config.sandbox.starts_with("/") || std.sys.which(config.sandbox, .BinaryOnly) is .None {
+        fail std.sys.io(.NotFound, "SHH_BWRAP")
+    }
     let base = config.base
     let agent = std.os.env("SHH_DROID")?
     put("$base/settings.json", r#"{"customModels":[{"id":"custom:fixture","displayName":"Fixture","model":"fixture","baseUrl":"http://127.0.0.1:5114/v1","provider":"generic-chat-completion-api","maxOutputTokens":2048}]}"#)?

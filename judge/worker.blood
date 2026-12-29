@@ -11,7 +11,7 @@ priv fn action(j: Job, gen: u64, run: str, original: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc }
     fails { std.os.Errno, std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, shh.Unavailable } {
     let tap = std.os.env("SHH_TAP")?
-    let sandbox = std.sys.which("bwrap", .BinaryOnly) ?? ""
+    let sandbox = std.os.env("SHH_BWRAP")?
     let cwd = if j.cwd == "." { "/work" } else { "/work/${j.cwd}" }
     let config = shh.Agent {
         base: run.clone(), sandbox, cwd: cwd.clone(),

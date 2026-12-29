@@ -52,3 +52,12 @@ The host reserves receipt space before asking. It durably records the hash of th
 Before publication the durable switch plan names the exact answer, successor generation and output path. Recovery only reports `applied` for a proven cancellation or a matching committed reference. A matching completed tool result without that reference is held, not retried. A missing, corrupt or inconsistent record is treated as unknown. Do not retry an uncertain action.
 
 `tests/full-disk.mjs` requires a fresh, **bounded 4 MiB private tmpfs** as `TMPDIR` in the isolated test namespace. It checks refusal with insufficient space before permission, then deliberately runs out of space while creating a partial file and verifies that the published workspace remains unchanged.
+
+## Device and launcher checks
+
+Use the same isolated namespace and private home as the CLI trial. Build both binaries as described in [the runner interface](FAULT-RUNNER.md#starting-the-independent-run). `SHH_BWRAP` must be an absolute path to the selected executable, including in the judge. There is no `PATH` fallback.
+
+- `node tests/guard.mjs` verifies exact envelope field counts, missing fields before and after pairing, and explicit executable selection on both active and idle slots. The test creates a local observation shim and does not run outside commands from a browser.
+- `node tests/pairing.mjs` needs `playwright-core` available to Node and a Chromium executable (`CHROMIUM`, default `/usr/bin/chromium`). It drops the first response after real enrollment, restarts with a corrupt status reply, then restarts with the authentic host. It checks the original device identity, a single use of the invitation and zero enrollment requests without storage.
+
+The browser persists the non-exportable signing key and host pin **before** the pairing request. Neither the invitation nor the private signing bytes appear in a URL after initialization. The browser does not store the invitation. If confirmation is lost, the saved identity asks the same host for a freshly challenged signed status. Only a verified reply completes enrollment.

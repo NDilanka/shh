@@ -193,6 +193,10 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     let event = f[0]
     let key = f[2]
     let fields = f[3].split("!")
+    if event == "pending" {
+        let intro = "<h1>Pairing not confirmed</h1><p>Your device key is saved. Check whether the computer received it. This won’t send the invitation again.</p>"
+        return "${header("No reply yet")}<main class='focus'>$intro${next("Check status", "status")}</main>"
+    }
     if event == "snapshot" {
         let reply = f[7].split("!")
         if reply.len() < 6 || reply[0] != "V1" || reply[1] != f[6] { fail Invalid {} }

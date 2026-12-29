@@ -43,12 +43,12 @@ pub fn authenticate(body: str) -> str
     if frame.len() != 2 { fail std.Malformed { at: 0 } }
     let text = frame[0]
     let f = text.split("!")
-    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    if f.len() != 4 { fail std.Malformed { at: 0 } }
     let key = f[1]
     let pk = crypto.ed25519.PublicKey.from_bytes(std.enc.hex_decode_vec(key)?)?
     let sig = crypto.ed25519.Signature.from_bytes(std.enc.hex_decode_vec(frame[1])?)?
     if !pk.verify(text, sig) { fail std.Malformed { at: 0 } }
-    if f[0] == "P1" && f.len() == 4 {
+    if f[0] == "P1" {
         let until = std.num.parse_i64(std.sys.Fs.read_text("expires")?.trim()) ?? 0
         if std.sys.Clock.wall().ns / 1000000000 >= until { fail std.Malformed { at: 0 } }
         let slot = if f[2] == std.sys.Fs.read_text("invite")? { "phone" }
@@ -70,9 +70,10 @@ priv fn respond(body: str) -> str
     let text = authenticate(body)?
     if text == "taken" { return sign("taken")? }
     let f = text.split("!")
+    if f.len() != 4 { fail std.Malformed { at: 0 } }
     if f[0] == "P1" { return snapshot(f[3])? }
-    if f.len() == 4 && f[0] == "S1" && (f[3] == "01" || f[3] == "all") { return snapshot(f[2])? }
-    if f.len() != 4 || f[0] != "A1" || (f[2] != "approve" && f[2] != "deny") { fail std.Malformed { at: 0 } }
+    if f[0] == "S1" && (f[3] == "01" || f[3] == "all") { return snapshot(f[2])? }
+    if f[0] != "A1" || (f[2] != "approve" && f[2] != "deny") { fail std.Malformed { at: 0 } }
     let q = std.sys.Fs.read_text("question")?
     if f[3] != q { return sign("R1!stale!$q!$text")? }
     let prior = saved()?
