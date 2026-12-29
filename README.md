@@ -6,6 +6,10 @@
 
 You approve a staging deployment. Before your answer arrives, the target changes to production. SHH should refuse the answer, show the difference, and ask again.
 
+<img width="300" src="https://github.com/user-attachments/assets/5ed49d3b-d9c3-4fe4-a2cc-6666742314bd" alt="SHH refuses a signed approval and highlights a change in notes.txt from fixing cart totals to removing them.">
+
+_Made-up release notes in the local trial. The approved command did not run._
+
 There are two ways to try the decision flow:
 
 - **Static preview:** a made-up staging-to-production example. No command, signature or agent. Start here.
