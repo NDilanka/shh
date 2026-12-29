@@ -7,13 +7,13 @@ priv fn describe(name: [u8], st: std.sys.CStat) -> Entry fails { Error } {
     Entry { name: bytes(name), size, mode: std.sys.stat_mode(st).to_u32() & 0o777, times }
 }
 
-priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.sys.CStat, mut limits: Limits, depth: u64)
+priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.sys.CStat, mut limits: Limits, depth: u64, source: [u8])
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     Grant.check()?
     let tag = kind(st)?
     if tag == REGULAR {
-        send_file(mut s, parent, e, st, b"")?
+        send_file(mut s, parent, e, st, source)?
         return
     }
     let head = std.bytes.Bytes.new()
@@ -22,15 +22,22 @@ priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.s
     if tag == LINK {
         let target = read_link(parent, e.name)?
         if target.len() != e.size { fail .Changed }
-        head.push_bytes(target)
         verify(parent, e.name, st)?
-        s.send(head)?
+        if source.len() > 0 {
+            s.send(head)?
+            await_ready(mut s)?
+            s.send(target)?
+        } else {
+            head.push_bytes(target)
+            s.send(head)?
+        }
         return
     }
     let dir = parent.open_dir_at_nofollow_bytes(e.name)?
     defer dir.close_quiet()
     if !same(dir.borrow().fstat()?, st) { fail .Changed }
     s.send(head)?
+    if source.len() > 0 { await_ready(mut s)? }
     let cursor = std.os.DirCursor.new()
     let buf = std.bytes.Bytes.new()
     let batch: Vec<SmallFile> = []
@@ -49,7 +56,7 @@ priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.s
             if batch.len() == GROUP { send_batch(mut s, dir, mut batch)? }
         } else {
             send_batch(mut s, dir, mut batch)?
-            send_entry(mut s, dir, entry, before, mut limits, depth + 1)?
+            send_entry(mut s, dir, entry, before, mut limits, depth + 1, b"")?
         }
     }
     send_batch(mut s, dir, mut batch)?
@@ -65,12 +72,7 @@ priv fn send_tree(mut s: link.Stream, dir: std.os.DirFd, name: [u8], source: [u8
     let entry = describe(name, st)?
     let limits = Limits {}
     charge(mut limits, entry.size, 0)?
-    if kind(st)? == REGULAR && source.len() > 0 {
-        Grant.check()?
-        send_file(mut s, dir, entry, st, source)?
-    } else {
-        send_entry(mut s, dir, entry, st, mut limits, 0)?
-    }
+    send_entry(mut s, dir, entry, st, mut limits, 0, source)?
     s.finish()?
     expect(mut s, DONE)?
     expect_end(mut s)?
@@ -144,6 +146,14 @@ priv fn receive_tree(mut s: link.Stream, parent: std.os.DirFd, name: [u8], write
     let limits = Limits {}
     let tag = byte(mut s)?
     let e = header(mut s, mut limits, 0)?
+    if tag != REGULAR && upload is .Some(u) {
+        if u.mode is .ConflictOnly {
+            refuse_admission(mut s)?
+            fail .NotAdmitted
+        }
+        if tag != DIRECTORY && tag != LINK { fail .Invalid }
+        s.send([READY])?
+    }
     let dest = existing(parent, name)?
     if dest is .Some(st) && kind(st)? == DIRECTORY && (tag != DIRECTORY || std.bytes.eq(name, b".")) {
         let dir = parent.open_dir_at_nofollow_bytes(name)?

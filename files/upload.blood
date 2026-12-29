@@ -2,6 +2,7 @@ namespace files
 
 priv struct Upload {
     priv attempt: Attempt,
+    priv mode: CopyAdmission,
     priv principal: link.Principal,
     priv root: str,
     priv root_id: FileId,
@@ -56,17 +57,21 @@ priv fn upload_scope(u: Upload, key: [u8], source: [u8]) -> std.bytes.Bytes need
     digest(identity)?
 }
 
-priv fn admit(mut s: link.Stream, writers: Writers, a: Attempt, claim: Claim) -> Option<FileId>
+priv fn admit(mut s: link.Stream, writers: Writers, a: Attempt, claim: Claim, mode: CopyAdmission) -> Option<FileId>
     needs { Handover, Grant, Native, std.os.Libc, std.sys.Net } fails { Error, std.sys.IoError, std.os.Errno }
 {
-    match reserve(writers, a, claim) {
+    let refused = if mode is .ConflictOnly { Error.NotAdmitted } else { Error.InUse }
+    match reserve(writers, a, claim, mode) {
         .Open => .None,
-        .Busy => fail .InUse,
-        .Changed => fail .Changed,
+        .Busy => fail refused,
+        .Changed => {
+            if mode is .ConflictOnly { fail Error.NotAdmitted }
+            fail Error.Changed
+        },
         .Wait(r) => {
             defer abandon(writers, r)
             let result = confirm_claim(mut s, writers, r)?
-            let .Some(id) = inherit(writers, r, result) else { fail .InUse }
+            let .Some(id) = inherit(writers, r, result) else { fail refused }
             .Some(id)
         },
     }
@@ -94,8 +99,9 @@ priv fn receive_upload(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Ent
         destination: if old is .Some(st) { std.enc.hex_str(version(st)?) } else { "" },
     }
     let a = u.attempt
-    let expected = admit(mut s, writers, a, claim) catch {
+    let expected = admit(mut s, writers, a, claim, u.mode) catch {
         Error.InUse => { s.send([IN_USE])?; s.finish()?; fail Error.InUse },
+        Error.NotAdmitted => { refuse_admission(mut s)?; fail Error.NotAdmitted },
         _ => ?
     }
     defer release(writers, a)

@@ -10,6 +10,7 @@ priv fn await_ready(mut s: link.Stream) needs { std.sys.Net, std.os.Libc } fails
         if reply == READY { return }
         if reply == CHANGED { fail .Changed }
         if reply == IN_USE { fail .InUse }
+        if reply == NOT_ADMITTED { fail .NotAdmitted }
         if reply != WAITING { fail .Invalid }
         if !notified {
             std.os.eprint("Waiting for the previous copy to stop…\n") ?? ()
@@ -20,9 +21,14 @@ priv fn await_ready(mut s: link.Stream) needs { std.sys.Net, std.os.Libc } fails
     }
 }
 
+priv fn refuse_admission(mut s: link.Stream) needs { std.sys.Net } fails { std.sys.IoError } {
+    s.send([NOT_ADMITTED])?
+    s.finish()?
+}
+
 priv fn poll_until(s: link.Stream, until: u64) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let fds = std.os.poll_batch_fd(s.borrow(), std.os.POLLIN)
-    let left = std.os.remaining_ms(until, std.sync.wait_clock_ns())
+    let left = std.os.remaining_ms(until, std.perf.now_ns())
     if left == 0 { return false }
     std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left)? > 0
 }
@@ -52,15 +58,16 @@ priv fn challenge(mut s: link.Stream, deadline: u64) -> bool
 priv fn confirm_claim(mut s: link.Stream, writers: Writers, r: CancelRequest) -> CancelResult
     needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
 {
-    let deadline = std.sync.wait_clock_ns() + CLAIM_NS
+    let deadline = r.expires_ns
     s.set_nonblocking(true)?
     defer { s.set_nonblocking(false) ?? () }
     loop {
-        let start = std.sync.wait_clock_ns()
-        if start >= deadline || !still_reserved(writers, r) { return .Active }
+        let start = std.perf.now_ns()
+        if start >= deadline { return .Unconfirmed }
+        if !still_reserved(writers, r) { return .Active }
         if !challenge(mut s, deadline)? { return .Unconfirmed }
         Grant.check()?
-        if std.sync.wait_clock_ns() >= deadline { return .Active }
+        if std.perf.now_ns() >= deadline { return .Unconfirmed }
         let result = Handover.cancel_if_silent(r)
         if !(result is .Active) { return result }
         // Unexpected input between challenges is not proof of a fresh response.

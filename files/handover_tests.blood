@@ -13,14 +13,14 @@ priv fn fixture_path() -> str needs { Native } fails { std.os.Errno } {
     ".shh-test-${std.enc.hex_str(nonce)}"
 }
 
-priv fn serve_test(queue: std.sync.Channel<link.Stream>, w: Writers, id: u64) -> bool
+priv fn serve_test(queue: std.sync.Channel<link.Stream>, w: Writers, id: u64, mode: CopyAdmission) -> bool
     needs { std.sys.Net, std.os.Libc, Native, Handover, Grant }
     fails { std.sys.IoError, std.sync.ChannelClosed, std.os.Errno, Error }
 {
     let s = queue.recv()?
     defer s.close()
     let request = s.request(link.Principal { device: "first", generation: 1, rights: ["file.write"] })?
-    serve_guarded(mut s, request, .None, w, attempt(id))?
+    serve_guarded_mode(mut s, request, .None, w, attempt(id), mode)?
     true
 }
 
@@ -111,10 +111,10 @@ test "upload handover waits for old descriptor close and publishes only the new 
         let old = connect_test(queue, target)?
         let next = connect_test(queue, target) catch { _ => { old.close(); assert false; return } }
         scope {
-            let first = fork { let ok: Option<bool> = try serve_test(queue, w, 1); ok.is_some() }
+            let first = fork { let ok: Option<bool> = try serve_test(queue, w, 1, .Normal); ok.is_some() }
             let header_sent: Option<()> = try header_test(mut old)
             assert header_sent.is_some() && (byte(mut old) ?? 0) == READY
-            let second = fork { let ok: Option<bool> = try serve_test(queue, w, 2); ok.is_some() }
+            let second = fork { let ok: Option<bool> = try serve_test(queue, w, 2, .ConflictOnly); ok.is_some() }
             let started: Option<()> = try start_test(move old, mut next, w, requests)
             assert started.is_some()
             assert !first.join_ok()
@@ -127,6 +127,55 @@ test "upload handover waits for old descriptor close and publishes only the new 
         defer std.os.close_quiet(move final)
         assert std.bytes.eq(read_block(final, 0, 1)?, b"x")
         assert existing(dir, part)? is .None
+    }
+}
+
+priv fn reject_unrelated(mut client: link.Stream, dir: std.os.DirFd, name: str) -> bool
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if !(client.reply()? is .Accept) { return false }
+    let refused = false
+    send_tree(mut client, dir, name, name) catch { Error.NotAdmitted => { refused = true }, _ => ? }
+    expect_end(mut client)?
+    refused
+}
+
+test "the reserved slot refuses a new file and a folder without any filesystem change" {
+    let w = Writers.new()
+    defer w.close()
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks, Fixture, NoHandover } {
+        let queue = std.sync.Channel.new<link.Stream>(1)
+        defer queue.close_drain { move extra => extra.close() }
+        let dir = std.os.DirFd.open_dir_nofollow(".")?
+        defer dir.close_quiet()
+        for tag in [REGULAR, DIRECTORY] {
+            let target = fixture_path()?
+            let source = fixture_path()?
+            if tag == DIRECTORY {
+                dir.mkdir_at_bytes(source, 0o700)?
+            } else {
+                let file = dir.open_at_bytes(source, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+                std.os.close_quiet(move file)
+            }
+            defer { dir.unlink_at_bytes(source, if tag == DIRECTORY { std.os.AT_REMOVEDIR } else { 0 }) ?? () }
+            let part = stage_name(target)?
+            let client = connect_test(queue, target)?
+            defer client.close()
+            scope {
+                let server = fork {
+                    let refused = false
+                    serve_test(queue, w, 1, .ConflictOnly) catch {
+                        Error.NotAdmitted => { refused = true; false },
+                        _ => { assert false; false },
+                    }
+                    refused
+                }
+                assert reject_unrelated(mut client, dir, source) ?? false
+                assert server.join_ok()
+            }
+            assert existing(dir, target)? is .None
+            assert existing(dir, part)? is .None
+        }
     }
 }
 
@@ -149,7 +198,7 @@ test "fencing does not wait for an old worker blocked on filesystem IO" {
         defer { std.os.close_quiet(move file); dir.unlink_at_bytes(name, 0) ?? () }
         lock(file.borrow().raw_fd())?
         setup_copy(w)
-        let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+        let .Wait(r) = reserve(w, attempt(2), claim(), .Normal) else { assert false; return }
         scope {
             let task = fork {
                 let _ = b.wait()
@@ -186,7 +235,7 @@ test "a repeated challenge answer cannot authorize a second cancellation request
     let w = Writers.new()
     defer w.close()
     setup_copy(w)
-    let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+    let .Wait(r) = reserve(w, attempt(2), claim(), .Normal) else { assert false; return }
     provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks,
         Fixture, Control(requests, replies) } {
         let queue = std.sync.Channel.new<link.Stream>(1)
@@ -223,7 +272,7 @@ test "a lost claimant with a silent open stream times out without touching the o
     let w = Writers.new()
     defer w.close()
     setup_copy(w)
-    let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+    let .Wait(r) = reserve(w, attempt(2), claim(), .Normal) else { assert false; return }
     provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture, NoHandover } {
         let (client, host) = link.pair()?
         defer client.close()
