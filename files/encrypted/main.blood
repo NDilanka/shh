@@ -48,13 +48,14 @@ priv layer Fixture(mode: str, partial: str, rendezvous: std.sync.Barrier, move r
 }
 
 priv fn handle(q: std.sync.Channel<link.Stream>, copy: bool, mode: str, partial: str, rendezvous: std.sync.Barrier) -> bool
-    needs { std.sys.Net, std.sys.Process, forward.Posix, files.Native, std.os.Libc, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Process, forward.Posix, files.Native, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Unix }
     fails { std.sys.IoError, std.sync.ChannelClosed, forward.Error, files.Error, std.os.Errno }
 {
     let stream = q.recv()?
     defer stream.close()
     let rights: Vec<str> = if copy { ["file.write", "file.read"] } else { ["exec"] }
     let request = stream.request(link.Principal { device: "fixture", generation: 1, rights })?
+    if mode.starts_with("end:upload") { return upload_peer(mut stream, request, mode.ends_with(":clean"), rendezvous)? }
     if mode.starts_with("end:") { return closing_peer(mut stream, mode)? }
     if copy {
         let ready = std.sync.Atomic.new(false)

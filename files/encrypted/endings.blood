@@ -14,24 +14,66 @@ priv fn eof(mut s: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.Io
     s.read(mut extra, 1)? == 0
 }
 
+// Relay a zero-byte upload to a real receiver, cutting only the final
+// transport close after the receiver has placed the file and replied.
+priv fn relay(mut s: link.Stream, mut receiver: link.Stream, clean: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if !(receiver.reply()? is .Accept) { return false }
+    s.accept()?
+    let head = read_exact(mut s, 76)?
+    if head.byte(0) != 1 || std.bytes.load_u64_le(head, 3) != 0 { return false }
+    receiver.send(head)?
+    s.send(read_exact(mut receiver, 1)?)?
+    receiver.send(read_exact(mut s, 1)?)?
+    if !eof(mut s)? { return false }
+    receiver.finish()?
+    let receipt = read_exact(mut receiver, 1)?
+    if receipt.byte(0) != 6 || !eof(mut receiver)? { return false }
+    s.send(receipt)?
+    if clean { s.finish()? }
+    true
+}
+
+priv fn upload_peer(mut s: link.Stream, request: link.Request, clean: bool, gate: std.sync.Barrier) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks, std.sys.Stdio, files.Native, std.os.Libc } fails { std.sys.IoError }
+{
+    let q = std.sync.Channel.new<link.Stream>(1)
+    defer q.close_drain { move extra => extra.close() }
+    let (endpoint, worker) = link.pair()?
+    match move q.try_send(move worker) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            extra.close()
+            endpoint.close()
+            return false
+        }
+    }
+    scope {
+        let host = fork {
+            let stream = q.recv()?
+            defer stream.close()
+            provide { Fixture("", "", gate, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+                let result: Option<()> = try files.serve(mut stream, request, .None)
+                result.is_some()
+            }
+        }
+        let forwarded = relay(mut s, mut endpoint, clean) ?? false
+        endpoint.close()
+        let .Ok(complete) = host.join() else { return false }
+        forwarded && complete
+    }
+}
+
 // The real clients must reject an incomplete transfer independently of the
 // outer fixture's pump status. Each control differs only in the final FIN.
-priv fn closing_peer(mut s: link.Stream, mode: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn closing_peer(mut s: link.Stream, mode: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError }
+{
     let clean = mode.ends_with(":clean")
     s.accept()?
     if mode.starts_with("end:exec") {
         if !std.bytes.eq(read_exact(mut s, 3)?, [0, 0, 0]) { return false }
         s.send([3, 0, 1, 0])?
         if !eof(mut s)? { return false }
-        if clean { s.finish()? }
-        return true
-    }
-    if mode.starts_with("end:upload") {
-        let head = read_exact(mut s, 76)?
-        if head.byte(0) != 1 || std.bytes.load_u64_le(head, 3) != 0 { return false }
-        s.send([6])?
-        if read_exact(mut s, 1)?.byte(0) != 5 || !eof(mut s)? { return false }
-        s.send([6])?
         if clean { s.finish()? }
         return true
     }
@@ -53,7 +95,16 @@ priv fn closing_peer(mut s: link.Stream, mode: str) -> bool needs { std.sys.Net 
     }
     if read_exact(mut s, 1)?.byte(0) != 6 { return false }
     s.send([5])?
-    if !clean { return true }
+    if !clean {
+        // Wait for the client to publish before resetting the test sender.
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while std.sys.Clock.now() < deadline {
+            let st = std.os.lstat_bytes(b"download") catch { std.os.Errno { .. } => return false }
+            if std.sys.stat_size(st) == 0 { return true }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        return false
+    }
     s.finish()?
     read_exact(mut s, 1)?.byte(0) == 6 && eof(mut s)?
 }

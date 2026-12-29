@@ -37,8 +37,12 @@ The `--exec-local` argument selects the test dispatch convention (`argv` or
 A completed fixture requires both the authenticated pump and its worker
 to complete. `endings.py` also checks the actual client status separately.
 It contrasts clean half-closes with a missing final FIN after an upload
-receipt, download commit or command status. A short payload with a clean FIN
-must also fail without replacing an old file.
+receipt, download commit or command status. For both file cases the test
+waits until the old destination is replaced with the complete empty file.
+The client must still report failure on reset. A short payload with a clean
+FIN must fail without replacing the old file. There is no persisted copy
+receipt query: check actual destination bytes and metadata before deciding
+what to do after an ambiguous error. Never infer absence from a failed status.
 
 ## Why `files.Native` can be shared
 
