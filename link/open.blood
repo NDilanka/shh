@@ -53,12 +53,16 @@ priv fn exact(mut s: Stream, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fa
     move data
 }
 
+priv fn body_size(header: [u8]) -> u64 fails { std.sys.IoError } {
+    let n = std.bytes.load_u32_be(header, 0).to_u64()
+    if n == 0 || n > CHUNK { fail invalid() }
+    n
+}
+
 priv fn frame(mut s: Stream) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
     if s.nonblocking { fail invalid() }
     let header = exact(mut s, 4)?
-    let n = std.bytes.load_u32_be(header.view_of(), 0).to_u64()
-    if n == 0 || n > CHUNK { fail invalid() }
-    exact(mut s, n)?
+    exact(mut s, body_size(header.view_of())?)?
 }
 
 /// Send a v1 opener. Only send payload after reply returns Accept.
@@ -99,13 +103,18 @@ priv fn checked_request(data: [u8], principal: Principal) -> Request fails { std
     Request { kind: move kind, params: move params, principal: principal.clone(), checked: true }
 }
 
+priv fn denial(kind: std.sys.IoKind) -> (u64, str) {
+    if kind is .Denied { (403, "not permitted") } else { (400, "invalid opener") }
+}
+
 /// Host only: use a currently authenticated principal, never fields from the opener.
 /// Check the operation and resource scope before accepting, and again before effects.
 pub fn Stream.request(mut s: Stream, principal: Principal) -> Request needs { std.sys.Net } fails { std.sys.IoError } {
     let data = frame(mut s)?
     checked_request(data.view_of(), principal) catch {
         std.sys.IoError { kind, path } => {
-            if kind is .Denied { s.refuse(403, "not permitted")? } else { s.refuse(400, "invalid opener")? }
+            let (code, message) = denial(kind)
+            s.refuse(code, message)?
             fail std.sys.io(kind, path)
         }
     }
@@ -131,8 +140,9 @@ pub fn Incoming.new(now_ns: u64) -> Incoming {
 }
 
 /// Read no more than one fragment from a nonblocking stream. Step periodically
-/// even without a readiness event. The caller must send any refusal and FIN;
-/// errors (including expiry and bad framing) require closing the stream.
+/// even without a readiness event. Hand off Ready or Refuse to a bounded
+/// worker, restoring blocking mode before accept or refuse. Never wait for
+/// the peer's FIN on the admission loop. Close on error or deadline expiry.
 pub fn Incoming.step(mut r: Incoming, mut s: Stream, principal: Principal, now_ns: u64)
     -> RequestStep needs { std.sys.Net } fails { std.sys.IoError } {
     if r.done || !s.nonblocking { fail invalid() }
@@ -149,15 +159,16 @@ pub fn Incoming.step(mut r: Incoming, mut s: Stream, principal: Principal, now_n
     if n == 0 { fail std.sys.io(.UnexpectedEof, "stream open") }
     if r.data.len() < target { return .Pending }
     if r.size == 0 {
-        r.size = std.bytes.load_u32_be(r.data.view_of(), 0).to_u64()
-        if r.size == 0 || r.size > CHUNK { fail invalid() }
+        r.size = body_size(r.data.view_of())?
         r.data.clear()
         return .Pending
     }
     r.done = true
     let request = checked_request(r.data.view_of(), principal) catch {
-        std.sys.IoError { kind: .Denied, .. } => return .Refuse { code: 403, message: "not permitted" },
-        std.sys.IoError { .. } => return .Refuse { code: 400, message: "invalid opener" },
+        std.sys.IoError { kind, .. } => {
+            let (code, message) = denial(kind)
+            return .Refuse { code, message: move message }
+        }
     }
     .Ready(move request)
 }

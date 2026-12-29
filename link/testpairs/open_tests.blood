@@ -102,6 +102,12 @@ test "incremental and blocking openers refuse the same malformed and unauthorize
             }
             let .Refuse { code: actual, message } = next(mut reader, mut host, user)? else { assert false; return }
             assert actual == expected && message == why
+            host.set_nonblocking(false)?
+            host.refuse(actual, message)?
+            let .Refuse { code: received, message: text } = client.reply()? else { assert false; return }
+            assert received == expected && text == why
+            let tail = std.bytes.Bytes.new()
+            assert client.read(mut tail, 1)? == 0
         }
     }
 }
