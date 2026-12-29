@@ -1,0 +1,164 @@
+namespace files.encrypted
+
+// Test-only adapter. A disposable authenticated trial has exactly one caller.
+priv layer Fixture(mode: str, partial: str, rendezvous: std.sync.Barrier, move ready: std.sync.Atomic<bool>, move stopped: std.sync.Atomic<bool>): files.Grant
+    needs { std.os.Libc, files.Native, std.sys.Stdio }
+{
+    fn root(p: link.Principal, writing: bool) -> str fails { files.Error } {
+        if p.device != "fixture" || p.generation != 1 || !p.has(if writing { "file.write" } else { "file.read" }) {
+            fail files.Error.Denied
+        }
+        "host"
+    }
+    fn check() fails { files.Error } {
+        if mode.is_empty() { return }
+        if stopped.load(.Acquire) { fail files.Error.Denied }
+        let stage = std.os.open_bytes(partial, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return }
+                fail files.Error.Unsafe
+            }
+        }
+        defer std.os.close_quiet(move stage)
+        let st = stage.fstat() catch { std.os.Errno { .. } => fail files.Error.Unsafe }
+        let n = std.sys.stat_size(st)
+        if n == 0 { return }
+        if !ready.swap(true, .AcqRel) {
+            // Both independent receivers must hold a nonempty stage at once.
+            let _ = rendezvous.wait()
+        }
+        if mode == "cancel" {
+            stopped.store(true, .Release)
+            std.sys.Stdio.eprintln("fixture: cancelled with $n bytes staged")
+            fail files.Error.Disconnected
+        }
+        if mode == "revoke" {
+            // The final grant check follows removal of the marker and fsync.
+            let value: [u8; 32] = [0; 32]
+            let _ = files.Native.marker(stage.borrow().raw_fd(), c"user.shh.partial", mut value) catch {
+                std.os.Errno { code } => {
+                    if code != 61 { fail files.Error.Unsafe } // Linux ENODATA
+                    stopped.store(true, .Release)
+                    std.sys.Stdio.eprintln("fixture: grant removed before rename with $n bytes staged")
+                    fail files.Error.Denied
+                }
+            }
+        }
+    }
+}
+
+priv fn handle(q: std.sync.Channel<link.Stream>, copy: bool, mode: str, partial: str, rendezvous: std.sync.Barrier) -> bool
+    needs { std.sys.Net, std.sys.Process, forward.Posix, files.Native, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.sync.ChannelClosed, forward.Error, files.Error, std.os.Errno }
+{
+    let stream = q.recv()?
+    defer stream.close()
+    let rights: Vec<str> = if copy { ["file.write", "file.read"] } else { ["exec"] }
+    let request = stream.request(link.Principal { device: "fixture", generation: 1, rights })?
+    if mode.starts_with("end:") { return closing_peer(mut stream, mode)? }
+    if copy {
+        let ready = std.sync.Atomic.new(false)
+        let stopped = std.sync.Atomic.new(false)
+        provide { Fixture(mode, partial, rendezvous, move ready, move stopped) } { files.serve(mut stream, request, .None)? }
+    } else {
+        forward.serve(mut stream, request, "/bin/sh")?
+    }
+    true
+}
+
+priv fn initiate(mut stream: link.Stream, args: Vec<str>, copy: bool, source: [u8], target: [u8]) -> u8
+    needs { std.sys.Net, std.sys.Process, forward.Posix, files.Native, std.os.Libc }
+    fails { std.sys.IoError, forward.Error, files.Error, std.os.Errno }
+{
+    if !copy {
+        let result = forward.client(mut stream, args.slice(1, args.len()), args[0] == "shell", 0, 1, 2)?
+        return result.status()
+    }
+    let plan = files.parse(source, target)?
+    if plan.alias != "box" { fail files.Error.Invalid }
+    stream.open("file", files.params(plan))?
+    if !(stream.reply()? is .Accept) { fail files.Error.Denied }
+    if files.run(mut plan, mut stream)? is .Done { status } { return status }
+    fail files.Error.Disconnected
+}
+
+priv fn execute(args: Vec<str>, source: [u8], target: [u8], mode: str, partial: str, rendezvous: std.sync.Barrier) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Process, forward.Posix,
+        std.sys.Stdio, handshake.OpenSSL, quic.Native, std.tasks.Tasks, files.Native, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    let copy = args.is_empty() || (args[0] != "argv" && args[0] != "shell")
+    let left = std.sync.Channel.new<link.Stream>(1)
+    defer left.close_drain { move extra => extra.close() }
+    let right = std.sync.Channel.new<link.Stream>(1)
+    defer right.close_drain { move extra => extra.close() }
+    let handler = std.sync.Channel.new<link.Stream>(1)
+    defer handler.close_drain { move extra => extra.close() }
+    let stream = trial.start(left, right, handler)?
+    scope {
+        let wire = fork { let result: Option<()> = try trial.run(left, right); result.is_some() }
+        let worker = fork {
+            handle(handler, copy, mode, partial, rendezvous) catch {
+                files.Error.Changed => {
+                    std.sys.Stdio.eprintln("host: source or destination changed")
+                    false
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("fixture: host worker stopped")
+                    false
+                },
+            }
+        }
+        let code = initiate(mut stream, args, copy, source, target) catch {
+            files.Error.Changed => {
+                std.sys.Stdio.eprintln("client: source or destination changed")
+                255
+            },
+            _ => {
+                std.sys.Stdio.eprintln("fixture: client did not confirm completion")
+                255
+            },
+        }
+        if mode.starts_with("end:") { std.sys.Stdio.eprintln("fixture: client=$code") }
+        stream.close()
+        let connected = wire.join_ok()
+        let completed = worker.join_ok()
+        if connected && completed { return code }
+        std.sys.Stdio.eprintln("fixture: unknown (wire=$connected, worker=$completed, status=$code)")
+        255
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, forward.Posix, handshake.OpenSSL, quic.Native, std.tasks.PoolTasks, files.Native, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "endings" {
+            let mode = "end:${args[1]}"
+            let gate = std.sync.Barrier.new(1)
+            if mode.starts_with("end:exec") {
+                return execute(["argv", "unused"], b"", b"", mode, "", gate) ?? 255
+            }
+            if mode.starts_with("end:upload") {
+                return execute([], b"empty", b"box:empty", mode, "", gate) ?? 255
+            }
+            return execute([], b"box:empty", b"download", mode, "", gate) ?? 255
+        }
+        if args.len() == 4 && args[0] == "parallel" {
+            let gate = std.sync.Barrier.new(2)
+            let mode = args[1].clone()
+            let first = args[2].clone()
+            let second = args[3].clone()
+            scope {
+                let job = fork { execute([], b"one", b"box:first", mode, first, gate) ?? 255 }
+                let other = execute([], b"two", b"box:second", "keep", second, gate) ?? 255
+                let result = job.join_ok()
+                std.sys.Stdio.eprintln("fixture: first=$result second=$other")
+                if other != 0 { return 255 }
+                return result
+            }
+        }
+        let .Some(source) = std.sys.Env.arg_bytes(0) else { return 255 }
+        let .Some(target) = std.sys.Env.arg_bytes(1) else { return 255 }
+        execute(args, source, target, "", "", std.sync.Barrier.new(1)) ?? 255
+    }
+}
