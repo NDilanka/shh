@@ -32,6 +32,57 @@ It kills both endpoints at seeded offsets, damages the partial, invokes the
 same copy, then compares every byte. It also checks changed sources,
 concurrent writes, permission failures and attempts to redirect a copy.
 
+## Check an uncertain regular-file copy
+
+`shh cp --check SOURCE DEST` compares current **contents** once. It never
+copies, resumes, deletes or automatically repeats anything. A late missing
+FIN can return 255 after a complete file was installed. There is no durable
+per-attempt receipt: neither a match nor a difference proves what that
+attempt did.
+
+| Result | Exit | Meaning |
+|---|---:|---|
+| `content matches now` | 0 | Both current SHA-256 digests agree. |
+| `content differs now` | 1 | Stable, readable files have different bytes. |
+| Source or destination changed | 255 | An input moved or changed during the scan, or the source conflicts with a marked partial. |
+| No permission, unreachable, or inconclusive | 255 | No reliable comparison. Do not retry the copy automatically. |
+
+This mode checks one regular file of up to 16 GiB on each side. As in a
+copy, an existing destination directory selects the source basename. Trees,
+symlinks, special files, missing inputs and unsupported partials cannot
+produce a match. It does not compare permissions or timestamps between
+endpoints. A normal completed copy retains no version record. When a
+destination still has a marked partial, the verifier checks its recorded
+source version or batch digest too. That marker can rule out a match but
+cannot identify a writer or certify completion.
+
+Both files must be readable. Linux `O_NOATIME` avoids changing access times,
+and can refuse a file the caller can read but does not own. A download check
+requires `file.read`. An upload check needs **both** existing `file.read`
+and `file.write`, and the two owner-selected roots must be identical.
+The host refuses mismatched roots before resolving the selected path.
+Verification never requests or installs a grant.
+
+- CLI boundary: call `files.parse` as for copying, then
+  `files.check(plan, mut stream)` on an authenticated **unopened** blocking
+  stream. It needs `files.Native`, `std.os.Libc` and `std.sys.Net`; the
+  caller closes the stream. Display `result.message()` and return
+  `result.status()`. A failure to connect before invocation is
+  `files.Verification.Unreachable`. Dispatch through the existing
+  `files.serve` and bind `Grant.check` to the live generation.
+- File version 1 operations 3 and 4 check a download or upload respectively.
+  The client sends a one-byte basename length (zero for a download), then
+  the name if present. Both sides stream SHA-256 using 256 KiB blocks,
+  recheck descriptor and path identity, and require a complete reply and
+  FIN. A successful response is status 0, the remote 32-byte digest, one
+  token-length byte and an optional 32-byte source-version or partial token.
+  Error replies contain just a status (1 denied, 2 changed, 3 inconclusive).
+  No file content is sent. The comparison is not an atomic snapshot and
+  uses the connection's ordinary timeouts.
+
+See the [encrypted controls](encrypted/README.md) to exercise the API and
+its `cp --check` test dispatcher independently of the paired CLI build.
+
 ## Contract
 
 - Parse the two raw operands with `files.parse`. Exactly one must start

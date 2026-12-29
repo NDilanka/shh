@@ -16,6 +16,12 @@ pub enum Error {
 // SHA256 always receives caller-owned storage, never OpenSSL's static output buffer.
 pub shareable extern service Native {
     priv fn digest(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
+    priv fn new_hash() -> u64 = "EVP_MD_CTX_new"
+    priv fn free_hash(ctx: u64) = "EVP_MD_CTX_free"
+    priv fn sha256() -> u64 = "EVP_sha256"
+    priv fn begin(ctx: u64, algorithm: u64, engine: u64) -> i32 = "EVP_DigestInit_ex"
+    priv fn update(ctx: u64, data: [u8]) -> i32 = "EVP_DigestUpdate"
+    priv fn end_hash(ctx: u64, @ptr mut out: [u8], mut size: u32) -> i32 = "EVP_DigestFinal_ex"
     fn readlink(dir: i32, name: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
     fn symlink(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat"
     fn times(dir: i32, name: std.ffi.CStr, values: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"

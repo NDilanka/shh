@@ -103,7 +103,8 @@ priv fn allowed(request: link.Request) -> bool {
     if request.kind != "file" || request.params.len() < 3 || request.params[0] != 1 { return false }
     match request.params[1] {
         1 => request.principal.has("file.write"),
-        2 => request.principal.has("file.read"),
+        2 | 3 => request.principal.has("file.read"),
+        4 => request.principal.has("file.read") && request.principal.has("file.write"),
         _ => false,
     }
 }
@@ -126,6 +127,14 @@ pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Acce
             fail Error.Denied
         }
     }
+    if request.params[1] == CHECK_UPLOAD {
+        // Same relative name under a different grant is not the uploaded file.
+        let destination = Grant.root(request.principal, true) ?? ""
+        if destination.is_empty() || destination != root_path {
+            s.refuse(403, "file access denied")?
+            fail .Denied
+        }
+    }
     let root = std.os.DirFd.open_dir_nofollow(root_path) catch {
         std.os.Errno { code } => {
             s.refuse(403, "file root unavailable")?
@@ -133,6 +142,11 @@ pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Acce
         }
     }
     defer root.close_quiet()
+    if request.params[1] == CHECK_UPLOAD || request.params[1] == CHECK_DOWNLOAD {
+        s.accept()?
+        serve_check(mut s, root, root_path, path, request.params[1] == CHECK_DOWNLOAD)?
+        return
+    }
     let (parent, name) = split(root, path, false) catch {
         std.os.Errno { code } => {
             s.refuse(403, "parent directory unavailable")?

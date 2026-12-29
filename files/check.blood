@@ -1,0 +1,276 @@
+namespace files
+
+priv const CHECK_DOWNLOAD: u8 = 3
+priv const CHECK_UPLOAD: u8 = 4
+priv const MAX_CHECK: u64 = 17179869184
+priv const NO_ATIME: i32 = 0x40000
+
+@derive(Copy, Eq)
+pub enum Verification {
+    Matches,
+    Differs,
+    SourceChanged,
+    DestinationChanged,
+    Denied,
+    Unreachable,
+    Inconclusive,
+}
+
+pub fn Verification.status(v: Verification) -> u8 {
+    match v {
+        .Matches => 0,
+        .Differs => 1,
+        _ => 255,
+    }
+}
+
+pub fn Verification.message(v: Verification) -> str {
+    match v {
+        .Matches => "content matches now",
+        .Differs => "content differs now",
+        .SourceChanged => "source changed during comparison or differs from the saved partial's source version",
+        .DestinationChanged => "destination changed during comparison",
+        .Denied => "no permission for a read-only comparison",
+        .Unreachable => "peer unreachable",
+        .Inconclusive => "inconclusive: could not verify both files and the complete reply",
+    }
+}
+
+priv const CHECK_OK: u8 = 0
+priv const CHECK_DENIED: u8 = 1
+priv const CHECK_CHANGED: u8 = 2
+priv const CHECK_UNKNOWN: u8 = 3
+
+priv struct Proof {
+    priv code: u8,
+    priv sum: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv token: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv before: Option<std.sys.CStat> = .None,
+}
+
+priv fn file_hash(file: std.os.Fd, size: u64) -> std.bytes.Bytes
+    needs { Native, Grant, std.os.Libc } fails { Error, std.os.Errno }
+{
+    if size > MAX_CHECK { fail .Limit }
+    let ctx = Native.new_hash()
+    if ctx == 0 { fail .Hash }
+    defer Native.free_hash(ctx)
+    let algorithm = Native.sha256()
+    if algorithm == 0 || Native.begin(ctx, algorithm, 0) != 1 { fail .Hash }
+    let at: u64 = 0
+    while at < size {
+        Grant.check()?
+        let data = read_block(file, at, std.num.min(BLOCK, size - at))?
+        if Native.update(ctx, data) != 1 { fail .Hash }
+        at += data.len()
+    }
+    let sum = buffer(32)
+    let n: u32 = 0
+    if Native.end_hash(ctx, mut sum.slice_mut(0, 32), mut n) != 1 || n != 32 { fail .Hash }
+    sum
+}
+
+priv fn read_only(dir: std.os.DirFd, name: [u8], st: std.sys.CStat) -> std.os.Fd
+    needs { std.os.Libc } fails { Error, std.os.Errno }
+{
+    if kind(st)? != REGULAR { fail .Unsafe }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow() | NO_ATIME
+    let file = dir.open_at_bytes(name, flags, 0)?
+    errdefer std.os.close_quiet(move file)
+    if !same(st, file.fstat()?) { fail .Changed }
+    move file
+}
+
+priv fn partial_token(dir: std.os.DirFd, name: [u8]) -> std.bytes.Bytes
+    needs { Native, std.os.Libc } fails { Error, std.os.Errno }
+{
+    let part = stage_name(name)?
+    let .Some(st) = existing(dir, part)? else { return std.bytes.Bytes.new() }
+    if std.sys.stat_uid(st) != Native.owner() || std.sys.stat_nlink(st) != 1 { fail .Unsafe }
+    let file = read_only(dir, part, st)?
+    defer std.os.close_quiet(move file)
+    let token = buffer(32)
+    let size = Native.marker(file.borrow().raw_fd(), c"user.shh.partial", mut token.slice_mut(0, 32))?
+    if size != 32 { fail .Invalid }
+    verify(dir, part, st)?
+    token
+}
+
+priv struct Selection {
+    priv path: std.bytes.Bytes,
+    priv source_name: std.bytes.Bytes,
+    priv source: bool,
+    priv local: bool,
+}
+
+priv fn selected(root: std.os.DirFd, item: Selection) -> (std.os.DirFd, std.bytes.Bytes)
+    needs { std.os.Libc } fails { Error, std.os.Errno }
+{
+    let (parent, name) = split(root, item.path, item.local)?
+    errdefer parent.close_quiet()
+    if !item.source && kind(info(parent, name)?)? == DIRECTORY {
+        let dir = parent.open_dir_at_nofollow_bytes(name)?
+        parent.close_quiet()
+        return (move dir, item.source_name.clone())
+    }
+    leaf(name)?
+    (move parent, move name)
+}
+
+priv fn scan(root: std.os.DirFd, item: Selection) -> Proof
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    Grant.check()?
+    let (dir, name) = selected(root, item)?
+    defer dir.close_quiet()
+    let st = info(dir, name)?
+    let file = read_only(dir, name, st)?
+    defer std.os.close_quiet(move file)
+    let token = if item.source { version(st)? } else { partial_token(dir, name)? }
+    let sum = file_hash(file, std.sys.stat_size(st).to_u64())?
+    if !same(st, file.fstat()?) { fail .Changed }
+    Proof { code: CHECK_OK, sum, token, before: .Some(st) }
+}
+
+// Rewalk from the pinned root after the peer has finished reading too.
+// Checking only the original file descriptor misses directory replacement.
+priv fn recheck(root: std.os.DirFd, item: Selection, proof: Proof)
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    let .Some(before) = proof.before else { fail .Invalid }
+    let (dir, name) = selected(root, item)?
+    defer dir.close_quiet()
+    let current = info(dir, name)?
+    if !same(before, current) { fail .Changed }
+    let file = read_only(dir, name, current)?
+    defer std.os.close_quiet(move file)
+    if !item.source && !std.bytes.eq(partial_token(dir, name)?, proof.token) { fail .Changed }
+    Grant.check()?
+}
+
+priv fn observed(root: std.os.DirFd, item: Selection) -> Proof needs { std.os.Libc, Native, Grant } {
+    scan(root, item) catch {
+        std.os.Errno { code } => Proof { code: if code == std.os.EPERM || code == std.os.EACCES { CHECK_DENIED } else { CHECK_UNKNOWN } },
+        Error.Denied => Proof { code: CHECK_DENIED },
+        Error.Changed => Proof { code: CHECK_CHANGED },
+        Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Unsafe | Error.Busy | Error.Hash => Proof { code: CHECK_UNKNOWN },
+    }
+}
+
+priv fn final_code(root: std.os.DirFd, item: Selection, proof: Proof) -> u8 needs { std.os.Libc, Native, Grant } {
+    if (try Grant.check()).is_err() { return CHECK_DENIED }
+    if proof.code != CHECK_OK { return proof.code }
+    recheck(root, item, proof) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EPERM || code == std.os.EACCES { return CHECK_DENIED }
+            if code == std.os.ENOENT { return CHECK_CHANGED }
+            return CHECK_UNKNOWN
+        },
+        Error.Denied => return CHECK_DENIED,
+        Error.Changed | Error.Unsafe => return CHECK_CHANGED,
+        Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Busy | Error.Hash => return CHECK_UNKNOWN,
+    }
+    CHECK_OK
+}
+
+priv fn same_root(root: std.os.DirFd, path: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let current = std.os.DirFd.open_dir_nofollow(path)?
+    defer current.close_quiet()
+    let a = root.borrow().fstat()?
+    let b = current.borrow().fstat()?
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn serve_check(mut s: link.Stream, root: std.os.DirFd, root_path: str, path: [u8], source: bool)
+    needs { std.os.Libc, Native, Grant, std.sys.Net } fails { Error, std.sys.IoError }
+{
+    let len = byte(mut s)?.to_u64()
+    if source != (len == 0) { fail .Invalid }
+    let name = take(mut s, len)?
+    if !source { leaf(name)? }
+    let item = Selection { path: bytes(path), source_name: name, source, local: false }
+    let proof = observed(root, item)
+    expect_end(mut s)?
+    let code = final_code(root, item, proof)
+    if code == CHECK_OK && !(same_root(root, root_path) ?? false) { code = CHECK_CHANGED }
+    if (try Grant.check()).is_err() { code = CHECK_DENIED }
+    let response = std.bytes.Bytes.new()
+    response.push_byte(code)
+    if code == CHECK_OK {
+        response.push_bytes(proof.sum)
+        response.push_byte(proof.token.len().to_u8())
+        response.push_bytes(proof.token)
+    }
+    s.send(response)?
+    s.finish()?
+}
+
+priv fn read_proof(mut s: link.Stream, source: bool) -> Proof
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
+{
+    let code = byte(mut s)?
+    if code != CHECK_OK {
+        if code > CHECK_UNKNOWN { fail .Invalid }
+        return Proof { code }
+    }
+    let sum = take(mut s, 32)?
+    let n = byte(mut s)?.to_u64()
+    if n != 32 && (source || n != 0) { fail .Invalid }
+    Proof { code, sum, token: take(mut s, n)? }
+}
+
+priv fn compare(source: Proof, target: Proof) -> Verification {
+    if source.code == CHECK_DENIED || target.code == CHECK_DENIED { return .Denied }
+    if source.code == CHECK_CHANGED { return .SourceChanged }
+    if target.code == CHECK_CHANGED { return .DestinationChanged }
+    if source.code != CHECK_OK || target.code != CHECK_OK { return .Inconclusive }
+    // Standalone stages store a source version; a directory batch stores the
+    // expected content digest. Neither is a receipt for a completed rename.
+    if !target.token.is_empty() && !std.bytes.eq(source.token, target.token)
+        && !std.bytes.eq(source.sum, target.token) { return .SourceChanged }
+    if std.bytes.eq(source.sum, target.sum) { .Matches } else { .Differs }
+}
+
+priv fn exchange_check(p: Plan, mut s: link.Stream) -> Verification
+    needs { std.os.Libc, Native, Grant, std.sys.Net } fails { Error, std.os.Errno, std.sys.IoError }
+{
+    let upload = p.direction == UPLOAD
+    let path = if upload { p.local.view_of() } else { p.remote.view_of() }
+    let end = path.len()
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path[start - 1] != '/' { start -= 1 }
+    let name = bytes(path[start..end])
+    leaf(name)?
+    let params = std.bytes.Bytes.new()
+    params.push_byte(1)
+    params.push_byte(if upload { CHECK_UPLOAD } else { CHECK_DOWNLOAD })
+    params.push_bytes(p.remote)
+    s.open("file", params) catch { std.sys.IoError { .. } => return .Unreachable }
+    let reply = s.reply() catch { std.sys.IoError { .. } => return .Unreachable }
+    if reply is .Refuse { code, .. } {
+        s.finish() ?? ()
+        return if code == 403 { .Denied } else { .Inconclusive }
+    }
+    let first = std.bytes.Bytes.new()
+    first.push_byte(if upload { name.len().to_u8() } else { 0 })
+    if upload { first.push_bytes(name) }
+    s.send(first)?
+    let cwd = std.os.DirFd.open_dir_nofollow(".")?
+    defer cwd.close_quiet()
+    let item = Selection { path: p.local.clone(), source_name: name, source: upload, local: true }
+    let local = observed(cwd, item)
+    s.finish()?
+    let remote = read_proof(mut s, !upload)?
+    expect_end(mut s)?
+    local.code = final_code(cwd, item, local)
+    if upload { compare(local, remote) } else { compare(remote, local) }
+}
+
+/// Open exactly one read-only comparison on an unopened authenticated stream.
+/// No continuation, retry or assertion about the outcome of an earlier transfer.
+pub fn check(p: Plan, mut s: link.Stream) -> Verification needs { std.os.Libc, Native, std.sys.Net } {
+    provide { Local } {
+        exchange_check(p, mut s) ?? Verification.Inconclusive
+    }
+}

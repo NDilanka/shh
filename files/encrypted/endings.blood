@@ -14,14 +14,21 @@ priv fn eof(mut s: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.Io
     s.read(mut extra, 1)? == 0
 }
 
-// Relay a zero-byte upload to a real receiver, cutting only the final
+// Relay a single-block upload to a real receiver, cutting only the final
 // transport close after the receiver has placed the file and replied.
 priv fn relay(mut s: link.Stream, mut receiver: link.Stream, clean: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     if !(receiver.reply()? is .Accept) { return false }
     s.accept()?
     let head = read_exact(mut s, 76)?
-    if head.byte(0) != 1 || std.bytes.load_u64_le(head, 3) != 0 { return false }
+    let size = std.bytes.load_u64_le(head, 3)
+    if head.byte(0) != 1 || size > 262144 { return false }
     receiver.send(head)?
+    if size != 0 {
+        receiver.send(read_exact(mut s, 32)?)?
+        let need = read_exact(mut receiver, 1)?
+        s.send(need)?
+        if need.byte(0) == 1 { receiver.send(read_exact(mut s, size)?)? }
+    }
     s.send(read_exact(mut receiver, 1)?)?
     receiver.send(read_exact(mut s, 1)?)?
     if !eof(mut s)? { return false }
@@ -51,7 +58,7 @@ priv fn upload_peer(mut s: link.Stream, request: link.Request, clean: bool, gate
         let host = fork {
             let stream = q.recv()?
             defer stream.close()
-            provide { Fixture("", "", gate, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+            provide { Fixture("", "", gate, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false)) } {
                 let result: Option<()> = try files.serve(mut stream, request, .None)
                 result.is_some()
             }
@@ -78,20 +85,29 @@ priv fn closing_peer(mut s: link.Stream, mode: str) -> bool
         return true
     }
     let short = mode == "end:short"
+    let nonempty = mode.starts_with("end:download:data")
+    let size: u64 = if short { 4 } else if nonempty { 3 } else { 0 }
     let head = std.bytes.Bytes.new()
     head.push_byte(1)
     head.push_u16_le(5)
-    head.push_u64_le(if short { 4 } else { 0 })
+    head.push_u64_le(size)
     head.push_u32_le(0o600)
     head.resize(39, 0)
     head.push_str("empty")
     head.resize(if short { 108 } else { 76 }, 0)
+    if nonempty {
+        let _ = head.push_hex_decoded("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") ?? 0
+    }
     s.send(head)?
     if short {
         if read_exact(mut s, 1)?.byte(0) != 1 { return false }
         s.send(b"ab")?
         s.finish()?
         return true
+    }
+    if nonempty {
+        let need = read_exact(mut s, 1)?
+        if need.byte(0) == 1 { s.send(b"abc")? }
     }
     if read_exact(mut s, 1)?.byte(0) != 6 { return false }
     s.send([5])?
@@ -100,7 +116,7 @@ priv fn closing_peer(mut s: link.Stream, mode: str) -> bool
         let deadline = std.sys.Clock.now() + 5_000_000_000
         while std.sys.Clock.now() < deadline {
             let st = std.os.lstat_bytes(b"download") catch { std.os.Errno { .. } => return false }
-            if std.sys.stat_size(st) == 0 { return true }
+            if std.sys.stat_size(st) == size.to_i64() { return true }
             std.sys.Clock.sleep(std.time.millis(2))
         }
         return false

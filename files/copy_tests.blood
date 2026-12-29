@@ -8,7 +8,7 @@ priv layer Fixture(): Grant {
 test "wrong direction and unsafe roots are refused before accepting" {
     provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture } {
         let p = link.Principal { device: "test", generation: 1, rights: ["file.read"] }
-        for params in [bytes(b"\x01\x01work"), bytes(b"\x01\x02../out"), bytes(b"\x01\x02/abs"), bytes(b"\x02\x02path"), bytes(b"\x01\x03bad")] {
+        for params in [bytes(b"\x01\x01work"), bytes(b"\x01\x02../out"), bytes(b"\x01\x02/abs"), bytes(b"\x02\x02path"), bytes(b"\x01\x05bad")] {
             let (client, host) = link.pair()?
             defer client.close()
             defer host.close()
@@ -46,4 +46,37 @@ test "reject size overflow, too many files and excessive nesting" {
     assert (try charge(mut limits, 1, 65)).is_err()
     limits.count = 1000000
     assert (try charge(mut limits, 0, 0)).is_err()
+}
+
+test "verification requires read authority in both directions" {
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture } {
+        let p = link.Principal { device: "test", generation: 1, rights: ["file.write"] }
+        for params in [b"\x01\x03file", b"\x01\x04file"] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            client.open("file", params)?
+            let request = host.request(p)?
+            let result: Option<()> = try serve(mut host, request, .None)
+            assert result.is_none()
+            assert client.reply()? is .Refuse { code: 403, .. }
+        }
+    }
+}
+
+test "existing evidence can veto an equal digest but not prove a match" {
+    let a = Proof { code: CHECK_OK, sum: bytes(b"content"), token: bytes(b"version") }
+    let b = Proof { code: CHECK_OK, sum: bytes(b"content"), token: bytes(b"old-version") }
+    assert compare(a, b) == .SourceChanged
+    b.token = bytes(b"version")
+    assert compare(a, b) == .Matches
+    b.token = bytes(b"content")
+    assert compare(a, b) == .Matches
+    b.sum = bytes(b"different")
+    assert compare(a, b) == .Differs
+    b.code = CHECK_DENIED
+    assert compare(a, b) == .Denied
+    assert Verification.Matches.status() == 0
+    assert Verification.Differs.status() == 1
+    assert Verification.Denied.status() == 255
 }
