@@ -1,0 +1,98 @@
+namespace winconsole
+
+@repr(C)
+@derive(Copy)
+priv struct Event {
+    priv socket: u64
+    priv requested: i16 = 0
+    priv ready: i16 = 0
+    priv padding: u32 = 0
+}
+
+pub shareable extern service Native {
+    @target(os: "windows")
+    priv fn wait(mut event: Event, count: u32, timeout: i32) -> i32 = "WSAPoll"
+}
+
+/// The stream is still owned by link. Blood descriptor indices are not SOCKETs.
+pub fn socket_poll(fd: std.os.BorrowedFd, events: u32, ms: i32) -> i32 needs { Native } {
+    if events & 3 == 0 { return 0 }
+    std.os.with_win32_socket(fd) { socket =>
+        let e = Event { socket }
+        if events & 1 != 0 { e.requested |= std.sys.WSA_POLLRDNORM }
+        if events & 2 != 0 { e.requested |= std.sys.WSA_POLLWRNORM }
+        let ready: i32 = 0
+        if Native.wait(mut e, 1, ms) < 0 || e.ready & std.sys.WSA_POLLNVAL != 0 {
+            ready = -1
+        } else {
+            if e.ready & (std.sys.WSA_POLLRDNORM | std.sys.WSA_POLLERR | std.sys.WSA_POLLHUP) != 0 { ready |= 1 }
+            if e.ready & std.sys.WSA_POLLWRNORM != 0 { ready |= 2 }
+            if e.ready & (std.sys.WSA_POLLERR | std.sys.WSA_POLLHUP) != 0 && events & 1 == 0 { ready = -1 }
+        }
+        ready
+    } ?? -1
+}
+
+pub struct Console {
+    priv host: terminal.Host
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Console.open() -> Console needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+    fails { std.sys.IoError } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        fail std.sys.io(.Invalid, "interactive console required")
+    }
+    Console { host: move host }
+}
+
+pub fn Console.size(c: Console) -> u64 needs { terminal.HostSys, std.os.Libc } {
+    let sz = c.host.size()
+    (sz.ws_row.to_u64() << 16) | sz.ws_col.to_u64()
+}
+
+pub fn Console.poll(mut c: Console, fd: std.os.BorrowedFd, events: u32, ms: i32) -> i32
+    needs { Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let keyboard = events & 4 != 0
+    let write = events & 8 != 0
+    let ready = socket_poll(fd, events, if keyboard || write { 0 } else { ms })
+    if ready < 0 { return -1 }
+    if write { ready |= 8 }
+    if keyboard {
+        if c.input.is_empty() {
+            // Console handles cannot be passed to WSAPoll. Bound the wait
+            // while also watching the network; never sleep with work ready.
+            let wait = if ready != 0 { 0 } else if ms < 0 { 8 } else { std.num.min(ms, 8) }
+            let deadline = c.host.now() + wait.to_u64() * 1_000_000
+            let bytes = [0u8; 8192]
+            let n = c.host.read(deadline, mut bytes)
+            if n < 0 { return -1 }
+            if n > 0 && !c.host.last_read_was_report() { c.input.push_bytes(bytes[0..n.to_u64()]) }
+        }
+        if !c.input.is_empty() { ready |= 4 }
+    }
+    ready
+}
+
+pub fn Console.read(mut c: Console, mut into: std.bytes.Bytes) -> i32 {
+    if c.input.is_empty() { return -2 }
+    let n = c.input.len().to_i32()
+    into.push_bytes(c.input.view_of())
+    c.input.truncate_zeroize(0)
+    n
+}
+
+pub fn Console.write(mut c: Console, data: [u8]) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    c.host.write(data)
+}
+
+pub fn Console.close(move c: Console, reset: [u8]) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Console { host, input } = move c
+    input.zeroize()
+    let wrote = host.write(reset)
+    terminal.Host.close(move host) == 0 && wrote
+}

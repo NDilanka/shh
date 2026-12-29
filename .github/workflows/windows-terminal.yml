@@ -1,0 +1,54 @@
+name: Windows terminal adapter
+
+on:
+  push:
+    branches: [droid/windows-terminal]
+    paths: ['win/terminal/**', '.github/workflows/windows-terminal.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Get the client socket pair when testing before integration
+        if: hashFiles('win/stream/package.blood') == ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: 0648f28e4245ef07a4e8ea7343f3b724987ead1e
+          path: platform
+          sparse-checkout: win/stream
+      - name: Test native console and pinned stream handles in a disposable workspace
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\terminal-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\terminal-cache"
+          $trial = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          New-Item -ItemType Directory "$trial\adapter","$trial\link"
+          Copy-Item win/terminal/*.blood "$trial\adapter"
+          Copy-Item link/*.blood "$trial\link"
+          $stream = if (Test-Path win/stream/package.blood) { 'win/stream' } else { 'platform/win/stream' }
+          Copy-Item -Recurse $stream $trial
+          Copy-Item -Recurse win/terminal/probe $trial
+          Copy-Item win/terminal/probe.lock "$trial\package.lock"
+          'Workspace { members: ["adapter", "stream", "probe", "link"] }' | Set-Content "$trial\workspace.blood"
+          Set-Location $trial
+          blood pkg fetch
+          blood check
+          blood lint
+          blood build consoleprobe.main -o "$trial\consoleprobe.exe"
+          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\consoleprobe.exe"
