@@ -1,0 +1,74 @@
+namespace shh
+
+@derive(Copy)
+priv struct Capacity {
+    priv bytes: u64 = 1073741824
+    priv entries: u64 = 100001
+}
+
+priv fn inspect_output(path: str, mut space: Capacity, dev: u64, depth: u64) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let st = std.sys.Fs.stat(path)?
+    if st.dev != dev || st.mode & 0o7000 != 0 { return "type" }
+    if depth > 128 || space.entries == 0 { return "entries" }
+    space.entries -= 1
+    if st.kind is .Dir {
+        let list = std.sys.Fs.list_lossless(path)?
+        if list.invalid.len() != 0 { return "type" }
+        if list.entries.len() > space.entries { return "entries" }
+        for item in list.entries {
+            let why = inspect_output("$path/${item.name}", mut space, dev, depth+1)?
+            if why != "" { return why }
+        }
+        std.os.sync_dir(path)?
+    } else {
+        if !(st.kind is .File) || st.nlink != 1 { return "type" }
+        if st.len > space.bytes { return "size" }
+        space.bytes -= st.len
+        if st.mode & 0o400 == 0 { return "permission" }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.os.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != st { return "changed" }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if std.sys.Fs.stat(path)? != st { return "changed" }
+    ""
+}
+
+priv fn io_reason(io: std.sys.IoKind) -> str {
+    if io is .Denied || io is .NotPermitted { return "permission" }
+    if io is .Other { code } {
+        if code == std.os.ENOSPC || code == 122 { return "disk" }
+    }
+    "storage"
+}
+
+pub fn validate_output(run: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    if (std.sys.Fs.read_text("$run/reason") ?? "") == "disk" { return "disk" }
+    let path = "$run/output"
+    try {
+        let root = std.sys.Fs.stat(path)?
+        let space = Capacity {}
+        inspect_output(path, mut space, root.dev, 0)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_reason(kind),
+        std.os.Errno { code } => io_reason(std.sys.io_of(code, path).kind),
+    }
+}
+
+pub fn withhold(run: str, why: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$run/reason", why)?
+    "held"
+}
+
+pub fn commit_output(run: str, dir: str, n: u64) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    let staged = std.sys.Fs.resolve("$run/output")?
+    let created = try std.sys.Fs.symlink(staged, "$dir/ref-${n+1}")
+    if created is .Err(err) {
+        if err.kind is .Exists { return withhold(run, "changed")? }
+        return withhold(run, io_reason(err.kind))?
+    }
+    std.os.sync_dir(dir)?
+    "applied"
+}

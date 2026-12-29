@@ -78,6 +78,7 @@ priv fn respond(body: str) -> str
     let prior = saved()?
     if prior == "" {
         if std.sys.Fs.exists("result")? { return sign("R1!unavailable!$q!$text")? }
+        prepare(".", text)?
         put("decision", "claim!$text")?
     } else if prior != "claim!$text" { return sign("R1!conflict!$q!$text")? }
     for _ in 0u64..500u64 {

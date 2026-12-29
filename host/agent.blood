@@ -122,7 +122,7 @@ pub fn begin(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str) -> 
     fail Unavailable {}
 }
 
-pub fn deliver(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, p: Permission, approve: bool) -> str
+pub fn deliver(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, p: Permission, approve: bool, run: str) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, Unavailable } {
     let selection = if approve { "proceed_once" } else { "cancel" }
     rpc(mut child, "\"type\":\"response\",\"id\":${std.json.encode(p.rpc)},\"result\":{\"selectedOption\":\"$selection\"}")?
@@ -138,11 +138,13 @@ pub fn deliver(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, p: Permissi
         if kind == "permission_resolved" {
             if note.field("requestId")?.as_str()? != p.rpc || note.field("selectedOption")?.as_str()? != selection ||
                note.field("toolUseIds")?.index(0)?.as_str()? != p.tool { fail Unavailable {} }
-            if !approve { return "denied" }
+            if !approve { record(run, "denied")?; return "denied" }
+            put("$run/accepted", digest(p.rpc))?
             resolved = true
         } else if kind == "tool_result" {
             if !resolved || note.field("toolUseId")?.as_str()? != p.tool { fail Unavailable {} }
             outcome = if note.field("isError")?.as_bool()? { "error" } else { "completed" }
+            record(run, outcome)?
         } else if kind == "agent_turn_completed" && outcome != "" { return outcome }
         else if kind == "error" || kind == "agent_turn_completed" { fail Unavailable {} }
     }
