@@ -40,10 +40,13 @@ priv fn exercise(action: str, root: str) -> u8 needs { std.os.Libc, std.sys.Stdi
     let read = std.os.O_RDONLY | std.os.o_nofollow()
     let write = std.os.O_RDWR | std.os.o_nofollow()
     if action == "nested" || action == "pin" {
+        let root_pin = pin_parent(parent.borrow(), root)
+        if root_pin == std.u64.MAX { return 21 }
+        defer { let _ = Native.close(root_pin) }
         let dir = parent.open_dir_at_nofollow_bytes(b"nested") ?? return 20
         defer dir.close_quiet()
         if !safe_handle(dir.borrow()) { return 20 }
-        let handle = pin_parent(dir.borrow())
+        let handle = pin_parent(dir.borrow(), "$root\\nested")
         if handle == std.u64.MAX { return 21 }
         defer { let _ = Native.close(handle) }
         if action == "pin" { pause()? }
@@ -96,7 +99,7 @@ priv fn exercise(action: str, root: str) -> u8 needs { std.os.Libc, std.sys.Stdi
         return rc
     }
     if action != "replace" && action != "create" && action != "switch" { return 64 }
-    let pin = pin_parent(parent.borrow())
+    let pin = pin_parent(parent.borrow(), root)
     if pin == std.u64.MAX { return 21 }
     defer { let _ = Native.close(pin) }
     let payload = b"new\x00\xffcontents"
