@@ -1,0 +1,9 @@
+Package {
+    name: "term.local"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "term", caps: [.Net, .Env, .Stdio, .Random, .Process, .Fs, .Scheduler, .Clock], allow_ffi: true },
+        Dep { name: "link", caps: [.Net] },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+    ]
+}

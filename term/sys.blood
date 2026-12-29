@@ -1,0 +1,35 @@
+namespace term
+
+pub shareable extern service Sys {
+    priv fn session(pid: u32) -> i32 = "shh_term_session";
+    priv fn foreground(fd: i32) -> i32 = "shh_term_foreground";
+    priv fn account(mut buf: [u8], field: i32) -> i32 = "shh_term_account";
+    priv fn unix(path: [u8], server: i32) -> i32 = "shh_term_unix";
+    priv fn accept(listener: i32) -> i32 = "shh_term_accept";
+    priv fn nonblock(fd: i32) -> i32 = "shh_term_nonblock";
+    priv fn close(fd: i32) -> i32 = "shh_term_close";
+    priv fn read(fd: i32, mut data: [u8]) -> i32 = "shh_term_read";
+    priv fn write(fd: i32, data: [u8]) -> i32 = "shh_term_write";
+    priv fn poll(fds: [i32], events: u32, ms: i32) -> i32 = "shh_term_poll";
+    priv fn size(fd: i32) -> u64 = "shh_term_size";
+}
+
+pub extern service Tty {
+    priv fn raw(reset: [u8]) -> i32 = "shh_term_raw";
+    priv fn restore() -> i32 = "shh_term_restore";
+}
+
+priv fn receive(fd: i32, mut buf: std.bytes.Bytes) -> i32 needs { Sys } {
+    let n = buf.len()
+    buf.resize(n + CHUNK, 0)
+    let got = Sys.read(fd, mut buf.slice_mut(n, n + CHUNK))
+    buf.truncate(n + std.num.max(got, 0).to_u64())
+    got
+}
+
+priv fn flush(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { Sys } {
+    if buf.is_empty() { return true }
+    let n = Sys.write(fd, buf.view_of())
+    if n > 0 { buf.consume(n.to_u64()) }
+    n > 0 || n == -2
+}
