@@ -25,9 +25,9 @@ priv fn console_close(move c: LocalConsole) -> bool needs { Sys, Tty, terminal.H
     let LocalConsole { tty, windows } = move c
     let ok = true
     for host in move windows {
-        // Host.close restores margins before leaving the alternate screen.
-        // Leaving it twice would move the restored main cursor to (0, 0).
-        let reset = RESET.replace("\x1b[?1049l", "")
+        // Host.close owns alternate-screen exit. Reset the remote modes
+        // individually: DECSTR also discards conhost's saved main cursor.
+        let reset = "\x18\x1b[?2026l\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[0m\x1b[?25h\x1b[0 q"
         if !winconsole.Console.close(move host, reset) { ok = false }
     }
     if !(std.os.target() is .Windows) && tty != 1 {

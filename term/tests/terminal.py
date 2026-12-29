@@ -352,13 +352,17 @@ class Bridge:
 
     def copy(self, client, upstream):
         buffers = {client: b"", upstream: b""}
-        while True:
-            for fd in select.select([client, upstream], [], [])[0]:
+        readers = [client, upstream]
+        while readers:
+            for fd in select.select(readers, [], [])[0]:
+                target = upstream if fd == client else client
                 data = fd.recv(65536)
                 if not data:
-                    return
+                    # The final clean exit is a half-close, not another cut.
+                    readers.remove(fd)
+                    target.shutdown(socket.SHUT_WR)
+                    continue
                 buffers[fd] += data
-                target = upstream if fd == client else client
                 while len(buffers[fd]) >= HEADER.size:
                     code, _, n = HEADER.unpack_from(buffers[fd])
                     end = HEADER.size + n
@@ -379,7 +383,7 @@ def drops(exe, local):
         (folder / "read.py").write_text(
             "import sys\nwith open('seen','wb',buffering=0) as f:\n"
             " print('started')\n for i,line in enumerate(sys.stdin.buffer):\n"
-            "  f.write(line)\n  print('receipt:',i)\n"
+            "  f.write(line)\n  sys.stdout.write(f'receipt: {i}\\n')\n"
         )
         steps = [(INPUT, n) for n in range(23)] + [(APPLIED, n) for n in range(14)]
         proxy = Bridge(Path(src), folder)
