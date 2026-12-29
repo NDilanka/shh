@@ -1,0 +1,109 @@
+namespace handshake
+
+pub service ClientStore {
+    fn reserve(root: str, alias: str, record: [u8]) fails { Error }
+    fn read(root: str, alias: str) -> Vec<u8> from {} fails { Error }
+}
+
+pub struct Login {
+    pub host: str
+    pub port: u16
+    pub der: Vec<u8>
+    pub seed: Vec<u8>
+    pub invite: Vec<u8>
+}
+
+priv fn private_address(host: str, port: u16) -> std.sys.SocketAddr fails { Error } {
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail Error.Refused }
+    let private = match addr {
+        .V4 { ip, .. } => {
+            let b = ip.octets()
+            b[0] == 127 || b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
+                (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+        },
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST || ip.octets()[0] & 254 == 252,
+    }
+    if !private { fail .Refused }
+    addr
+}
+
+priv fn parse_invite(text: str) -> Login needs { OpenSSL } fails { Error, cbor.Error } {
+    if text.len() > 10928 || !text.starts_with("shh1:") { fail .Protocol }
+    let payload = text[5..]
+    let data = std.enc.base64_decode_vec(payload, .UrlNoPad) catch { _ => fail Error.Protocol }
+    if data.len() > 8192 || std.enc.base64_str(data, .UrlNoPad) != payload { fail .Protocol }
+    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
+    if d.array(data)? != .Some(5) || d.u64(data)? != 1 { fail .Protocol }
+    let host = d.text(data)?
+    let port = d.u64(data)?
+    if port == 0 || port > 65535 { fail .Protocol }
+    let _ = private_address(host, port.to_u16())?
+    let der = d.bytes(data)?
+    let invite = d.bytes(data)?
+    d.expect_end()?
+    if der.is_empty() || invite.len() != 32 { fail .Protocol }
+    let _ = pem(false, der)?
+    Login { host, port: port.to_u16(), der, seed: [], invite }
+}
+
+priv fn check_alias(alias: str) fails { Error } {
+    if alias.is_empty() || alias.len() > 128 || alias.starts_with("-") || alias.starts_with(".") { fail .Refused }
+    for i in 0..alias.len() {
+        let c = alias.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '-' || c == '_' || c == '.') { fail .Refused }
+    }
+}
+
+pub fn prepare(root: str, alias: str, invitation: str) -> Login needs { ClientStore, OpenSSL } fails { Error } {
+    check_alias(alias)?
+    let login = parse_invite(invitation) catch { _ => fail Error.Refused }
+    login.seed = random_key()?.into_vec()
+    // The durable schema has no invitation field, even on first contact.
+    let e = cbor.Encoder.new()
+    e.array(6)
+    e.u64(1)
+    e.text(alias)
+    e.text(login.host)
+    e.u64(login.port.to_u64())
+    e.bytes(login.der)
+    e.bytes(login.seed)
+    ClientStore.reserve(root, alias, e.finish())?
+    move login
+}
+
+priv fn decode_login(alias: str, data: [u8]) -> Login fails { Error, cbor.Error } {
+    if data.is_empty() || data.len() > 16384 { fail .Refused }
+    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
+    if d.array(data)? != .Some(6) || d.u64(data)? != 1 || d.text(data)? != alias { fail .Refused }
+    let host = d.text(data)?
+    let port = d.u64(data)?
+    let der = d.bytes(data)?
+    let seed = d.bytes(data)?
+    d.expect_end()?
+    if port == 0 || port > 65535 || der.is_empty() || der.len() > 8192 || seed.len() != 32 { fail .Refused }
+    let _ = private_address(host, port.to_u16())?
+    Login { host, port: port.to_u16(), der, seed, invite: [] }
+}
+
+pub fn lookup(root: str, alias: str) -> Login needs { ClientStore } fails { Error } {
+    check_alias(alias)?
+    let data = ClientStore.read(root, alias)?
+    decode_login(alias, data) catch { _ => fail Error.Refused }
+}
+
+pub fn dial(login: Login, local: std.sys.SocketAddr) -> quic.Client
+    needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
+    let remote = private_address(login.host, login.port)?
+    if local == std.sys.SocketAddr.unspecified(local.port()) || local == std.sys.SocketAddr.unspecified_v6(local.port()) {
+        fail .Refused
+    }
+    let cfg = quic.ClientConfig {
+        local, server_name: "shhd.invalid", alpn: ["shh/1"], ca_pem: .Some(pem(false, login.der)?),
+        transport: quic.TransportConfig { max_idle_timeout_ms: 180000, keep_alive_ms: 5000 },
+    }
+    let client = quic.Client.connect(remote, cfg)?
+    errdefer client.destroy()
+    authenticate(mut client, login.der, login.seed, login.invite)?
+    move client
+}

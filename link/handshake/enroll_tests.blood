@@ -1,0 +1,82 @@
+namespace handshake
+
+priv fn proof_for(login: Login) -> Credentials needs { OpenSSL } fails { Error, cbor.Error, std.sys.IoError } {
+    let pair = !login.invite.is_empty()
+    let binding = random_key()?
+    let e = cbor.Encoder.new()
+    e.map(if pair { 3 } else { 2 })
+    e.text("key")
+    e.bytes(public_key(login.seed)?)
+    e.text("proof")
+    e.bytes(prove(pair, login.der, login.seed, binding)?)
+    if pair {
+        e.text("invite")
+        e.bytes(login.invite)
+    }
+    let body = link.opener(if pair { "pair" } else { "control" }, e.finish())?
+    let data = std.bytes.Bytes.new()
+    data.push_u32_be(body.len().to_u32())
+    data.push_bytes(body)
+    credentials(data, login.der, binding)?
+}
+
+test "durable enrollment survives lost acknowledgment but not revocation" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-registry")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let host = "$root/machine"
+        let client = "$root/client"
+        let machine = start(host, "127.0.0.1", 0)?
+        set_port(host, 24001)?
+        let grant = Grant { label: "laptop", rights: ["exec"] }
+        let invitation = invite(host, grant)?
+        let first = prepare(client, "box", invitation)?
+        assert first.der == machine.der
+        assert first.invite.len() == 32
+        assert (try prepare(client, "box", invitation)).is_err()
+        assert (try lookup(client, "../host")).is_err()
+        assert (try prepare(client, "other", "$invitation=")).is_err()
+        let saved = lookup(client, "box")?
+        assert saved.seed == first.seed && saved.invite.is_empty()
+        let unpaired: Option<Option<Device>> = try authorize(host, proof_for(saved)?)
+        assert unpaired.is_none()
+        assert authorize(host, proof_for(first)?)? is .None
+        let reused = prepare(client, "second", invitation)?
+        let spent: Option<Option<Device>> = try authorize(host, proof_for(reused)?)
+        assert spent.is_none()
+        let stale = invite(host, grant)?
+        let restarted = start(host, "127.0.0.1", 24002)?
+        assert restarted.der == machine.der
+        let old = prepare(client, "stale", stale)?
+        let dead: Option<Option<Device>> = try authorize(host, proof_for(old)?)
+        assert dead.is_none()
+        let .Some(signed) = authorize(host, proof_for(saved)?)? else { assert false; return }
+        assert signed.principal().has("exec") && !signed.principal().has("file.write")
+        let empty = prepare(client, "empty", invite(host, Grant {})?)?
+        assert authorize(host, proof_for(empty)?)? is .None
+        let .Some(other) = authorize(host, proof_for(lookup(client, "empty")?)?)? else { assert false; return }
+        assert other.id != signed.id && other.principal().rights.is_empty()
+        let pending = prepare(client, "pending", invite(host, grant)?)?
+        let removal = remove(host, signed.id)?
+        let refused: Option<Option<Device>> = try authorize(host, proof_for(saved)?)
+        assert refused.is_none()
+        let cancelled: Option<Option<Device>> = try authorize(host, proof_for(pending)?)
+        assert cancelled.is_none()
+        let revoked: Option<Device> = try current(host, signed.principal())
+        assert revoked.is_none()
+        assert current(host, other.principal())?.id == other.id
+        assert devices(host)?[0].pending
+        let _ = start(host, "127.0.0.1", 24003)?
+        assert devices(host)?[0].pending
+        completed(host, removal)?
+        let all = devices(host)?
+        assert all.len() == 2 && all[0].revoked && !all[0].pending && !all[1].revoked
+    }
+}
+
+test "invitation validity ends exactly at five minutes" {
+    let offer = Offer { issued: 10, hash: "", grant: Grant {} }
+    assert !usable(offer, 9) && usable(offer, 10) && usable(offer, 309) && !usable(offer, 310)
+}

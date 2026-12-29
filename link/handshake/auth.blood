@@ -3,6 +3,7 @@ namespace handshake
 pub struct Credentials {
     pub key: Vec<u8>
     pub invite: Vec<u8>
+    priv machine: Vec<u8>
 }
 
 pub fn authenticate(mut client: quic.Client, der: [u8], seed: [u8], invite: [u8])
@@ -54,7 +55,9 @@ pub fn credentials(frame: [u8], der: [u8], binding: [u8]) -> Credentials
     }
     d.expect_end()?
     if !verified(pair, der, key, binding, signature)? { fail .Identity }
-    Credentials { key: move key, invite: move invite }
+    let machine = std.bytes.Bytes.new()
+    machine.push_bytes(der)
+    Credentials { key: move key, invite: move invite, machine: machine.into_vec() }
 }
 
 pub fn confirm(mut server: quic.Server, peer: u64) needs { quic.Native } fails { quic.Error, Error } {

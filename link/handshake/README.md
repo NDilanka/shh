@@ -1,4 +1,4 @@
-# Connection test
+# Connection and device registration
 
 **Experiment only. No security review. Do not use on real machines.** This test has no installation step and opens only temporary loopback ports. From a clean Linux checkout with Blood v0.0.26, Clang 19, GCC, Perl, make, pkg-config, curl and standard archive tools:
 
@@ -12,4 +12,20 @@ blood lint link/handshake/
 
 The build verifies source archives against `link/quic/SHA256SUMS`, builds static libraries in `build/pin`, and copies them into ignored package-local directories for Blood. Use a fresh build directory after changing versions. Runtime version checks fail closed. No system libraries are installed.
 
-The test generates disposable keys. It checks a full hybrid TLS 1.3 handshake, the exact certificate, the negotiated group, ALPN and a device signature bound to a single connection. It also checks a mismatched pin, a different trust root and a proof presented on another connection. This is not yet a pairing or remote login program.
+Run as an ordinary Linux user. Tests generate disposable keys, including private test directories under the sticky system temporary directory. They check a full hybrid TLS 1.3 handshake, the exact certificate, the negotiated group, ALPN and a device signature bound to a single connection. The live test pairs two devices, keeps 100 connections open, requests a response on each and checks selective removal. This is a library, not the command-line program or a security audit.
+
+## Host
+
+The daemon must hold one exclusive non-inheritable lifetime lock before calling `start`, changing startup state or listening. Keep this lock separate from `identity.lock`, the short transaction lock used here. Pass an absolute private 0700 directory under trusted parents, an IP and a port. Use `set_port` after binding a system-selected port. `start` keeps the machine key and certificate but discards every unspent invitation. Reconcile pending removals before accepting work.
+
+Use `invite(root, grant)` only on the trusted console. Protect the entire returned string as a bearer credential: whoever uses it first can register. The registry retains only its SHA-256 digest. The five-minute lifetime assumes a reliable host clock. A device with no explicit rights can sign in but cannot start work. An unrestricted command or terminal authorizes control of the account.
+
+For each QUIC connection allocate a fresh `Peer.new(conn_id)`. On `StreamReadable`, pass the ID of that stream to `peer.readable(mut server, stream_id, root, machine)`. Close the connection and release its workers on error. Only a returned principal allows dispatch. Recheck `current` before effects. Keep enrollment connections separate from sessions. Never substitute a request-supplied key or owner.
+
+`remove` durably invalidates the device, outstanding invitations and the previous generation. It leaves cleanup pending. Call `peer.revoke` for mapped peers, close their local streams, and stop affected listeners, attached clients and workers. Call `completed` only after every cleanup acknowledgment. If interrupted, the next daemon sees pending cleanup through `devices`. This package cannot stop an independently launched process.
+
+## Client
+
+Provide `handshake.ClientStore` at the program root (`handshake.LinuxStore` over `std.os.Libc` on Linux). `prepare` first validates the invitation and reserves the alias with a new per-machine device key. The record is deterministic CBOR `[1, alias, host, port, leafDER, deviceSeed]`; it contains no invitation. Do not copy or print it. Linux creates it exclusively with mode 0600 and flushes the file and directory. A failed or partial write can leave a reserved name. Missing, unsafe or incomplete records fail closed. No automatic overwrite, re-pairing, key rotation or trust of a replacement certificate.
+
+Call `dial` on the returned login and close the pairing connection. Then use `lookup` and `dial` for sign-in, including after a lost pairing reply. Never resend an uncertain action when reconnecting. `dial` takes an explicit local bind address. QUIC timers must be kept alive on both sides while a feature is active.
