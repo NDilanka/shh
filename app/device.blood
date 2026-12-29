@@ -1,0 +1,243 @@
+namespace decisions
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv fn plain(hex: str) -> str fails { std.Malformed, Invalid } {
+    let bytes = std.enc.hex_decode_vec(hex)?
+    let text = std.text.from_utf8_slice(bytes)?
+    if std.enc.hex_str(text) != hex || text.contains("\0") { fail Invalid {} }
+    text
+}
+
+priv fn escape(text: str) -> str {
+    let amp = std.text.replace(text, "&", "&amp;")
+    std.text.replace(std.text.replace(amp, "<", "&lt;"), ">", "&gt;")
+}
+
+priv fn show_hex(hex: str) -> str fails { std.Malformed, Invalid } {
+    escape(plain(hex)?)
+}
+
+priv fn show_files(rows: Vec<str>, start: u64) -> str fails { std.Malformed, Invalid } {
+    if rows.len() <= start || rows[rows.len() - 1] != "" { fail Invalid {} }
+    let html = ""
+    for i in start..rows.len() - 1 {
+        let f = rows[i].split("\t")
+        if f.len() == 4 && f[0] == "F" {
+            let path = show_hex(f[2])?
+            let text = show_hex(f[3])?
+            html.push("<div class='file'><label>$path <small>${escape(f[1])}</small></label><code>$text</code></div>")
+        } else if f.len() == 3 && f[0] == "D" {
+            html.push("<label>${show_hex(f[2])?}/ <small>${escape(f[1])}</small></label>")
+        } else { fail Invalid {} }
+    }
+    html
+}
+
+priv struct Review {
+    priv slot: str
+    priv directory: str
+    priv command: str
+    priv revision: str
+    priv files: str
+    priv grant: str
+    priv provenance: str
+}
+
+priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
+    let q = question.split("|")
+    if q.len() != 7 || q[0] != "Q1" || plain(q[6])? != "one run, write workspace" { fail Invalid {} }
+    let data = "${q[2]}|${q[3]}|${q[4]}|${q[5]}|${q[6]}"
+    let rows = plain(q[4])?.split("\n")
+    if q[1] != std.enc.hex_str(std.crypto.sha256(data)) ||
+       q[2] != std.enc.hex_str(std.crypto.sha256("${rows[0]}\n")) { fail Invalid {} }
+    let h = rows[0].split("\t")
+    if h.len() != 8 || h[0] != "E1" || h[1].len() != 2 || h[1] < "01" || h[1] > "20" || h[4] != "droid" { fail Invalid {} }
+    let session = show_hex(h[5])?
+    let rpc = show_hex(h[6])?
+    let tool = show_hex(h[7])?
+    let origin = "Droid · ${escape(h[1])} · ${escape(h[2])} · generation ${escape(h[3])}\nSession $session\nRequest $rpc\nTool $tool\nRevision ${q[1]}"
+    let dir = show_hex(q[5])?
+    let directory = if dir == "." { "/work" } else { "/work/$dir" }
+    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), files: show_files(rows, 1)?, grant: show_hex(q[6])?, provenance: origin }
+}
+
+priv fn identity(r: Review) -> str {
+    "<div class='identity'>${badge("checkout")}<strong>Droid · ${escape(r.slot)}</strong><span>Local model</span><em>${r.revision[0..8]}</em></div>"
+}
+
+priv fn actual_command(r: Review) -> str {
+    "<div class='command'><code>${r.command}</code></div>"
+}
+
+priv struct Item {
+    priv slot: str
+    priv state: str
+    priv question: str
+}
+
+priv fn entries(fields: Vec<str>) -> Vec<Item> fails { std.Malformed, Invalid } {
+    let queue: Vec<Item> = []
+    if fields[2] != "" {
+        let r = review(fields[2])?
+        queue.push(Item { slot: r.slot.clone(), state: fields[3].clone(), question: fields[2].clone() })
+    }
+    if fields.len() > 9 {
+        if fields[9] != "queue" || (fields.len()-10) % 3 != 0 { fail Invalid {} }
+        let i = 10u64
+        while i < fields.len() {
+            if fields[i+2] != "" {
+                let r = review(fields[i+2])?
+                if r.slot != fields[i] { fail Invalid {} }
+            }
+            queue.push(Item { slot: fields[i].clone(), state: fields[i+1].clone(), question: fields[i+2].clone() })
+            i += 3
+        }
+    }
+    queue
+}
+
+priv fn home(queue: Vec<Item>, history: bool) -> str fails { std.Malformed, Invalid } {
+    let cards = ""
+    let rows = ""
+    let count = 0u64
+    for item in queue {
+        let slot = escape(item.slot)
+        let active = item.state == "pending"
+        if active {
+            count += 1
+            let r = review(item.question)?
+            let button = "<button class='primary wide' data-action='question' data-request='${r.revision}'>Review request ${icon("arrow")}</button>"
+            cards.push("<article class='featured'>${identity(r)}<h2>Run this command?</h2>${actual_command(r)}$button</article>")
+        }
+        let detail = if active { "Waiting" } else if item.state == "idle" { "Idle" } else { escape(item.state) }
+        let tone = if active { "wait" } else { "done" }
+        rows.push(agent(Row { id: "checkout", name: "Droid · $slot", detail: "Private workspace", state: detail, tone }))
+    }
+    let heading = if count == 0 { "All quiet" } else { "Needs you" }
+    let title = "<div class='heading'><h1>$heading</h1><span class='count'>$count</span></div>"
+    let link = if history { "<button class='back' data-action='last'>Last signed receipt ${icon("arrow")}</button>" } else { "" }
+    let support = "<section><h2>All agents <small>${queue.len()}</small></h2><ul>$rows</ul></section>"
+    let limits = "<section><h2>What can run quietly?</h2><p>Droid can read files in its private copy. Autonomy is off. No standing approval for commands.</p></section>"
+    "<main class='dashboard'><div>$title$cards$link</div><div class='support'>$support$limits</div></main><footer>SSH, rearranged. Your agents stay quiet until they need you.</footer>"
+}
+
+priv fn inspect(r: Review) -> str {
+    let intro = "${identity(r)}<h1>Run this command?</h1><p>Droid will work in a private copy. Your original files stay untouched.</p>"
+    let scope = "<div class='permit'>${icon("shield")}<div><strong>One run, on this revision</strong><p>No permission for retries or other commands.</p></div></div>"
+    let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}</code></details>"
+    let content = "<label>Exact command · ${r.directory}</label>${actual_command(r)}<div class='inputs'>${r.files}</div>$proof$scope"
+    let buttons = "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
+    "<main class='focus'>${back()}$intro<article class='details'>$content</article>$buttons</main>"
+}
+
+priv struct Outcome {
+    priv state: str
+    priv choice: str
+    priv result: str
+    priv files: str
+    priv proof: bool
+}
+
+priv fn outcome(r: Review, value: Outcome) -> str {
+    let state = value.state
+    let choice = value.choice
+    let result = value.result
+    let files = value.files
+    let proof = value.proof
+    let title = match state {
+        "queued" => "Answer signed",
+        "applied" => if choice == "deny" { "Request denied" } else if result == "completed" { "Command completed" } else if result == "error" { "Command failed" } else { "Answer applied" },
+        "stale" => "The work changed",
+        "conflict" => "Already answered",
+        "held" => "Output held separately",
+        "unavailable" => "Request expired",
+        _ => "Outcome unknown",
+    }
+    let body = match state {
+        "queued" => if choice == "deny" { "Denial saved on this device. Waiting for a signed receipt." } else { "One approval saved on this device. Waiting for a signed receipt." },
+        "applied" => if choice == "deny" { "Droid received your denial. Nothing ran." } else { "Droid ran once. The result is in your managed workspace." },
+        "stale" => "The request no longer matches what you signed. Nothing ran.",
+        "conflict" => "Another answer was accepted first. This answer was not applied.",
+        "held" => "The result could not be published safely. No files were copied back.",
+        "unavailable" => "Droid no longer has the original request. No approval was sent to Droid.",
+        _ => "SHH cannot confirm what ran. Check the workspace before trying again.",
+    }
+    let stamp = if state == "queued" { "Signed on this device" } else if proof { "Signed receipt verified" } else { "Signed host update" }
+    let heading = if state == "stale" { "Since you answered" } else if state == "held" { "Private output" } else { "Workspace result" }
+    let detail = if files != "" { "<h2>$heading</h2>$files" } else { "" }
+    let receipt = "<div class='permit'>${icon("shield")}<div><strong>$stamp</strong><p>Revision ${r.revision[0..12]}</p></div></div>"
+    let flag = if state == "stale" { "<div class='flag'>${icon("stop")}Answer refused</div>" } else { "" }
+    let link = if state != "queued" { back() } else { "" }
+    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$detail$receipt</article></main>"
+}
+
+priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
+    let f = data.split("\n")
+    if f.len() != 9 { fail Invalid {} }
+    let event = f[0]
+    let key = f[2]
+    let fields = f[3].split("!")
+    if event == "snapshot" {
+        let reply = f[7].split("!")
+        if reply.len() < 6 || reply[0] != "V1" || reply[1] != f[6] { fail Invalid {} }
+        let _ = entries(reply)?
+        return "ok"
+    }
+    if fields.len() < 6 || fields[0] != "V1" { fail Invalid {} }
+    let pending = f[4]
+    if event == "receipt" {
+        let reply = f[7].split("!")
+        if pending == "" || reply.len() != 7 || reply[0] != "R1" ||
+           f[7] != "R1!${reply[1]}!${reply[2]}!$pending" { fail Invalid {} }
+        return "ok"
+    }
+    let receipt = f[5].split("!")
+    let proof = receipt.len() == 7 && receipt[0] == "R1" && receipt[4] == key
+    let label = escape(f[1])
+    let queue = entries(fields)?
+    let selected = f[8]
+    if event == "approve" || event == "deny" || event == "question" {
+        if pending != "" || selected == "" { fail Invalid {} }
+        for item in queue {
+            if item.state != "pending" || item.question == "" { continue }
+            let r = review(item.question)?
+            if r.revision != selected { continue }
+            if event == "question" { return "${header(label)}${inspect(r)}" }
+            if proof && receipt[6] == item.question { fail Invalid {} }
+            return "A1!$key!$event!${item.question}"
+        }
+        fail Invalid {}
+    }
+    if pending == "" && (event != "last" || !proof) {
+        return "${header(label)}${home(queue, proof)?}"
+    }
+    let claim = pending.split("!")
+    if pending != "" && (claim.len() != 4 || claim[1] != key) { fail Invalid {} }
+    let q = if pending != "" { claim[3].clone() } else { receipt[6].clone() }
+    let r = review(q)?
+    let state = if pending != "" { "queued" } else { receipt[1].clone() }
+    let choice = if pending != "" { claim[2].clone() } else { receipt[5].clone() }
+    let result = if fields.len() >= 7 && fields[2] == q { fields[6].clone() } else { "" }
+    let output = if state == "stale" { difference(q, fields, queue)? }
+    else if (state == "applied" || state == "held") && choice == "approve" && result != "" {
+        if fields.len() < 9 || fields[8] != "complete" { "<p>Output unavailable. Check the private copy.</p>" }
+        else if fields[7] == "" { "<p>The workspace is now empty.</p>" }
+        else { show_files(plain(fields[7])?.split("\n"), 0)? }
+    } else { "" }
+    let view = outcome(r, Outcome { state, choice, result, files: output, proof })
+    "${header(label)}$view"
+}
+
+@export("device")
+pub fn device(input: [u8], mut dest: [u8]) -> u32 {
+    let value = handle(std.text.from_utf8_slice(input) ?? "") ?? ""
+    if value.len() > dest.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut dest, value)
+    value.len().to_u32()
+}
+
+test "untrusted workspace text never becomes markup" {
+    assert escape("<img onerror=alert()>&") == "&lt;img onerror=alert()&gt;&amp;"
+}

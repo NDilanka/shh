@@ -1,0 +1,77 @@
+namespace files.local
+
+priv extern service Processes {
+    fn duplicate() -> i32 fails { std.os.Errno } = "fork"
+    fn wait(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+}
+
+priv layer Fixture(): files.Grant {
+    fn root(p: link.Principal, writing: bool) -> str fails { files.Error } {
+        if p.device != "fixture" || p.generation != 1 || !p.has(if writing { "file.write" } else { "file.read" }) {
+            fail files.Error.Denied
+        }
+        "host"
+    }
+    fn check() fails { files.Error } {}
+}
+
+priv fn initiate(move client: link.Stream, mut p: files.Plan)
+    needs { files.Native, std.sys.Net, std.os.Libc }
+    fails { files.Error, std.os.Errno, std.sys.IoError }
+{
+    defer client.close()
+    client.open("file", files.params(p))?
+    if !(client.reply()? is .Accept) { fail files.Error.Denied }
+    if !(files.run(mut p, mut client)? is .Done { status: 0 }) { fail files.Error.Disconnected }
+}
+
+priv fn exercise(source: [u8], target: [u8]) -> u8
+    needs { Processes, files.Native, std.sys.Net, std.sys.Unix, std.os.Libc }
+    fails { files.Error, std.os.Errno, std.sys.IoError }
+{
+    let p = files.parse(source, target)?
+    if p.alias != "box" { fail files.Error.Invalid }
+    let (client, host) = link.pair()?
+    let pid = Processes.duplicate() catch {
+        std.os.Errno { code } => {
+            client.close()
+            host.close()
+            fail std.os.Errno { code }
+        }
+    }
+    if pid == 0 {
+        client.close()
+        defer host.close()
+        let principal = link.Principal { device: "fixture", generation: 1, rights: ["file.write", "file.read"] }
+        let request = host.request(principal)?
+        provide { Fixture } { files.serve(mut host, request, .None)? }
+        return 0
+    }
+    host.close()
+    let status: i32 = 0
+    errdefer { let _ = Processes.wait(pid, mut status, 0) ?? -1 }
+    initiate(move client, mut p)?
+    let _ = Processes.wait(pid, mut status, 0)?
+    if status == 0 { 0 } else { 255 }
+}
+
+pub fn main() -> u8 {
+    provide { Processes, files.Native, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc, std.sys.SystemEnv } {
+        let .Some(source) = std.sys.Env.arg_bytes(0) else { return 255 }
+        let .Some(target) = std.sys.Env.arg_bytes(1) else { return 255 }
+        exercise(source, target) catch {
+            std.os.Errno { code } => {
+                std.os.eprint("shh cp: filesystem error $code\n") ?? ()
+                255
+            },
+            std.sys.IoError { .. } => {
+                std.os.eprint("shh cp: copy interrupted; outcome unknown\n") ?? ()
+                255
+            },
+            e => {
+                std.os.eprint("shh cp: ${files.message(e)}\n") ?? ()
+                255
+            }
+        }
+    }
+}

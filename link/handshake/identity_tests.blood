@@ -1,4 +1,4 @@
-namespace shh
+namespace handshake
 
 test "live pinned QUIC: hybrid TLS, Ed25519 proof, wrong leaf and proof replay" {
     provide { OpenSSL, quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
