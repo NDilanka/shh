@@ -1,0 +1,88 @@
+namespace term
+
+priv fn children(proc: str) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let ids: Vec<i32> = []
+    for thread in std.sys.Fs.list("/proc/$proc/task")? {
+        let data = std.sys.Fs.read_text("/proc/$proc/task/${thread.name}/children")?
+        for part in data.trim().split(" ") {
+            if part.is_empty() { continue }
+            let n = std.num.parse_u64(part) ?? 0
+            if n == 0 || n > 2147483647 { fail std.sys.io(.Invalid, "child process") }
+            ids.push(n.to_i32())
+        }
+    }
+    move ids
+}
+
+priv fn alone(leader: u32) -> bool needs { std.sys.Fs } {
+    let direct = children("self") ?? return false
+    if direct.len() != 1 || direct[0] != leader.to_i32() { return false }
+    let jobs = children("$leader") ?? return false
+    jobs.is_empty()
+}
+
+priv fn remaining_line(worker: link.Worker, age: u64) -> str needs { std.sys.Fs } {
+    let text = "${worker.id}  detached  age ${age / 1000}s  jobs still running"
+    let direct = children("self") ?? []
+    for pid in direct {
+        if text.len() >= 700 { text.push(" (partial)"); break }
+        text.push(" ${process_name(pid.to_u32())}")
+    }
+    move text
+}
+
+// Once the shell exits, only status and revocation remain meaningful. Do
+// not discard the listener while adopted children can still own resources.
+priv fn residual_request(worker: link.Worker, fd: i32, age: u64) -> bool needs { Sys, std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 2 * HEADER + 255 {
+        if Sys.poll([fd], 1, 200) != 1 || receive(fd, mut data) <= 0 { return false }
+        if data.len() < HEADER { continue }
+        let principal = header(data.view_of())
+        if principal.kind != PRINCIPAL || principal.length > 255 || principal.length == 0 { return false }
+        let at = HEADER + principal.length
+        if data.len() < at + HEADER { continue }
+        let h = header(data.view_of()[at..])
+        if h.kind == DESCRIBE {
+            let _ = Sys.write(fd, remaining_line(worker, age))
+        } else if h.kind == END {
+            if principal.number == worker.generation && data.view_of()[HEADER..at].eq(worker.owner) { return true }
+            let _ = Sys.write(fd, "detached")
+        }
+        return false
+    }
+    false
+}
+
+priv fn wait_for_jobs(worker: link.Worker, listener: i32, mut ack: i32, clock: std.time.Timer) -> bool
+    needs { Sys, std.sys.Fs, std.sys.Clock } {
+    let started = clock.elapsed_ms()
+    while true {
+        let state = Sys.reap()
+        if state == 0 { return true }
+        if state < 0 { return false }
+        if state == 2 { continue }
+        if ack >= 0 {
+            if clock.elapsed_ms() - started >= 2000 {
+                let _ = Sys.close(ack)
+                ack = -1
+            } else {
+                for pid in (children("self") ?? []) { let _ = Sys.stop_child(pid) }
+            }
+        }
+        let poll = Sys.poll([listener], 1, if ack >= 0 { 10 } else { 200 })
+        if poll < 0 { return false }
+        if poll == 1 {
+            let fd = Sys.accept(listener)
+            if fd >= 0 {
+                if residual_request(worker, fd, clock.elapsed_ms()) && ack < 0 {
+                    ack = fd
+                    started = clock.elapsed_ms()
+                } else {
+                    let _ = Sys.close(fd)
+                }
+            }
+        }
+    }
+    false
+}
