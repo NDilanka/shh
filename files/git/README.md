@@ -105,7 +105,7 @@ blood test --engine native files/git/
 blood check files/git/
 blood lint files/git/
 blood build files.git.main -o ./git-remote-shh
-blood build forward.fixture.main -o ./exec-local
+blood build forward.local.main -o ./exec-local
 python3 files/test_tools.py --exec-local ./exec-local --helper ./git-remote-shh --mib 128
 ```
 
