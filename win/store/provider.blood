@@ -1,0 +1,63 @@
+namespace winstore
+
+pub extern service Native {
+    @target(os: "windows")
+    priv fn local_app_data(mut out: [u8]) -> u32 = "shh_local_app_data"
+    @target(os: "windows")
+    priv fn dpapi(protect: u32, name: [u8], data: [u8], mut out: [u8]) -> u32 = "shh_dpapi"
+    @target(os: "windows")
+    priv fn open(root: [u8], name: [u8], create: u32) -> u64 = "shh_store_open"
+    @target(os: "windows")
+    priv fn read(file: u64, mut out: [u8]) -> u32 = "shh_store_read"
+    @target(os: "windows")
+    priv fn commit(file: u64, data: [u8]) -> i32 = "shh_store_commit"
+    @target(os: "windows")
+    priv fn close(file: u64) -> i32 = "CloseHandle"
+}
+
+pub fn default_root() -> str needs { Native } fails { handshake.Error } {
+    let path = std.bytes.Bytes.zeroed(1040)
+    let len = Native.local_app_data(mut path.slice_mut(0, 1040)).to_u64()
+    if len == 0 { fail .Refused }
+    path.truncate(len)
+    path.push_str("\\SHH")
+    path.to_str() catch { _ => fail handshake.Error.Refused }
+}
+
+priv fn filename(alias: str) -> str fails { handshake.Error } {
+    if alias.is_empty() || alias.len() > 128 || alias.starts_with(".") || alias.starts_with("-") {
+        fail .Refused
+    }
+    for c in alias.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            || c == '-' || c == '_' || c == '.') { fail .Refused }
+    }
+    "alias-${std.text.ascii_lower_str(alias)}.dpapi"
+}
+
+pub layer WindowsStore: handshake.ClientStore needs { Native } {
+    fn reserve(root: str, alias: str, record: [u8]) fails { handshake.Error } {
+        if record.is_empty() || record.len() > 16384 { fail .Refused }
+        let name = filename(alias)?
+        let ciphertext = std.bytes.Bytes.zeroed(32768)
+        let size = Native.dpapi(1, alias, record, mut ciphertext.slice_mut(0, 32768)).to_u64()
+        if size == 0 { fail .Refused }
+        let file = Native.open(root, name, 1)
+        if file == 0 { fail .Refused }
+        let saved = Native.commit(file, ciphertext.view_of()[0..size])
+        if Native.close(file) == 0 || saved != 1 { fail .Unknown }
+    }
+
+    fn read(root: str, alias: str) -> Vec<u8> fails { handshake.Error } {
+        let file = Native.open(root, filename(alias)?, 0)
+        if file == 0 { fail .Refused }
+        let ciphertext = std.bytes.Bytes.zeroed(32768)
+        let size = Native.read(file, mut ciphertext.slice_mut(0, 32768)).to_u64()
+        if Native.close(file) == 0 || size == 0 { fail .Refused }
+        let record = std.bytes.Bytes.zeroed(16384)
+        let len = Native.dpapi(0, alias, ciphertext.view_of()[0..size], mut record.slice_mut(0, 16384)).to_u64()
+        if len == 0 { fail .Refused }
+        record.truncate(len)
+        record.into_vec()
+    }
+}
