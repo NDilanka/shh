@@ -512,6 +512,10 @@ priv fn Client.follow_address(mut c: Client) needs { Native, std.sys.Net, std.sy
     if addresses.contains(ip) { return }
     // Do not guess which interface a multi-homed client wants to move to.
     let candidates = addresses.filter { next => next.octets()[0] != 127 }
+    if candidates.len() > 1 {
+        c.send_close(1, "ambiguous replacement IPv4 address")
+        fail Error.InvalidState { detail: "ambiguous replacement IPv4 address; stream lost; delivery unknown" }
+    }
     if candidates.len() == 1 && replacement_address(candidates[0]) {
         c.migrate(std.sys.SocketAddr.v4(candidates[0], 0)) catch {
             Error.InvalidState { .. } | Error.IoError { .. } => return,

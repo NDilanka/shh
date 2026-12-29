@@ -1,5 +1,7 @@
 namespace handshake
 
+priv const WINDOW: u64 = 4_194_304
+
 priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready: std.sync.Channel<u64>,
     stop: std.sync.Atomic<u64>, revoking: std.sync.Channel<link.Revocation>) -> u64
     needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
@@ -27,8 +29,20 @@ priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready
                     assert principal.has("exec")
                     let req = std.bytes.Bytes.new()
                     let r = s.stream_read(conn_id, stream_id, mut req, 16)?
-                    assert r.fin && req.view_of().eq(b"live")
-                    assert s.stream_write(conn_id, stream_id, b"ok", true)? == 2
+                    if req.view_of().eq(b"stall") {
+                        assert r.fin && stream_id.raw() == 4
+                        assert s.stream_write(conn_id, stream_id, std.bytes.Bytes.zeroed(WINDOW), false)? == WINDOW
+                    } else if req.len() == 1 {
+                        assert stream_id.raw() == 8
+                        if req.view_of()[0] == 0 {
+                            let slow = quic.StreamId.from_raw(4)?
+                            assert s.stream_write(conn_id, slow, b"tail", true)? == 4
+                        }
+                        assert s.stream_write(conn_id, stream_id, req, r.fin)? == 1
+                    } else {
+                        assert r.fin && req.view_of().eq(b"live")
+                        assert s.stream_write(conn_id, stream_id, b"ok", true)? == 2
+                    }
                 }
                 peers.insert(conn_id, move peer)
             }
@@ -44,6 +58,31 @@ priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready
     closed
 }
 
+priv fn slow_reader(mut c: quic.Client) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
+    let slow = c.open_bidi_stream()?
+    c.stream_write_all(slow, b"stall", true)?
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while c.stream_state(slow)?.readable_bytes < WINDOW {
+        assert std.sys.Clock.now() < deadline
+        c.drive_once(2)?
+    }
+    let interactive = c.open_bidi_stream()?
+    for i in 0u64..32u64 {
+        let message = [i.to_u8()]
+        c.stream_write_all(interactive, message, i == 31)?
+        let response = std.bytes.Bytes.new()
+        let _ = c.stream_read_to_end(interactive, mut response, 1, 2000)?
+        assert response.view_of().eq(message)
+        let state = c.stream_state(slow)?
+        assert state.readable_bytes == WINDOW && !state.rx_fin
+    }
+    let all = std.bytes.Bytes.new()
+    let _ = c.stream_read_to_end(slow, mut all, WINDOW + 5, 2000)?
+    assert all.len() == WINDOW + 4
+    assert all.view_of()[0..WINDOW].eq(std.bytes.Bytes.zeroed(WINDOW))
+    assert all.view_of()[WINDOW..].eq(b"tail")
+}
+
 priv fn check_live(mut c: quic.Client) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
     let id = c.open_bidi_stream()?
     c.stream_write_all(id, b"live", true)?
@@ -52,7 +91,7 @@ priv fn check_live(mut c: quic.Client) needs { quic.Native, std.sys.Net, std.sys
     assert response.view_of().eq(b"ok")
 }
 
-test "live enrollment, fresh sign-in and selective device removal" {
+test "live enrollment, stalled reader isolation, 100 sign-ins and selective removal" {
     if !std.os.linux() { return }
     provide { OpenSSL, quic.Native, std.os.Libc, LinuxStore, std.sys.SystemFs,
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -87,6 +126,7 @@ test "live enrollment, fresh sign-in and selective device removal" {
             defer a.close(0, "done")
             let b = dial(lookup(client, "two")?, local)?
             defer b.close(0, "done")
+            slow_reader(mut a)?
             check_live(mut a)?
             check_live(mut b)?
             let batch: Vec<quic.Client> = Vec.with_capacity(98)

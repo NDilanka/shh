@@ -58,7 +58,7 @@ def echo(a, b, expected):
         require(b.recv(32) == b"probe", "wrong control datagram")
 
 
-def run(program, seconds):
+def run(program, seconds, ambiguous):
     require(os.getpid() == 1 and os.getuid() != 0 and socket.if_nameindex() == [(1, "lo")],
             "refusing to alter a non-isolated network")
     sp.run(["mount", "-t", "tmpfs", "-o", "mode=1777,size=16m,nosuid,nodev", "tmpfs", "/tmp"],
@@ -95,6 +95,13 @@ def run(program, seconds):
         mark("enrolled; signed in; first reply; deleting client address")
         ip("addr", "del", "10.77.0.1/24", "dev", "left")
         ip("addr", "add", "10.77.0.3/24", "dev", "left")
+        if ambiguous:
+            ip("addr", "add", "10.77.0.4/24", "dev", "left")
+            client.stdin.write(b"send\n")
+            expect(client, b"ambiguous replacement; stream lost; delivery unknown", 3)
+            require(client.wait(timeout=5) == 1, "ambiguous path did not fail")
+            mark("two replacements; no migration; stream lost; delivery unknown")
+            return
         mark("replacement added")
         client.stdin.write(b"send\n")
         expect(client, b"ok 1", 16)
@@ -144,6 +151,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
     parser.add_argument("--seconds", type=int, default=60, choices=[3, 60])
+    parser.add_argument("--ambiguous", action="store_true")
     args = parser.parse_args()
     require(os.getuid() != 0, "use a disposable ordinary user")
     if "SHH_OUTER_NET" not in os.environ:
@@ -151,4 +159,4 @@ if __name__ == "__main__":
         os.execvp("unshare", ["unshare", "--map-current-user", "--net", "--pid", "--mount-proc",
                               "--propagation", "private", "--fork", "--keep-caps", sys.executable, *sys.argv])
     require(os.readlink("/proc/self/ns/net") != os.environ.pop("SHH_OUTER_NET"), "not isolated")
-    run(args.program.resolve(), args.seconds)
+    run(args.program.resolve(), args.seconds, args.ambiguous)
