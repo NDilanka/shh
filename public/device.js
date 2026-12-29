@@ -58,7 +58,7 @@ export async function connect(api, mount) {
   const capacity = 2*1024*1024;
   const input = api.blood_alloc(capacity, 16);
   const output = api.blood_alloc(capacity, 16);
-  let row, selected = '', recognized = '', view = 'home', pairing = fragment;
+  let row, selected = '', seen = '', view = 'home', pairing = fragment;
   function lastReply() {
     if (!row.verifiedAt) return 'No reply yet';
     const when = new Date(row.verifiedAt);
@@ -68,7 +68,7 @@ export async function connect(api, mount) {
   }
   function step(event, nonce, reply) {
     const data = enc.encode([event, lastReply(), row.key, row.snapshot,
-      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline, recognized].join('\n'));
+      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline, seen].join('\n'));
     if (data.length > capacity) throw Error('Input too long');
     new Uint8Array(api.memory.buffer, input, data.length).set(data);
     const n = api.device(input, data.length, output, capacity);
@@ -76,8 +76,22 @@ export async function connect(api, mount) {
     return dec.decode(new Uint8Array(api.memory.buffer, output, n));
   }
 
+  function unlock() {
+    if (view !== 'question' || seen === selected) return;
+    const end = mount.querySelector('#review-end');
+    if (!end) return;
+    const bar = mount.querySelector('.review-bar');
+    const edge = end.getBoundingClientRect();
+    const top = window.visualViewport?.offsetTop || 0;
+    const height = window.visualViewport?.height || innerHeight;
+    if (edge.top < top || edge.bottom > Math.min(top + height, bar.getBoundingClientRect().top)) return;
+    seen = selected;
+    bar.querySelector('[data-action=approve]').disabled = false;
+    bar.querySelector('[role=status]').textContent = 'Ready to approve';
+  }
   function draw() {
     mount.innerHTML = step(row.queued ? 'last' : view);
+    if (view === 'question') requestAnimationFrame(unlock);
     const heading = mount.querySelector('h1');
     heading.tabIndex = -1;
     document.title = heading.textContent + ' · SHH';
@@ -160,12 +174,20 @@ export async function connect(api, mount) {
     else mount.textContent = 'Could not verify this device. Open a current pairing link from your computer.';
   }
   function home() {
-    selected = recognized = '';
+    selected = seen = '';
     view = 'home';
     history.replaceState(null, '', location.pathname);
     dispatch('refresh').catch(failed);
   }
   mount.addEventListener('click', event => {
+    const jump = event.target.closest('.picks a');
+    if (jump) {
+      event.preventDefault();
+      const heading = document.getElementById(jump.hash.slice(1));
+      heading.focus({preventScroll:true});
+      heading.scrollIntoView();
+      return;
+    }
     const button = event.target.closest('button');
     const action = button?.dataset.action;
     if (!action) return;
@@ -174,13 +196,8 @@ export async function connect(api, mount) {
       else home();
       return;
     }
-    if (action === 'recognize' && view === 'question' && selected) {
-      recognized = selected;
-      draw();
-      return;
-    }
     if (action === 'question' || action === 'last') {
-      recognized = '';
+      seen = '';
       selected = button.dataset.request || '';
       view = action;
       history.pushState({detail:true}, '', '#request');
@@ -188,6 +205,11 @@ export async function connect(api, mount) {
       draw();
     } else dispatch(action).catch(failed);
   });
+  window.addEventListener('scroll', unlock, {passive:true});
+  window.addEventListener('resize', unlock);
+  window.visualViewport?.addEventListener('scroll', unlock, {passive:true});
+  window.visualViewport?.addEventListener('resize', unlock);
+  mount.addEventListener('focusin', () => requestAnimationFrame(unlock));
   window.addEventListener('popstate', home);
   for (const event of ['online','offline','focus'])
     window.addEventListener(event, () => dispatch('refresh').catch(failed));

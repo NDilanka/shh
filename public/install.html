@@ -14,16 +14,15 @@
 <p role="status">Connecting to SHH…</p>
 <script>
 (async () => {
-  const workers = navigator.serviceWorker;
-  const registration = await workers.register('/worker.js', {updateViaCache:'none'});
-  const worker = registration.installing || registration.waiting || registration.active;
+  const sw = navigator.serviceWorker;
+  const reg = await sw.register('/worker.js', {updateViaCache:'none'});
+  const worker = reg.installing || reg.waiting || reg.active;
   await new Promise((resolve, reject) => {
     function check() {
       if (worker.state === 'redundant') reject();
-      if (workers.controller) resolve();
+      if (sw.controller) resolve();
     }
-    workers.addEventListener('controllerchange', check);
-    worker.addEventListener('statechange', check);
+    sw.oncontrollerchange = worker.onstatechange = check;
     check();
   });
   location.reload();

@@ -66,7 +66,10 @@ try{
       const {page,ctx}=await review(dir,read(dir,'invite'));
       assert.equal(await page.locator('.command code').innerText(),action);
       if(name==='project'){
-        assert.equal(await page.locator('.inputs code').innerText(),expected);
+        assert(!await page.getByText(expected).isVisible());
+        await page.locator('summary').click();
+        assert.equal(await page.locator('details code').last().innerText(),expected);
+        await page.locator('summary').click();
         await page.getByText(/No changes since import/).waitFor();
         await shot(page,'baseline-verified');
       }

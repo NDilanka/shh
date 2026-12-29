@@ -24,11 +24,26 @@ export async function setup(kind){
     kind==='invisible'?'printf "\\033" > hidden':kind==='long'?'printf "%200s" hello > wide':real;
   const close=await model(job,[command,real]);
   const source=join(job,'work');
+  if(kind==='multi'){
+    write(source,'config.ini','[worker]\nqueue = tests\nworkers = 2\nretry = off\n');
+    write(source,'obsolete.txt','Old steps\n');
+  }
+  if(kind==='many'){
+    for(let i=1;i<20;i++)write(source,'file-'+String(i).padStart(2,'0')+'.txt','before\n');
+  }
+  if(kind==='many-lines')write(source,'notes.txt','old\n'.repeat(300));
+  if(kind==='complex')write(source,'notes.txt','old\n'.repeat(520));
   write(source,'step.py',`import socket,os,time
 from pathlib import Path
 s=socket.create_connection(('127.0.0.1',${listener.address().port}))
 ${kind==='oversize'?"if 'step' in Path('notes.txt').read_text(): open('full','wb').truncate(1073741825)":''}
-with Path('notes.txt').open('a') as f: f.write('step\\n')
+${kind==='multi'?`Path('config.ini').write_text('[worker]\\nqueue = tests\\nworkers = 4\\nretry = off\\n')
+Path('notes.txt').chmod(0o700)
+Path('obsolete.txt').unlink(missing_ok=True)`:''}
+${kind==='many'?"for f in Path('.').glob('file-*.txt'): f.write_text('after\\n')":''}
+${kind==='many-lines'?"Path('notes.txt').write_text('new\\n' * 300)":''}
+${kind==='complex'?"Path('notes.txt').write_text('new\\n' * 520)":''}
+${kind==='unchanged'?'':"with Path('notes.txt').open('a') as f: f.write('step\\n')"}
 if not os.fork():
     for fd in [0,1,2]: os.close(fd)
     time.sleep(20)

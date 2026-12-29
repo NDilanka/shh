@@ -123,7 +123,9 @@ async function verify(page){
   await page.locator('[data-action=question]').click();
   assert.equal(await page.locator('.command code').innerText(),command);
   assert.equal(await page.locator('.inputs code').textContent(),notes);
+  assert.equal(await page.locator('.inputs label').innerText(),'notes.txt');
   await page.locator('summary').click();
+  assert.match(await page.locator('details pre').innerText(),/0600 notes\.txt/);
   assert.match(await page.locator('details code').innerText(),/Session .+\nRequest .+\nTool .+\nRevision .+\nGrant: one run, write workspace/);
   await page.locator('[data-action=approve]').waitFor();
 }
@@ -135,6 +137,9 @@ try{
   await page.evaluate(()=>document.fonts.ready);
   console.log('Cold static requests and bytes',JSON.stringify(requests));
   assert.deepEqual(requests.map(([url])=>url).sort(),['/','/worker.js',...shell].sort());
+  const bytes=requests.reduce((sum,[,n])=>sum+n,0)+requests.find(([url])=>url==='/worker.js')[1];
+  console.log('Initial static bytes including worker recheck',bytes);
+  assert(bytes<70000);
   for(const name of packed){
     const [,length,encoding]=requests.find(([url])=>url===name);
     assert.equal(encoding,'br');
