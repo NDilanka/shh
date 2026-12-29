@@ -1,0 +1,6 @@
+/build/
+/state/
+/public/decisions.wasm
+/.blood/
+/app/.blood/
+/node_modules/

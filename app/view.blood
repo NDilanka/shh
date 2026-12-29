@@ -1,0 +1,126 @@
+namespace decisions
+
+priv struct Request {
+    priv revision: str,
+    priv target: str,
+    priv commit: str,
+}
+
+priv fn request(revised: bool) -> Request {
+    if revised {
+        Request { revision: "r18", target: "production", commit: "a1d392f" }
+    } else {
+        Request { revision: "r17", target: "staging", commit: "4e82c6a" }
+    }
+}
+
+priv fn icon(name: str) -> str {
+    "<svg aria-hidden='true' class='icon'><use href='#$name'/></svg>"
+}
+
+priv fn badge(agent: str) -> str {
+    "<span class='avatar $agent'>${icon(agent)}</span>"
+}
+
+priv fn header() -> str {
+    let identity = "<div class='brand'>${icon("mark")}<span>SHH<small>Secure Human Handshake</small></span></div>"
+    let host = "<span class='host'>Preview</span>"
+    let theme = "<button class='theme' aria-label='Switch color theme'>${icon("moon")}${icon("sun")}</button>"
+    "<header><div class='top'>$identity<div class='tools'>$host$theme</div></div></header>"
+}
+
+priv fn next(label: str, action: str) -> str {
+    "<button class='primary wide' data-action='$action'>$label ${icon("arrow")}</button>"
+}
+
+priv fn code(r: Request) -> str {
+    "<code>./deploy checkout --env <b>${r.target}</b></code>"
+}
+
+priv fn agent_name(r: Request) -> str {
+    "<div class='identity'>${badge("checkout")}<strong>Checkout</strong><span>Agent Host</span><em>${r.revision}</em></div>"
+}
+
+priv struct Row {
+    priv id: str
+    priv name: str
+    priv detail: str
+    priv state: str
+    priv tone: str
+}
+
+priv fn agent(r: Row) -> str {
+    "<li>${badge(r.id)}<div class='agent'><strong>${r.name}</strong><small>${r.detail}</small></div><span class='state ${r.tone}'><span class='dot'></span>${r.state}</span></li>"
+}
+
+priv fn overview(r: Request) -> str {
+    let first = agent(Row { id: "checkout", name: "Checkout", detail: "Prepare release", state: "Waiting", tone: "wait" })
+    let second = agent(Row { id: "search", name: "Search", detail: "Rebuild index", state: "Running", tone: "run" })
+    let third = agent(Row { id: "docs", name: "Docs", detail: "Update API guide", state: "Finished", tone: "done" })
+    let list = "<section><h2>All agents <small>3</small></h2><ul>$first$second$third</ul></section>"
+    let result = "<section><h2>Last result</h2><div class='result'>${icon("check")}<div><strong>Docs · Tests passed</strong><small>12 checks on 68b3cfa</small></div><time>9m ago</time></div></section>"
+    let title = "<div class='heading'><h1>Needs you</h1><span class='count'>1</span></div>"
+    let card = "<article class='featured'>${agent_name(r)}<h2>Deploy to ${r.target}?</h2><div class='command'>${code(r)}</div>${next("Review request", "question")}</article>"
+    "<main class='dashboard'><div>$title$card</div><div class='support'>$list$result</div></main>"
+}
+
+priv fn back() -> str {
+    "<button class='back' data-action='home'>${icon("back")} All agents</button>"
+}
+
+priv fn details(r: Request) -> str {
+    let dir = "<div><dt>Working directory</dt><dd>Repository root</dd></div>"
+    let rev = "<div><dt>Source</dt><dd>${icon("branch")}release/2.4 · ${r.commit}</dd></div>"
+    let scope = "<div class='permit'>${icon("shield")}<div><strong>One run, on this revision</strong><p>Only this command in this workspace. No permission for retries or other commands.</p></div></div>"
+    "<article class='details'><label>Exact command</label><div class='command'>${code(r)}</div><dl>$dir$rev</dl>$scope</article>"
+}
+
+priv fn question(r: Request) -> str {
+    let effect = if r.target == "staging" { "Replaces the test build. Live traffic stays on the current version." } else { "Replaces the live checkout service for customers." }
+    let intro = "${agent_name(r)}<h1>Deploy to ${r.target}?</h1><p>$effect</p>"
+    let buttons = "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
+    "<main class='focus'>${back()}$intro${details(r)}$buttons</main>"
+}
+
+priv fn changed() -> str {
+    let old = request(false)
+    let fresh = request(true)
+    let notice = "<div class='flag'>${icon("stop")}Answer refused</div><h1>The target changed</h1><p>You approved staging. The new request would deploy to production. <strong>Nothing ran.</strong></p>"
+    let before = "<div class='before'><label>You saw · ${old.revision} · ${old.commit}</label>${code(old)}</div>"
+    let after = "<div class='after'><label>Now · ${fresh.revision} · ${fresh.commit}</label>${code(fresh)}</div>"
+    let card = "<article class='comparison'>${agent_name(fresh)}$before$after</article>"
+    "<main class='focus'>${back()}$notice$card${next("Review new request", "revised")}</main>"
+}
+
+priv fn response(deny: bool) -> str {
+    let status = if deny { "Request denied" } else { "Approval preview" }
+    "<main class='focus'>${back()}<h1>$status</h1><p>This is a fixture. No command was sent.</p></main>"
+}
+
+priv fn page(state: u32) -> str {
+    let view = match state {
+        1 => question(request(false)),
+        2 => changed(),
+        3 => question(request(true)),
+        4 | 7 => response(true),
+        5 => response(false),
+        6 => overview(request(true)),
+        _ => overview(request(false)),
+    }
+    let foot = if state == 0 || state == 6 { "<footer>SSH, rearranged. Your agents stay quiet until they need you.</footer>" } else { "" }
+    "${header()}$view$foot"
+}
+
+@export("render")
+pub fn render(state: u32, mut dest: [u8]) -> u32 {
+    let html = page(state)
+    if html.len() > dest.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut dest, html)
+    html.len().to_u32()
+}
+
+test "refusal contrasts the old and new request without an approve action" {
+    let text = changed()
+    assert text.contains("staging") && text.contains("production") && text.contains("Nothing ran")
+    assert !text.contains("data-action='approve'")
+}
