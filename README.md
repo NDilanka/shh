@@ -4,16 +4,24 @@
 
 **SSH, rearranged. Your agents stay quiet until they need you.**
 
-You approve a staging deployment. Before the answer arrives, the target changes to production. SHH should refuse the answer, show the difference, and ask again.
+You approve a staging deployment. Before your answer arrives, the target changes to production. SHH should refuse the answer, show the difference, and ask again.
 
-**This is an early interface preview. All screen data is made up.** The screens run locally. No agent is connected, no deployment happens, and no approval is signed, sent or stored. The guarantee that the approved command runs against the exact files you saw is **still being built and tested**. Do not rely on this preview for authorization.
+There are two ways to try the decision flow:
 
-## Try it locally
+- **Static preview:** a made-up staging-to-production example. No command, signature or agent. Start here.
+- **[Single-machine trial](docs/PROTOCOL.md):** a real Droid CLI with a scripted local model in a disposable Linux workspace. Pair a browser, review one request, answer offline and check the signed receipt. A changed input refuses the approval. The managed workspace publishes complete generations, not edits to arbitrary directories.
+
+The trial accepts small text fixtures only (64 entries, 48 KiB of content). It has not passed independent acceptance or security review. Do not supply credentials, expose the service or use it for real projects. SHH does not replace SSH yet.
+
+## Try the static preview
 
 Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 19 and `wasm-ld` on Linux. For the Linux x86-64 release archive, verify SHA-256 `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6` before unpacking it. Put the compiler and linker on `PATH`. From the repository root:
 
 ```sh
-(cd app && blood test && blood check && blood lint)
+blood pkg fetch
+blood test app/
+blood check app/
+blood lint app/
 (cd app && blood build decisions --cdylib --target wasm32-unknown-unknown -o ../public/decisions.wasm)
 python3 -m http.server 8080 --bind 127.0.0.1 --directory public
 ```
@@ -28,7 +36,7 @@ Blood compiles the screens and transitions to WebAssembly. A small browser adapt
 
 ## What comes next
 
-A Linux supervisor, individually paired devices, offline decisions, signed receipts and an open protocol are planned, not shipped. The planned `shh mybox` command will use an explicitly paired alias. It must not pass through SSH options, ask for passwords or replace an existing `shh` command.
+The [local stream interface](link/README.md) is a test adapter, not an encrypted remote connection. The [fault runner contract](docs/FAULT-RUNNER.md) describes the separate judge build. Our acceptance targets are not measured results.
 
 Read the [plan](PLAN.md), [principles](docs/PRINCIPLES.md) and [measurable goals](docs/GOALS.md).
 

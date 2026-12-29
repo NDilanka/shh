@@ -179,3 +179,20 @@ footer { margin:0 auto 24px; max-width:540px; padding:0 20px; font-size:12px; co
   .focus>.back { align-self:flex-start }
   .actions { margin-top:auto; padding-top:20px }
 }
+
+.file { margin-block:16px; overflow-wrap:anywhere }
+.file label { display:flex; gap:8px; align-items:baseline; white-space:pre-wrap; color:var(--text) }
+.file small { font:12px monospace }
+.file code { border-left:2px solid var(--accent); padding-left:12px }
+.inputs { margin-top:20px }
+details { margin-block:14px; color:var(--subtle) }
+summary { padding:8px 0; cursor:pointer; font-size:13px }
+details code { font-size:12px }
+.result-card .command,.result-card .permit,.result-card h2 { margin-top:18px }
+.result-card h2 { font-size:16px }
+
+.featured + .featured { margin-top:16px }
+
+.file code.removed,code.removed { border-color:var(--highlight); color:var(--highlight); background:var(--tint) }
+.file code.added,code.added { border-color:var(--accent); color:var(--accent); background:var(--green-bg) }
+code.added,code.removed { white-space:pre-wrap; padding:6px 10px }
