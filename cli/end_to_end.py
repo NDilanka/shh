@@ -84,7 +84,8 @@ class Endpoint:
         passwd = base / "passwd"
         passwd.write_text(f"test:x:{uid}:{gid}:test:/home/test:/bin/sh\n")
         programs = {"/bin/sh": "/bin/sh", "/bin/flock": shutil.which("flock"),
-                    "/bin/id": shutil.which("id"), "/bin/" + name: BIN / name}
+                    "/bin/id": shutil.which("id"), "/bin/sleep": shutil.which("sleep"),
+                    "/bin/" + name: BIN / name}
         worker = BIN / "shh-term-worker"
         if name == "shhd" and worker.exists():
             programs["/bin/shh-term-worker"] = worker
@@ -180,7 +181,7 @@ def stop(p):
             p.wait()
 
 
-def exercise(host, client, stack):
+def exercise(host, client, stack, commands_only):
     share = host.home / "share"
     share.mkdir()
     with network(host.pid):
@@ -205,9 +206,10 @@ def exercise(host, client, stack):
 
     eventually(ready)
     rights = "terminal,attach.read,attach.write,exec,file.read,file.write,forward.local"
-    invitation = host.run("invite", "--allow", rights, "--root", "/home/test/share",
-                          "--target", dest).stdout
+    grants = ["exec"] if commands_only else [rights, "--root", "/home/test/share", "--target", dest]
+    invitation = host.run("invite", "--allow", *grants).stdout
     require(invitation.startswith(b"shh1:"), "missing invitation")
+    host.run("--listen", HOST + ":0", expected=255)
     client.run("pair", "mybox", data=invitation)
     client.run("pair", "spent", data=invitation, expected=255)
     del invitation
@@ -215,13 +217,14 @@ def exercise(host, client, stack):
     require(len(devices) == 1, "expected exactly one enrolled device")
     print("Paired once; second use refused", flush=True)
 
-    master, slave = pty.openpty()
-    stack.callback(os.close, master)
-    terminal = client.start("mybox", stdin=slave, stdout=slave, stderr=slave)
-    os.close(slave)
-    stack.callback(stop, terminal)
-    os.write(master, b"exec 9>lease; flock -n 9 && mark=alive:\n")
-    challenge(master, host.home)
+    if not commands_only:
+        master, slave = pty.openpty()
+        stack.callback(os.close, master)
+        terminal = client.start("mybox", stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        stack.callback(stop, terminal)
+        os.write(master, b"exec 9>lease; flock -n 9 && mark=alive:\n")
+        challenge(master, host.home)
     job = secrets.token_hex(16)
     with tempfile.TemporaryFile() as result:
         fd = result.fileno()
@@ -233,6 +236,27 @@ def exercise(host, client, stack):
         require(json.load(result) == expected and p.stdout == b"out" and p.stderr == b"err"
                 and (host.home / "ran").read_bytes() == b"cmd", "command or result mismatch")
         require(json.loads(client.run("status", "mybox", job).stdout) == expected, "wrong status")
+    if commands_only:
+        print("Verified remote exit 255, stdout, stderr, status and host file", flush=True)
+        client.run("pair", "other", data=host.run("invite", "--allow", "exec").stdout)
+        live = client.start("mybox", "exec 9>owned; flock 9; exec sleep 45", stdin=sp.DEVNULL,
+                            stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        stack.callback(stop, live)
+        other = client.start("other", "printf ready; read line; printf 'answer:%s' \"$line\"",
+                             stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+        stack.callback(stop, other)
+        eventually(lambda: lease_held(host.home / "owned"))
+        require(select.select([other.stdout], [], [], 5)[0] and other.stdout.read(5) == b"ready",
+                "second device did not open a live stream")
+        host.run("remove", devices[0].decode())
+        require(not lease_held(host.home / "owned") and live.wait(timeout=5) == 255, "owned command survived")
+        answer, _ = other.communicate(b"later\n", timeout=5)
+        require(other.returncode == 0 and answer == b"answer:later", "unrelated stream ended")
+        client.run("mybox", "--", "/bin/sh", "-c", "echo bad > forbidden", expected=255)
+        require(not (host.home / "forbidden").exists(), "removed device ran a command")
+        require(client.run("other", "printf ready").stdout == b"ready", "unrelated device lost access")
+        print("Removed device refused; second device still works")
+        return
     payload = secrets.token_bytes(262144)
     (client.home / "source").write_bytes(payload)
     client.run("cp", "source", "mybox:file")
@@ -285,6 +309,7 @@ def exercise(host, client, stack):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-isolation", action="store_true")
+    parser.add_argument("--commands-only", action="store_true")
     args = parser.parse_args()
     require(os.getuid() != 0, "run as an ordinary user")
     if "SHH_TEST_PARENT_NET" not in os.environ:
@@ -299,7 +324,7 @@ def main():
         client = Endpoint(Path(base), 1, "shh")
         print("Two private networks, ordinary users, SSH absent", flush=True)
         if not args.check_isolation:
-            exercise(host, client, stack)
+            exercise(host, client, stack, args.commands_only)
 
 
 if __name__ == "__main__":

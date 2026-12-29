@@ -1,0 +1,201 @@
+namespace remote
+
+priv linear struct Job {
+    priv peer: u64
+    priv stream: link.Stream
+    priv principal: link.Principal
+}
+
+priv linear struct Lane {
+    priv peer: u64
+    priv stream: link.Stream
+    priv id: quic.StreamId
+    priv pump: handshake.Pump
+}
+
+priv fn discard_job(move job: Job) needs { std.sys.Net } {
+    let Job { stream, .. } = move job
+    stream.close()
+}
+
+priv fn drop_lane(move lane: Lane) needs { std.sys.Net } {
+    let Lane { stream, .. } = move lane
+    stream.close()
+}
+
+priv fn handle(move job: Job, root: str, shell: str)
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix }
+    fails { std.sys.IoError, forward.Error, handshake.Error, std.os.Errno } {
+    let Job { stream, principal, .. } = move job
+    defer stream.close()
+    let request = stream.request(principal)?
+    let _ = handshake.current(root, principal)?
+    if request.kind == "exec" {
+        forward.serve_request(mut stream, request, shell, "$root/commands")?
+    } else {
+        stream.refuse(501, "handler not available")?
+    }
+}
+
+priv fn worker(jobs: std.sync.Channel<Job>, completed: std.sync.Channel<u64>, root: str, shell: str)
+    needs { std.sys.Net, std.sys.Process, forward.Posix, std.os.Libc } {
+    loop {
+        let job = jobs.recv() ?? return
+        let peer = job.peer
+        handle(move job, root, shell) ?? ()
+        let _ = completed.send(peer)
+    }
+}
+
+priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, jobs: std.sync.Channel<Job>)
+    -> Lane needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (stream, io) = link.pair()?
+    errdefer io.close()
+    io.set_nonblocking(true) catch { e => { stream.close(); fail e } }
+    let job = Job { peer, stream: move stream, principal: principal.clone() }
+    match move jobs.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            discard_job(move extra)
+            fail std.sys.io(.Invalid, "busy")
+        }
+    }
+    Lane { peer, id, stream: move io, pump: handshake.Pump.new() }
+}
+
+priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshake.Peer>,
+    active: Map<u64, link.Principal>) needs { std.os.Libc, quic.Native, std.sys.Net, std.sys.Clock }
+    fails { handshake.Error, std.os.Errno, quic.Error } {
+    for device in handshake.devices(root)? {
+        if !device.pending { continue }
+        let removal = link.Revocation { device: device.id.clone(), generation: device.generation }
+        let ids = peers.keys_view().to_vec()
+        for id in ids {
+            let .Some(peer) = peers.remove(id) else { continue }
+            if !peer.revoke(mut server, removal)? { peers.insert(id, move peer) }
+        }
+        let busy = false
+        for id in active.keys_view() {
+            if active.lookup(id) is .Some(p) && p.device == removal.device && p.generation == removal.generation {
+                busy = true
+            }
+        }
+        if !busy { handshake.completed(root, removal)? }
+    }
+}
+
+priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server,
+    jobs: std.sync.Channel<Job>, completed: std.sync.Channel<u64>)
+    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll }
+    fails { handshake.Error, std.os.Errno, quic.Error } {
+    let peers: Map<u64, handshake.Peer> = Map.new()
+    let active: Map<u64, link.Principal> = Map.new()
+    let opened: Set<u64> = Set.new()
+    let lanes: Vec<Lane> = []
+    defer std.Vec.drain_with(move lanes) { move lane => drop_lane(move lane) }
+    let next_check: u64 = 0
+    let progress = false
+    loop {
+        while completed.try_recv() is .Ok(id) { let _ = active.remove(id) }
+        let now = std.sys.Clock.now()
+        if now >= next_check {
+            cleanup(root, mut server, mut peers, active)?
+            let seen = opened.items_view().to_vec()
+            for id in seen {
+                if !peers.contains(id) { let _ = opened.remove(id) }
+            }
+            next_check = now + 200_000_000
+        }
+        server.drive_once(if progress { 0 } else if lanes.is_empty() { 30 } else { 2 })?
+        progress = false
+        while server.next_event() is .Some(ev) {
+            if ev is .PeerConnected { conn_id, .. } { peers.insert(conn_id, handshake.Peer.new(conn_id)) }
+            if ev is .PeerClosed { conn_id, .. } {
+                let _ = peers.remove(conn_id)
+                let _ = opened.remove(conn_id)
+            }
+            if ev is .StreamReset { conn_id, .. } | .StreamStopSending { conn_id, .. } {
+                let _ = peers.remove(conn_id)
+                server.close_conn(conn_id, 2, "reset") ?? ()
+            }
+            if ev is .StreamReadable { conn_id, stream_id, .. } {
+                let .Some(peer) = peers.remove(conn_id) else { continue }
+                // This client dedicates one connection to one feature stream.
+                if stream_id.raw() != 0 && stream_id.raw() != 4 {
+                    server.close_conn(conn_id, 2, "extra stream") ?? ()
+                    continue
+                }
+                let result: Option<Option<link.Principal>> = try peer.readable(mut server, stream_id, root, machine)
+                let .Some(verified) = result else {
+                    server.close_conn(conn_id, 2, "refused") ?? ()
+                    continue
+                }
+                if verified is .Some(principal) && !opened.contains(conn_id) {
+                    let lane = begin(conn_id, stream_id, principal, jobs) catch {
+                        std.sys.IoError { .. } => {
+                            server.close_conn(conn_id, 2, "unavailable") ?? ()
+                            continue
+                        }
+                    }
+                    lanes.push(move lane)
+                    opened.insert(conn_id)
+                    active.insert(conn_id, principal.clone())
+                }
+                peers.insert(conn_id, move peer)
+            }
+        }
+        let i: u64 = 0
+        while i < lanes.len() {
+            let peer = lanes[i].peer
+            let id = lanes[i].id
+            let advanced: Option<bool> = if peers.contains(peer) {
+                try lanes[i].pump.host(mut lanes[i].stream, mut server, peer, id)
+            } else { .None }
+            if advanced.is_none() || lanes[i].pump.done() {
+                if advanced.is_none() && peers.contains(peer) {
+                    let _ = peers.remove(peer)
+                    server.close_conn(peer, 2, "interrupted") ?? ()
+                }
+                match move (try lanes.remove(i)) {
+                    .Ok(lane) => drop_lane(move lane),
+                    .Err(_) => break,
+                }
+            } else {
+                progress = progress || (advanced ?? false)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn listen(root: str, shell: str, ip: str, port: u16)
+    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock,
+        std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks, std.sys.Stdio }
+    fails { handshake.Error, std.os.Errno, quic.Error } {
+    let addr = std.sys.SocketAddr.parse_ip(ip, port) catch { _ => fail handshake.Error.Refused }
+    let guard = lifetime_lock(root)?
+    defer std.os.close_quiet(move guard)
+    private_dir("$root/commands")?
+    let machine = handshake.start(root, ip, port)?
+    let config = quic.ServerConfig {
+        cert_pem: handshake.pem(false, machine.der)?, key_pem: handshake.pem(true, machine.seed)?,
+        alpn: ["shh/1"], transport: quic.TransportConfig { max_idle_timeout_ms: 180000, keep_alive_ms: 5000 },
+    }
+    let server = quic.Server.bind(addr, config)?
+    defer server.close()
+    let bound = server.local_addr().port()
+    if port == 0 { handshake.set_port(root, bound)? }
+    let jobs = std.sync.Channel.new<Job>(16)
+    defer jobs.close_drain { move job => discard_job(move job) }
+    let completed = std.sync.Channel.new<u64>(64)
+    defer completed.release()
+    std.sys.Stdio.eprintln("shhd: listening on $ip:$bound")
+    scope {
+        let a = fork { worker(jobs, completed, root, shell) }
+        let b = fork { worker(jobs, completed, root, shell) }
+        let c = fork { worker(jobs, completed, root, shell) }
+        let d = fork { worker(jobs, completed, root, shell) }
+        defer { jobs.close(); completed.close(); a.join_ok(); b.join_ok(); c.join_ok(); d.join_ok() }
+        serve(root, machine, mut server, jobs, completed)?
+    }
+}
