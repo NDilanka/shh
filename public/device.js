@@ -67,7 +67,7 @@ export async function connect(api, mount) {
   }
   function step(event, nonce, reply) {
     const data = enc.encode([event, lastReply(), row.key, row.snapshot,
-      row.queued?.body, row.receipt, nonce, reply, selected].join('\n'));
+      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline].join('\n'));
     if (data.length > capacity) throw Error('Input too long');
     new Uint8Array(api.memory.buffer, input, data.length).set(data);
     const n = api.device(input, data.length, output, capacity);
@@ -103,15 +103,18 @@ export async function connect(api, mount) {
       catch { storageFailed(); return; }
       const enrolling = !row || row.pending;
       if (!row) {
-        const [pin, invite] = pairing.split('.');
+        const [pin, token, baseline = '', ...extra] = pairing.split('.');
+        if (extra.length) throw Error('Invalid invitation');
+        if (baseline) bytes(baseline, 32);
+        const invite = baseline ? token + '.' + baseline : token;
         if (!invite) throw Error('Pairing required');
         bytes(pin, 32);
-        bytes(invite, 24);
+        bytes(token, 24);
         const pair = await crypto.subtle.generateKey('Ed25519', false, ['sign','verify']);
         const key = hex(await crypto.subtle.exportKey('raw', pair.publicKey));
         // Persist before the host can consume the one-time invitation.
         try {
-          await save({key, secret:pair.privateKey, pin, pending:true});
+          await save({key, secret:pair.privateKey, pin, baseline, pending:true});
         } catch {
           storageFailed();
           return;
