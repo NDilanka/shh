@@ -1,0 +1,9 @@
+Package {
+    name: "files.local"
+    caps: [.Net, .Env, .Stdio]
+    deps: [
+        Dep { name: "files", caps: [.Net], allow_ffi: true },
+        Dep { name: "link", caps: [.Net] }
+    ]
+    ffi: Ffi { symbols: ["fork", "waitpid"] }
+}

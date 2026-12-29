@@ -1,0 +1,134 @@
+namespace forward
+
+@derive(Copy)
+pub enum Error { Io, Protocol, InvalidCommand, Spawn, Unknown, Refused }
+
+@derive(Copy)
+@repr(C)
+pub struct Event {
+    priv fd: i32
+    priv events: i16
+    priv ready: i16 = 0
+}
+
+priv fn watch(fd: i32, read: bool, write: bool) -> Event {
+    let mask: i16 = if read { 1 } else { 0 }
+    if write { mask += 4 }
+    Event { fd: if mask == 0 { -1 } else { fd }, events: mask }
+}
+
+pub fn Event.readable(e: Event) -> bool { e.ready & 57 != 0 }
+pub fn Event.writable(e: Event) -> bool { e.ready & 60 != 0 }
+
+priv fn wait(mut events: [Event], millis: i32) needs { Posix } fails { Error } {
+    let count = events.len()
+    let _ = Posix.poll(mut events, count, millis) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return }
+            fail .Io
+        }
+    }
+}
+
+priv const HEADER: u64 = 3
+priv const BLOCK: u64 = 32768
+
+// Each direction holds at most one frame, including a partial header or write.
+pub struct Frame {
+    priv bytes: Vec<u8>
+    priv data: std.bytes.Bytes
+    priv offset: u64 = 0
+    priv size: u64 = 0
+    priv ready: bool = false
+}
+
+pub fn Frame.new() -> Frame { Frame { bytes: Vec.filled<u8>(BLOCK + HEADER, 0), data: std.bytes.Bytes.new() } }
+pub fn Frame.clear(mut f: Frame) {
+    f.data.clear()
+    f.offset = 0
+    f.size = 0
+    f.ready = false
+}
+
+pub fn Frame.pending(f: Frame) -> bool { f.ready && f.offset < f.size }
+
+pub fn Frame.header(mut f: Frame, tag: u8, size: u64) {
+    f.bytes[0] = tag
+    f.bytes[1] = (size / 256).to_u8()
+    f.bytes[2] = (size % 256).to_u8()
+    f.size = HEADER + size
+    f.offset = 0
+    f.ready = true
+}
+
+priv fn again(code: i32) -> bool { code == std.os.EAGAIN || code == std.os.EINTR }
+
+pub fn Frame.fill(mut f: Frame, fd: i32, tag: u8) -> bool needs { Posix } fails { Error } {
+    let n = Posix.read(fd, mut f.bytes.items.slice_mut(HEADER, BLOCK + HEADER)) catch {
+        std.os.Errno { code } => {
+            if again(code) { return true }
+            fail .Io
+        }
+    }
+    if n == 0 { return false }
+    f.header(tag, n.to_u64())
+    true
+}
+
+pub fn Frame.send(mut f: Frame, mut stream: link.Stream) needs { std.sys.Net } fails { Error } {
+    if !f.pending() {
+        stream.flush() catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { return }
+                fail .Io
+            }
+        }
+        return
+    }
+    let n = stream.write(f.bytes.view_of()[f.offset..f.size]) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { return }
+            fail .Io
+        }
+    }
+    if n == 0 { fail .Io }
+    f.offset += n
+    if f.offset == f.size { f.clear() }
+}
+
+pub fn Frame.receive(mut f: Frame, mut stream: link.Stream) -> bool needs { std.sys.Net } fails { Error } {
+    loop {
+        let end = if f.size == 0 { HEADER } else { f.size }
+        let n = stream.read(mut f.data, end - f.offset) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { return false }
+                fail .Io
+            }
+        }
+        if n == 0 { fail .Unknown }
+        f.offset += n
+        if f.offset < end { return false }
+        if f.size == 0 {
+            f.size = HEADER + std.bytes.load_u16_be(f.data.view_of(), 1).to_u64()
+            if f.size > HEADER + BLOCK { fail .Protocol }
+            if f.size > HEADER { continue }
+        }
+        f.offset = HEADER
+        f.ready = true
+        return true
+    }
+}
+
+pub fn Frame.drain(mut f: Frame, fd: i32) -> bool needs { Posix } fails { Error } {
+    let n = Posix.write(fd, f.data.view_of()[f.offset..f.size]) catch {
+        std.os.Errno { code } => {
+            if again(code) { return true }
+            if code == std.os.EPIPE { return false }
+            fail .Io
+        }
+    }
+    if n == 0 { fail .Io }
+    f.offset += n.to_u64()
+    if f.offset == f.size { f.clear() }
+    true
+}

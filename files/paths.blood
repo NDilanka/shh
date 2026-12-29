@@ -1,0 +1,146 @@
+namespace files
+
+priv fn bytes(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b
+}
+
+priv fn validate_path(path: [u8], local: bool) fails { Error } {
+    if path.len() == 0 || path.len() > 4096 { fail .Invalid }
+    if !local && path[0] == '/' { fail .Unsafe }
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..end]
+        if part.len() > 0 && !std.bytes.eq(part, b".") && !(local && std.bytes.eq(part, b"..")) {
+            leaf(part)?
+        }
+        at = end + 1
+    }
+}
+
+priv fn split(root: std.os.DirFd, path: [u8], local: bool) -> (std.os.DirFd, std.bytes.Bytes)
+    needs { std.os.Libc } fails { Error, std.os.Errno }
+{
+    validate_path(path, local)?
+    let dir = if path[0] == '/' {
+        std.os.DirFd.open_dir_nofollow("/")?
+    } else {
+        root.open_dir_at_nofollow_bytes(b".")?
+    }
+    errdefer dir.close_quiet()
+    let at: u64 = 0
+    let len = path.len()
+    while len > 0 && path[len - 1] == '/' { len -= 1 }
+    while at < len {
+        let end = std.bytes.find_byte(path, at, len, '/')
+        let part = path[at..end]
+        if end == len { return (move dir, bytes(part)) }
+        if part.len() > 0 && !std.bytes.eq(part, b".") {
+            let next = dir.open_dir_at_nofollow_bytes(part)?
+            dir.close_quiet()
+            dir = move next
+        }
+        at = end + 1
+    }
+    (move dir, bytes(b"."))
+}
+
+priv fn info(dir: std.os.DirFd, name: [u8]) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+}
+
+priv fn existing(dir: std.os.DirFd, name: [u8]) -> Option<std.sys.CStat> needs { std.os.Libc } fails { std.os.Errno } {
+    let st = info(dir, name) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    .Some(st)
+}
+
+priv fn kind(st: std.sys.CStat) -> u8 fails { Error } {
+    match std.sys.stat_mode(st) & 0xf000 {
+        0x8000 => REGULAR,
+        0x4000 => DIRECTORY,
+        0xa000 => LINK,
+        _ => fail Error.Unsafe,
+    }
+}
+
+priv fn same(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    let left = std.sys.stat_ctime(a)
+    let right = std.sys.stat_ctime(b)
+    std.sys.stat_ino(a) == std.sys.stat_ino(b) && std.sys.stat_dev(a) == std.sys.stat_dev(b)
+        && std.sys.stat_size(a) == std.sys.stat_size(b) && left.sec == right.sec && left.nsec == right.nsec
+        && std.sys.stat_mtime(a).sec == std.sys.stat_mtime(b).sec && std.sys.stat_mtime(a).nsec == std.sys.stat_mtime(b).nsec
+}
+
+priv fn verify(dir: std.os.DirFd, name: [u8], before: std.sys.CStat) needs { std.os.Libc } fails { Error } {
+    let after = info(dir, name) catch { std.os.Errno { .. } => fail Error.Changed }
+    if !same(before, after) { fail .Changed }
+}
+
+priv fn open_regular(dir: std.os.DirFd, name: [u8], before: std.sys.CStat) -> std.os.Fd
+    needs { std.os.Libc } fails { Error, std.os.Errno }
+{
+    if kind(before)? != REGULAR { fail .Unsafe }
+    let file = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    errdefer std.os.close_quiet(move file)
+    if !same(file.fstat()?, before) { fail .Changed }
+    move file
+}
+
+priv fn read_block(file: std.os.Fd, offset: u64, n: u64) -> std.bytes.Bytes
+    needs { std.os.Libc } fails { Error, std.os.Errno }
+{
+    let b = buffer(n)
+    let at: u64 = 0
+    while at < n {
+        let got = file.pread(mut b.slice_mut(at, n), offset + at)?
+        if got == 0 { fail .Changed }
+        at += got
+    }
+    b
+}
+
+priv fn read_link(dir: std.os.DirFd, name: [u8]) -> std.bytes.Bytes
+    needs { std.os.Libc, Native } fails { Error, std.os.Errno }
+{
+    let b = buffer(4096)
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_bytes(name) catch { std.Malformed => fail Error.Invalid }
+        let n = Native.readlink(dir.raw_fd(), path, mut b.slice_mut(0, 4096))?
+        if n == 4096 { fail .Limit }
+        b.resize(n.to_u64(), 0)
+    }
+    validate_path(b, false)?
+    b
+}
+
+priv fn write_link(dir: std.os.DirFd, name: [u8], target: [u8], times: std.os.FileTimes)
+    needs { std.os.Libc, Native } fails { Error, std.os.Errno }
+{
+    validate_path(target, false)?
+    let exists = existing(dir, name)?
+    if exists is .Some(st) {
+        if kind(st)? != LINK || !std.bytes.eq(read_link(dir, name)?, target) { fail .Unsafe }
+    }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_bytes(name) catch { std.Malformed => fail Error.Invalid }
+        if exists is .None {
+            let value = std.ffi.CStr.from_bytes(target) catch { std.Malformed => fail Error.Invalid }
+            let _ = Native.symlink(value, dir.raw_fd(), path)?
+        }
+        let _ = Native.times(dir.raw_fd(), path, times, std.os.AT_SYMLINK_NOFOLLOW)?
+    }
+}
+
+test "peer paths cannot select an absolute path or a parent" {
+    assert (try validate_path(b"/child", false)).is_err()
+    assert (try validate_path(b"d/../child", false)).is_err()
+    validate_path(b"./d//child", false)?
+    validate_path(b"/tmp/data", true)?
+}

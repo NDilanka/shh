@@ -1,6 +1,6 @@
 /build/
 /link/quic/.native/
-/cli/.native/
+/link/handshake/.native/
 /state/
 /public/decisions.wasm
 /.blood/

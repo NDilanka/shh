@@ -10,6 +10,15 @@ media.addEventListener('change', setTheme);
 async function start() {
   const { instance } = await WebAssembly.instantiateStreaming(fetch('decisions.wasm'));
   const api = instance.exports;
+  mount.addEventListener('click', event => {
+    if (!event.target.closest('.theme')) return;
+    localStorage.setItem('theme', html.dataset.theme === 'dark' ? 'light' : 'dark');
+    setTheme();
+  });
+  if (html.hasAttribute('data-device')) {
+    const {connect} = await import('./device.js');
+    return connect(api, mount);
+  }
   const capacity = 16384;
   const output = api.blood_alloc(capacity, 16);
   const decoder = new TextDecoder();
@@ -32,11 +41,7 @@ async function start() {
   mount.addEventListener('click', event => {
     const button = event.target.closest('button');
     if (!button) return;
-    if (button.classList.contains('theme')) {
-      localStorage.setItem('theme', html.dataset.theme === 'dark' ? 'light' : 'dark');
-      setTheme();
-      return;
-    }
+    if (button.classList.contains('theme')) return;
     const next = api.advance(state, events.indexOf(button.dataset.action));
     if (state === next) return;
     const entering = state === 0 || state === 6;

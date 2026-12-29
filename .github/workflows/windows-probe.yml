@@ -3,7 +3,7 @@ name: Windows Blood probe
 on:
   push:
     branches: [droid/windows-blood-probe]
-    paths: ['win/**', 'link/quic/**', 'cli/**', '.github/workflows/windows-probe.yml']
+    paths: ['win/**', 'link/quic/**', 'link/handshake/**', '.github/workflows/windows-probe.yml']
 
 permissions:
   contents: read
@@ -60,6 +60,15 @@ jobs:
           $env:BLOOD_DB = "$env:RUNNER_TEMP\console-db"
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\console-cache"
           blood test pkg/terminal/shh_console_tests.blood
+      - name: Check for an existing same-machine Linux environment
+        run: |
+          $wsl = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux
+          Write-Host "WSL optional feature: $($wsl.State)"
+          if ($wsl.State -eq 'Enabled' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+            $installed = wsl.exe --list --quiet
+            Write-Host "Linux distributions listed: $(@($installed).Count) (exit $LASTEXITCODE)"
+          }
+          exit 0
       - name: Build verified OpenSSL and ngtcp2 sources and run the live device proof
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -73,9 +82,9 @@ jobs:
           $env:INCLUDE = "$native\include;$env:INCLUDE"
           $env:LIB = "$native\lib;$env:LIB"
           blood pkg fetch
-          blood check cli/ link/quic/
-          blood lint cli/ link/quic/
-          blood test --engine native cli/identity_tests.blood
+          blood check link/handshake/ link/quic/
+          blood lint link/handshake/ link/quic/
+          blood test --engine native link/handshake/identity_tests.blood
           Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
           blood test --engine native -k 'live loopback UDP IPv4' link/quic/endpoint_tests.blood
           blood test --engine native link/quic/verification_tests.blood

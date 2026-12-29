@@ -1,0 +1,120 @@
+namespace shh
+
+pub fn init() needs { std.sys.Random, std.sys.Fs, std.sys.Clock, crypto.Crypto }
+    fails { std.os.Errno, std.sys.IoError, crypto.Error } {
+    if !std.sys.Fs.exists("secret")? {
+        std.sys.Fs.write_durable("secret", std.sys.Random.bytes(32)?, .Stable)?
+        put("invite", std.enc.hex_str(std.sys.Random.bytes(24)?))?
+        put("second", std.enc.hex_str(std.sys.Random.bytes(24)?))?
+        put("expires", "${std.sys.Clock.wall().ns / 1000000000 + 172800}")?
+    }
+    let sk = crypto.ed25519.SecretKey.from_bytes(std.sys.Fs.read("secret")?)?
+    defer sk.wipe()
+    put("identity", std.enc.hex_str(sk.public_key()?.to_bytes()))?
+}
+
+priv fn wait_for_answer(first: str, files: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, Unavailable } {
+    let child = launch(first)?
+    defer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let p = begin(mut child, mut buf, "/work")?
+    if !fresh(files)? { fail Unavailable {} }
+    let q = question(p, files)?
+    put("question", q)?
+    while !std.sys.Fs.exists("decision")? { std.time.sleep(std.time.nanos(20000000)) }
+    let claim = saved()?
+    let answer = claim.split("!")
+    if answer.len() != 5 || answer[0] != "claim" || answer[4] != q { fail Unavailable {} }
+    if !(fresh(files) ?? false) { return "stale" }
+    deliver(mut child, mut buf, p, answer[3] == "approve")?
+}
+
+priv fn worker() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.NotFound, std.Malformed, std.json.Bad, Unavailable } {
+    let first = import_workspace()?
+    let files = evidence(first)?
+    let outcome = wait_for_answer(first, files)?
+    if outcome == "denied" {
+        put("result", "applied!denied!!none")?
+        return
+    }
+    if outcome == "stale" {
+        let now: Option<str> = try latest()
+        if now is .Some(tree) { put("result", "stale!!${std.enc.hex_str(tree)}!changed")? }
+        else { put("result", "stale!!!unavailable")? }
+        return
+    }
+    let output: Option<str> = try evidence("output")
+    if output is .Some(tree) {
+        let published: Option<bool> = try integrate(files)
+        let status = if published is .Some(true) { "applied" }
+            else if published is .Some(false) { "held" }
+            else { "unknown" }
+        put("result", "$status!$outcome!${std.enc.hex_str(tree)}!complete")?
+    } else {
+        put("result", "held!$outcome!!unavailable")?
+    }
+}
+
+pub fn listen() -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    // After SIGKILL the kernel may still be releasing an outstanding accept.
+    for _ in 0u64..50u64 {
+        let attempt = try std.os.tcp_listen(0x7f000001, 49518, 32)
+        match attempt {
+            .Ok(fd) => return move fd,
+            .Err(e) => if e.code != std.os.EADDRINUSE { fail e },
+        }
+        std.time.sleep(std.time.nanos(20000000))
+    }
+    std.os.tcp_listen(0x7f000001, 49518, 32)?
+}
+
+pub fn serve(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.App }
+    fails { std.sys.IoError, http.RouteConflict } {
+    http.serve_on(fd, http.ServeOptions { max_conns: 24, config: http.Config { max_body: 327680, idle_ms: 10000, max_requests: 64 } }, { _ => .Continue })?
+}
+
+pub fn trial() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, crypto.Crypto, http.App }
+    fails { std.os.Errno, std.sys.IoError, Unavailable, std.Malformed, std.json.Bad, std.NotFound, crypto.Error, http.RouteConflict } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "--current" || args[0] == "--update") {
+        manage(args)?
+        return
+    }
+    let interfaces = std.sys.Fs.read_text("/proc/self/net/dev")?.trim().split("\n")
+    if interfaces.len() != 3 || !interfaces[2].trim().starts_with("lo:") {
+        std.sys.Stdio.eprintln("A private loopback-only network namespace is required.")
+        fail Unavailable {}
+    }
+    if args.len() == 1 && args[0] == "--worker" {
+        worker()?
+        return
+    }
+    if args.len() != 1 || args[0] != "--fixture" {
+        std.sys.Stdio.eprintln("Local model trial only. Run --fixture in a fresh private network namespace.")
+        fail Unavailable {}
+    }
+    let fd = listen()?
+    defer std.os.close_quiet(move fd)
+    init()?
+    if std.sys.Fs.exists("question")? {
+        if !std.sys.Fs.exists("result")? { put("result", "unknown!")? }
+        serve(fd)?
+        return
+    }
+    let command = std.sys.command("/usr/bin/setpriv")
+    std.sys.arg(mut command, "--pdeathsig=KILL")
+    std.sys.arg(mut command, std.sys.Process.self_path()?)
+    std.sys.arg(mut command, "--worker")
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(command, opts)?
+    defer child.abort()
+    while !std.sys.Fs.exists("question")? {
+        if child.try_wait()? is .Some { fail Unavailable {} }
+        std.time.sleep(std.time.nanos(20000000))
+    }
+    std.sys.Stdio.eprintln("SHH: Droid permission ready")
+    serve(fd)?
+}
