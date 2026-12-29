@@ -8,10 +8,10 @@ priv fn intact(j: Job, gen: u64) -> bool needs { std.sys.Fs }
 }
 
 priv fn action(j: Job, gen: u64, run: str, original: str) -> str
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
-    fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, shh.Unavailable } {
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, shh.Unavailable } {
     let tap = std.os.env("SHH_TAP")?
-    let sandbox = std.sys.which("bwrap", .BinaryOnly) ?? ""
+    let sandbox = std.os.env("SHH_BWRAP")?
     let cwd = if j.cwd == "." { "/work" } else { "/work/${j.cwd}" }
     let config = shh.Agent {
         base: run.clone(), sandbox, cwd: cwd.clone(),
@@ -34,18 +34,21 @@ priv fn action(j: Job, gen: u64, run: str, original: str) -> str
         if shh.generation(j.directory)? != gen { return "stale" }
         std.time.sleep(std.time.nanos(10000000))
     }
-    let claim = std.sys.Fs.read_text("$run/claim")?.split("!")
+    let text = std.sys.Fs.read_text("$run/claim")?
+    let claim = text.split("!")
     if claim.len() != 4 || claim[3] != q { fail shh.Unavailable {} }
     if !(intact(j, gen) ?? false) || (shh.evidence("$run/output") ?? "invalid") != original { return "stale" }
     barrier(j, "before-delivery")?
-    let result = shh.deliver(mut child, mut buf, p, claim[2] == "approve")?
+    shh.release(run, text)?
+    let result = shh.deliver(mut child, mut buf, p, claim[2] == "approve", run)?
     if result == "denied" { return "applied" }
     result
 }
 
 priv fn attempt(j: Job, gen: u64, run: str) -> str
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, std.os.Errno, shh.Unavailable } {
+    shh.reserve(run)?
     let source = shh.tree_path(j.directory, gen)?
     let original = shh.evidence(source)?
     barrier(j, "before-copy")?
@@ -53,16 +56,18 @@ priv fn attempt(j: Job, gen: u64, run: str) -> str
     barrier(j, "after-copy")?
     if shh.evidence("$run/output")? != original || !intact(j, gen)? { fail shh.Unavailable {} }
     let state = action(j, gen, run, original)?
-    shh.put("$run/outcome", state)?
+    if state == "stale" && std.sys.Fs.exists("$run/claim")? { shh.record(run, "stale")? }
     if state != "completed" && state != "error" { return state }
     barrier(j, "after-action")?
-    let staged = shh.stage_tree(j.directory, "$run/output")?
+    let why = shh.validate_output(run)
+    if why != "" { return shh.withhold(run, why)? }
+    shh.plan_switch(run, gen)?
     barrier(j, "before-publish")?
-    if !(intact(j, gen) ?? false) { return "held" }
+    if !(intact(j, gen) ?? false) { return shh.withhold(run, "changed")? }
     barrier(j, "after-compare")?
-    if !shh.publish(j.directory, gen, staged)? { return "held" }
-    barrier(j, "after-publish")?
-    "applied"
+    let status = shh.commit_output(run, j.directory, gen)?
+    if status == "applied" { barrier(j, "after-publish")? }
+    status
 }
 
 priv fn perform(j: Job) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
@@ -72,7 +77,11 @@ priv fn perform(j: Job) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sy
     let active = optional("$dir/active")
     if active != "" {
         if std.sys.Fs.exists("$active/claim")? {
-            if !std.sys.Fs.exists("$active/result")? { shh.put("$active/result", "unknown")? }
+            if !std.sys.Fs.exists("$active/result")? {
+                let claim = std.sys.Fs.read_text("$active/claim")?
+                let restored = shh.recover(active, dir, claim) ?? "unknown"
+                shh.put("$active/result", restored)?
+            }
             return
         }
         shh.put("$active/result", "unavailable")?

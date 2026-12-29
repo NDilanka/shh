@@ -1,0 +1,24 @@
+namespace forward.local
+
+pub layer Pair: forward.harness.Backend needs { std.sys.Unix, std.sys.Net } {
+    fn open(_left: std.sync.Channel<link.Stream>, _right: std.sync.Channel<link.Stream>,
+        handler: std.sync.Channel<link.Stream>) -> link.Stream fails { std.sys.IoError } {
+        let (client, server) = link.pair()?
+        match move handler.try_send(move server) {
+            .Ok(_) => move client,
+            .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+                extra.close()
+                client.close()
+                fail std.sys.io(.Invalid, "fixture busy")
+            }
+        }
+    }
+
+    fn pump(_left: std.sync.Channel<link.Stream>, _right: std.sync.Channel<link.Stream>) -> bool { true }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, forward.Posix, std.tasks.PoolTasks } {
+        provide { Pair } { forward.harness.fixture(false) }
+    }
+}

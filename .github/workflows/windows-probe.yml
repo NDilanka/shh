@@ -1,0 +1,90 @@
+name: Windows Blood probe
+
+on:
+  push:
+    branches: [droid/windows-blood-probe]
+    paths: ['win/**', 'link/quic/**', 'link/handshake/**', '.github/workflows/windows-probe.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Get the Windows compiler and run a plain executable
+        working-directory: win/plain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          $root = "$env:RUNNER_TEMP\blood"
+          Expand-Archive $zip $root
+          "$root\bin" >> $env:GITHUB_PATH
+          & "$root\bin\blood.exe" --version
+          & "$root\bin\blood.exe" build plain.main -o plain.exe
+          $PSNativeCommandUseErrorActionPreference = $false
+          .\plain.exe
+          if ($LASTEXITCODE -ne 37) { throw "Expected exit 37, got $LASTEXITCODE" }
+          Write-Host 'Plain Blood executable returned 37'
+          exit 0
+      - name: Get the matching package sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: anomalyco/blood
+          ref: 5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+          path: blood-src
+          persist-credentials: false
+          sparse-checkout: |
+            pkg/terminal
+            pkg/ansi
+            pkg/ui/tokens
+            pkg/quic
+      - name: Prepare the probe workspace
+        run: |
+          Copy-Item win/probes/workspace.blood blood-src/workspace.blood
+          Copy-Item win/console_tests.blood blood-src/pkg/terminal/shh_console_tests.blood
+      - name: Exercise raw input, Ctrl-C, resize, VT colour and cleanup in a Win32 console
+        working-directory: blood-src
+        run: |
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\console-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\console-cache"
+          blood test pkg/terminal/shh_console_tests.blood
+      - name: Check for an existing same-machine Linux environment
+        run: |
+          $wsl = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux
+          Write-Host "WSL optional feature: $($wsl.State)"
+          if ($wsl.State -eq 'Enabled' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+            $installed = wsl.exe --list --quiet
+            Write-Host "Linux distributions listed: $(@($installed).Count) (exit $LASTEXITCODE)"
+          }
+          exit 0
+      - name: Build verified OpenSSL and ngtcp2 sources and run the live device proof
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          & .\win\native.ps1
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\quic-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\quic-cache"
+          $native = "$env:GITHUB_WORKSPACE\build\win64\pin"
+          $env:INCLUDE = "$native\include;$env:INCLUDE"
+          $env:LIB = "$native\lib;$env:LIB"
+          blood pkg fetch
+          blood check link/handshake/ link/quic/
+          blood lint link/handshake/ link/quic/
+          blood test --engine native link/handshake/identity_tests.blood
+          Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
+          blood test --engine native -k 'live loopback UDP IPv4' link/quic/endpoint_tests.blood
+          blood test --engine native link/quic/verification_tests.blood

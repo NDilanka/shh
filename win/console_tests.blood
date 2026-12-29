@@ -1,0 +1,51 @@
+namespace terminal
+
+test "SHH Windows raw input, Ctrl-C, resize, VT colour and cleanup" {
+    assert std.os.target() == .Windows
+    provide { HostSys, WinTestConsoleSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env.Empty } {
+        let console = WinTestConsole.open()
+        let opened = console.is_open()
+        let input = console.input()
+        let before_in: u32 = 0
+        let before_out: u32 = 0
+        let got_modes = HostSys.win_get_console_mode(console.con_in, mut before_in) != 0
+            && HostSys.win_get_console_mode(console.screen_buf, mut before_out) != 0
+        let in_cp = HostSys.win_get_console_cp()
+        let out_cp = HostSys.win_get_console_output_cp()
+        let h = Host.open_options(HostOptions { mouse: false, kitty: false, probes: false })
+        let active = h.is_tty()
+        let during: u32 = 0
+        let raw = HostSys.win_get_console_mode(console.con_in, mut during) != 0
+            && (during & (std.sys.WIN_ENABLE_LINE_INPUT | std.sys.WIN_ENABLE_ECHO_INPUT | std.sys.WIN_ENABLE_PROCESSED_INPUT)) == 0
+        let info = win_csbi_zero()
+        let red = h.write(b"\x1b[31mR")
+            && HostSys.win_get_console_screen_buffer_info(console.screen_buf, mut info) != 0
+            && (info.attrs & 7u16) == 4u16
+        let reset = h.write(b"\x1b[0m")
+
+        // Entering the alternate screen may itself queue a size change.
+        let flushed = HostSys.win_flush_console_input_buffer(console.con_in) != 0
+        let buf = [0u8; 128]
+        let wrote = input.write_ascii(b"a\x03")
+        let n = h.read(h.now() + 1_000_000_000u64, mut buf)
+        let keys = n == 2 && !h.last_read_was_report() && buf[0] == 97u8 && buf[1] == 3u8
+        let resized = input.write_resize(101i16, 29i16)
+            && h.read(h.now() + 1_000_000_000u64, mut buf) > 0
+            && h.last_read_was_report()
+
+        let status = Host.close(move h)
+        let after_in: u32 = 0
+        let after_out: u32 = 0
+        let restored = HostSys.win_get_console_mode(console.con_in, mut after_in) != 0
+            && HostSys.win_get_console_mode(console.screen_buf, mut after_out) != 0
+            && before_in == after_in && before_out == after_out
+            && in_cp == HostSys.win_get_console_cp() && out_cp == HostSys.win_get_console_output_cp()
+        WinTestConsole.close(move console)
+        assert opened && got_modes && active
+        assert raw
+        assert red && reset
+        assert flushed && wrote && keys
+        assert resized
+        assert status == 0 && restored
+    }
+}

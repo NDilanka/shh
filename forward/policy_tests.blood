@@ -1,0 +1,86 @@
+namespace forward
+
+test "settings do not select a different peer on ambiguous or active directives" {
+    let rows = suggestions("HOST alpha beta\nHostName=10.1.1.3\nPort 2200\nUser u\nProxyJump relay\n")?
+    assert rows.len() == 2 && rows[0].alias == "alpha" && rows[1].hostname == "10.1.1.3"
+    assert rows[1].port == 2200 && rows[0].user == "u" && rows[0].jump == "relay"
+    for bad in ["Host *", "Host a\nInclude keys", "Host a\nProxyCommand id", "Host a\nMatch exec id",
+        "Host a\nPort 1\nPort 2", "Host a\nHost A", "Host a\nHostName %h", "Host a\nPort 65536"] {
+        assert (try suggestions(bad)).is_err()
+    }
+}
+
+test "tool options must not redirect or change accounts silently" {
+    let call = compatibility(["-p", "2200", "-luser", "-T", "user@fixture", "echo", "'two words'"])?
+    assert call.port == 2200 && call.user == "user" && call.host == "fixture"
+    assert call.script == "echo 'two words'"
+    for flag in ["-t", "-i", "-oStrictHostKeyChecking=no", "-oForwardAgent=yes", "-oProxyJump=bad"] {
+        assert (try compatibility([flag.clone(), "host", "id"])).is_err()
+    }
+    assert (try compatibility(["-luser", "other@fixture", "id"])).is_err()
+}
+
+test "bind only loopback and require the exact permitted route before serving" {
+    provide { std.sys.Host, Posix } {
+        for value in ["0.0.0.0:0:localhost:5", "0:example:5", "0:localhost:0", "7:../path", "0:/dir/../s"] {
+            assert (try route("-L", value)).is_err()
+        }
+        let allowed = route("-L", "0:127.0.0.1:6250")?
+        let wrong = route("-L", "0:127.0.0.1:6251")?
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        client.open(wrong.kind(), wrong.params()?)?
+        let principal = link.Principal { device: "test", generation: 1, rights: ["forward.local"] }
+        let request = host.request(principal)?
+        let result: Option<()> = try serve_forward(mut host, request, allowed, [], -1)
+        assert result.is_none()
+        assert client.reply()? is .Refuse { code: 403, .. }
+    }
+}
+
+test "active command cleanup acknowledges only the exact grant and never replays" {
+    provide { std.sys.Host, Posix, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("commands")?
+        defer root.close_quiet()
+        let worker = link.Worker {
+            id: "job", owner: "fixture", generation: 1, kind: "exec", socket: "${root.path()}/control",
+        }
+        let (client, server) = link.pair()?
+        let queue = std.sync.Channel.new<link.Stream>(1)
+        defer queue.close_drain { move extra => extra.close() }
+        match move queue.try_send(move server) {
+            .Ok { .. } => (),
+            .Err(reason) => {
+                match move reason {
+                    .Full { item } => item.close(),
+                    .Closed { item } => item.close(),
+                }
+                assert false
+            }
+        }
+        scope {
+            let task = fork {
+                let host = queue.recv() catch { std.sync.ChannelClosed { .. } => fail Error.Io }
+                defer host.close()
+                let principal = link.Principal { device: "fixture", generation: 1, rights: ["exec"] }
+                let request = host.request(principal) catch { std.sys.IoError { .. } => fail Error.Io }
+                serve_live(mut host, request, worker, .Exec { shell: "/bin/sh" }) catch {
+                    std.sys.IoError { .. } => fail Error.Io, _ => ?
+                }
+            }
+            defer { let _ = task.join() }
+            defer client.close()
+            client.open("exec", command(["echo started; exec sleep 15"], true)?)?
+            assert client.reply()? is .Accept
+            let first = std.bytes.Bytes.new()
+            assert client.read(mut first, 1)? == 1
+            assert revoke(worker, link.Revocation { device: "fixture", generation: 2 }) is .Incomplete
+            assert revoke(worker, link.Revocation { device: "fixture", generation: 1 }) is .Stopped
+            let state = Client.new(["false"], false)
+            state.sent = true
+            assert run(mut state, mut client) is .Unknown
+        }
+        assert revoke(worker, link.Revocation { device: "fixture", generation: 1 }) is .Incomplete
+    }
+}

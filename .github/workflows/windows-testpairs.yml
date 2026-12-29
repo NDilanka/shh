@@ -1,0 +1,37 @@
+name: Windows stream pairs
+
+on:
+  push:
+    branches: [droid/windows-test-pair]
+    paths: ['link/testpairs/**', '.github/workflows/windows-testpairs.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  pairs:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check both directions of the test streams
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\pair-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\pair-cache"
+          blood pkg fetch
+          blood check link/testpairs/
+          blood lint link/testpairs/
+          $test = blood --json test --engine native link/testpairs/ | ConvertFrom-Json
+          $test | Select-Object executed, passed, failed, refused
+          if (!$test.ok -or $test.executed -ne 4 -or $test.passed -ne 4) { throw 'Expected all four stream tests' }
