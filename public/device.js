@@ -46,6 +46,7 @@ async function post(body) {
 }
 
 export async function connect(api, mount) {
+  if (!navigator.serviceWorker.controller) throw Error('Offline shell unavailable');
   const fragment = location.hash.slice(1);
   history.replaceState(null, '', location.pathname);
   function storageFailed() {
@@ -193,7 +194,5 @@ export async function connect(api, mount) {
   setInterval(() => {
     if (row?.queued) dispatch('retry').catch(failed);
   }, 4000);
-  await navigator.serviceWorker.register('/worker.js');
-  await navigator.serviceWorker.ready;
   await dispatch('pair').catch(failed);
 }
