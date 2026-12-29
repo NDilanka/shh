@@ -9,7 +9,7 @@ priv fn valid_id(id: str) -> bool {
     true
 }
 
-priv fn valid_params(r: link.Request) -> bool {
+pub fn valid_params(r: link.Request) -> bool {
     let data = r.params.view_of()
     if data.len() < 2 + HEADER || data[0] != 1 { return false }
     let at = data[1].to_u64() + 2
@@ -101,10 +101,13 @@ priv fn relay(mut stream: link.Stream, fd: i32, opener: [u8]) needs { Sys, std.s
         if (poll & 2) != 0 { push(mut stream, mut downstream)? }
         if (poll & 4) != 0 {
             let got = receive(fd, mut downstream)
-            if got == 0 { eof = true }
+            if got == 0 {
+                let _ = Sys.end(fd)
+                eof = true
+            }
             if got == -1 { fail std.sys.io(.BrokenPipe, "terminal worker") }
         }
-        if (poll & 8) != 0 && !flush(fd, mut upstream) { fail std.sys.io(.BrokenPipe, "terminal input") }
+        if !eof && (poll & 8) != 0 && !flush(fd, mut upstream) { fail std.sys.io(.BrokenPipe, "terminal input") }
     }
 }
 

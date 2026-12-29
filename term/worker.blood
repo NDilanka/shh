@@ -1,39 +1,59 @@
 namespace term
 
-/// The registry has already durably reserved the owner, generation and
-/// socket. Only the machine's installed worker sibling is executable here.
-pub fn start(worker: link.Worker, request: link.Request) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+/// Returns the exact child PID for targeted reaping, never as cleanup proof.
+/// Only Invalid guarantees no launch attempt or new sidecar. Retain the
+/// registration on all other failures until stopped confirms cleanup.
+pub fn start(worker: link.Worker, request: link.Request) -> u32
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Random } fails { std.sys.IoError } {
     if request.kind != "terminal" || !valid_params(request) || !request.principal.has("terminal") ||
         worker.kind != "terminal" || worker.owner != request.principal.device ||
         worker.generation != request.principal.generation || !valid_id(worker.id) {
-        fail std.sys.io(.Denied, "terminal creation")
+        fail std.sys.io(.Invalid, "terminal creation")
     }
-    let exe = std.sys.Fs.read_link("/proc/self/exe")?
+    let exe = std.sys.Fs.read_link("/proc/self/exe") ?? ""
     let dir = std.path.parent(exe) ?? ""
     if dir.is_empty() { fail std.sys.io(.Invalid, "worker directory") }
+    let text = reserve(worker) catch { std.os.Errno { .. } => fail uncertain() }
     let cmd = std.sys.command("$dir/shh-term-worker")
-    cmd.args = ["worker", worker.socket.clone(), worker.id.clone(), worker.owner.clone(), "${worker.generation}"]
+    cmd.args = ["worker", worker.socket.clone(), worker.id.clone(), worker.owner.clone(), "${worker.generation}", text.split("\n")[1].clone()]
     let opts = std.sys.SpawnOptions {
         detached: true, own_group: true, reset_sigpipe: true, stdin: .Null, stdout: .Capture, stderr: .Null,
     }
-    let child = std.sys.spawn_io(cmd, opts)?
+    let child = std.sys.spawn_io(cmd, opts) catch { e => fail attempted(e) }
     let response = std.bytes.Bytes.new()
     let n = child.read_stdout_within(mut response, 5000000000) ?? 0
     if n != 5 || !response.view_of().eq(b"ready") {
         child.abort()
-        fail std.sys.io(.BrokenPipe, "terminal failed to start")
+        fail uncertain()
     }
     match child.detach() {
-        .Ok(_) => (),
-        .Err(std.sys.IoDetachError { child: failed, error }) => {
+        .Ok(pid) => if pid > 0 { pid } else { fail uncertain() },
+        .Err(std.sys.IoDetachError { child: failed, .. }) => {
             failed.abort()
-            fail error
+            fail uncertain()
         },
     }
 }
 
-pub fn revoke(worker: link.Worker, removal: link.Revocation) -> link.Cleanup needs { Sys } {
+priv fn uncertain() -> std.sys.IoError { std.sys.io(.BrokenPipe, "terminal startup uncertain") }
+
+priv fn attempted(e: std.sys.IoError) -> std.sys.IoError {
+    if e.kind is .Invalid { uncertain() } else { e.clone() }
+}
+
+test "a spawn EINVAL is not a pre-launch rejection" {
+    assert attempted(std.sys.io(.Invalid, "spawn")).kind is .BrokenPipe
+}
+
+pub fn revoke(worker: link.Worker, removal: link.Revocation) -> link.Cleanup needs { Sys, std.os.Libc } {
     if worker.kind != "terminal" || removal.device.is_empty() || removal.generation == 0 { return .Incomplete }
+    if !removal.owns(worker) { return contact(worker, removal) }
+    if stopped(worker) { return .Stopped }
+    let _ = contact(worker, removal)
+    if stopped(worker) { .Stopped } else { .Incomplete }
+}
+
+priv fn contact(worker: link.Worker, removal: link.Revocation) -> link.Cleanup needs { Sys } {
     let fd = Sys.unix(worker.socket, 0)
     if fd < 0 { return .Incomplete }
     defer { let _ = Sys.close(fd) }
@@ -60,7 +80,7 @@ priv fn account(field: i32) -> str needs { Sys } {
 
 pub fn worker_main(args: Vec<str>) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    if args.len() != 5 || !valid_id(args[2]) { return 255 }
+    if args.len() != 6 || !valid_id(args[2]) { return 255 }
     let worker = link.Worker {
         socket: args[1].clone(), id: args[2].clone(), kind: "terminal",
         owner: args[3].clone(), generation: std.num.parse_u64(args[4]) ?? 0,
@@ -77,5 +97,9 @@ pub fn worker_main(args: Vec<str>) -> u8
             ("PATH", "/usr/local/bin:/usr/bin:/bin"),
         ]),
     }
-    worker_loop(worker, shell, options, true)
+    let dir = record_dir(worker) catch { std.os.Errno { .. } => return 255 }
+    defer dir.close_quiet()
+    let text = launch(dir, worker) ?? return 255
+    if text.split("\n")[1] != args[5] || !text.starts_with("${boot_id() ?? ""}\n") { return 255 }
+    run_registered(worker, shell, options, true, text)
 }

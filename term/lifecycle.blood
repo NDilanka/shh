@@ -1,0 +1,177 @@
+namespace term
+
+priv fn invalid_record() -> std.os.Errno { std.os.Errno { code: std.os.EINVAL } }
+
+priv fn record_dir(w: link.Worker) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if w.kind != "terminal" || !valid_id(w.id) || !valid_id(w.owner) || w.generation == 0 ||
+        !w.socket.starts_with("/") || w.socket.len() >= 108 { fail invalid_record() }
+    let parts = w.socket.split("/")
+    let dir = std.os.DirFd.open_dir_nofollow("/")?
+    errdefer dir.close_quiet()
+    for i in 1..parts.len() {
+        let name = parts[i]
+        if name.is_empty() || name == "." || name == ".." { fail invalid_record() }
+        if i + 1 < parts.len() {
+            let next = dir.open_dir_at_nofollow(name)?
+            let prev = std.mem.replace(mut dir, move next)
+            prev.close_quiet()
+        }
+    }
+    let st = dir.borrow().fstat()?
+    if std.sys.stat_mode(st) != 0o40700 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail invalid_record()
+    }
+    move dir
+}
+
+priv fn leaf(w: link.Worker) -> str {
+    let parts = w.socket.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn read_small(fd: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(2048)
+    let pos: u64 = 0
+    while pos < buf.len() {
+        let n = std.os.read(fd, mut buf.slice_mut(pos, 2048))?
+        if n == 0 {
+            buf.truncate(pos)
+            return buf.to_str() ?? fail invalid_record()
+        }
+        pos += n
+    }
+    fail invalid_record()
+}
+
+priv fn valid_hex(text: str, length: u64) -> bool {
+    if text.len() != length { return false }
+    for ch in text.chars() {
+        if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') { return false }
+    }
+    true
+}
+
+priv fn valid_boot(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in [8u64, 13, 18, 23] { if s.byte(i) != 45 { return false } }
+    valid_hex(s.replace("-", ""), 32)
+}
+
+priv fn boot_id() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open("/proc/sys/kernel/random/boot_id", std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move fd)
+    let data = read_small(fd)?
+    let boot = data.trim()
+    if !valid_boot(boot) || data != "$boot\n" { fail invalid_record() }
+    move boot
+}
+
+priv fn private_file(mode: u16, links: u64, owner: u32) -> bool {
+    mode == 0o100600 && links == 1 && std.os.current_euid() == .Some(owner)
+}
+
+priv fn check_file(fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let st = fd.fstat()?
+    if !private_file(std.sys.stat_mode(st), std.sys.stat_nlink(st), std.sys.stat_uid(st)) { fail invalid_record() }
+}
+
+test "receipts must be private single-link regular files owned by this account" {
+    let owner = std.os.current_euid() ?? 0
+    assert private_file(0o100600, 1, owner)
+    assert !private_file(0o100600, 1, owner ^ 1)
+    assert !private_file(0o100600, 2, owner)
+    assert !private_file(0o100640, 1, owner)
+    assert !private_file(0o120600, 1, owner)
+}
+
+priv fn read_record(dir: std.os.DirFd, name: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move fd)
+    check_file(fd)?
+    read_small(fd)?
+}
+
+priv fn absent(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    if (try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)) is .Err(std.os.Errno { code }) {
+        return code == std.os.ENOENT
+    }
+    false
+}
+
+priv fn publish(dir: std.os.DirFd, name: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let temp = "$name.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = dir.open_at_bytes(temp, flags, 0o600)?
+    defer std.os.close_quiet(move fd)
+    check_file(fd)?
+    std.os.write_all(fd, text)?
+    std.os.sync(fd)?
+    if !absent(dir, name) { fail invalid_record() }
+    dir.rename_at_bytes(temp, dir, name)?
+    dir.sync()?
+}
+
+// CRC catches damage to the boot ID; it is not an authenticator. The owner
+// of this account can alter these records and already controls its shells.
+priv fn launch_text(w: link.Worker, boot: str, nonce: str) -> str {
+    let path = std.enc.hex_str(w.socket)
+    let body = "$boot\n$nonce\nshh-terminal-v1\n${w.id}\n${w.owner}\n${w.generation}\n${w.kind}\n$path\n"
+    "$body${std.hash.crc32(body)}\n"
+}
+
+priv fn launch(dir: std.os.DirFd, w: link.Worker) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let text = read_record(dir, "${leaf(w)}.launch")?
+    let fields = text.split("\n")
+    if fields.len() < 3 || !valid_boot(fields[0]) || !valid_hex(fields[1], 32) ||
+        text != launch_text(w, fields[0], fields[1]) { fail invalid_record() }
+    move text
+}
+
+priv fn reserve(w: link.Worker) -> str needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let dir = record_dir(w)?
+    defer dir.close_quiet()
+    let base = leaf(w)
+    if !absent(dir, base) || !absent(dir, "$base.stopped") || !absent(dir, "$base.stopped.tmp") {
+        fail invalid_record()
+    }
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let text = launch_text(w, boot_id()?, nonce)
+    publish(dir, "$base.launch", text)?
+    move text
+}
+
+priv fn commit_stop(w: link.Worker, expected: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = record_dir(w)?
+    defer dir.close_quiet()
+    if launch(dir, w)? != expected { fail invalid_record() }
+    publish(dir, "${leaf(w)}.stopped", "stopped\n$expected")?
+}
+
+priv fn confirmed(dir: std.os.DirFd, w: link.Worker) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let text = launch(dir, w)?
+    // Boot IDs can be virtualized or restored. Only the worker receipt counts.
+    if read_record(dir, "${leaf(w)}.stopped")? != "stopped\n$text" { return false }
+    // A concurrent reader may have observed rename before the writer's fsync.
+    dir.sync()?
+    true
+}
+
+pub fn stopped(worker: link.Worker) -> bool needs { std.os.Libc } {
+    let dir = record_dir(worker) catch { std.os.Errno { .. } => return false }
+    defer dir.close_quiet()
+    confirmed(dir, worker) ?? false
+}
+
+/// Only after the registration has been durably removed. Worker IDs are
+/// single-use; a crash here can leave evidence but cannot restart the job.
+pub fn forget(worker: link.Worker) needs { std.os.Libc } {
+    let dir = record_dir(worker) catch { std.os.Errno { .. } => return }
+    defer dir.close_quiet()
+    if !(confirmed(dir, worker) ?? false) { return }
+    let base = leaf(worker)
+    if !absent(dir, "$base.stopped") {
+        if (try dir.unlink_at("$base.stopped", 0)).is_err() || (try dir.sync()).is_err() { return }
+    }
+    if (try dir.unlink_at("$base.launch", 0)).is_err() { return }
+    if (try dir.sync()).is_err() { return }
+}
