@@ -1,0 +1,124 @@
+namespace link
+
+// The local bridge marks a clean FIN explicitly. Losing the socket, including
+// the worker dying partway through a transfer, must never look like success.
+priv const CHUNK: u64 = 65536
+
+pub linear struct Stream {
+    priv fd: std.os.Fd
+    priv header: std.bytes.Bytes
+    priv remaining: u64
+    priv eof: bool
+    priv pending: std.bytes.Bytes
+    priv offset: u64
+    priv finishing: bool
+    priv nonblocking: bool
+}
+
+priv fn stream(move fd: std.os.Fd) -> Stream {
+    Stream {
+        fd: move fd, header: std.bytes.Bytes.new(), remaining: 0, eof: false,
+        pending: std.bytes.Bytes.new(), offset: 0, finishing: false, nonblocking: false,
+    }
+}
+
+/// A connected pair for local tests. Neither end authenticates a user.
+pub fn pair() -> (Stream, Stream) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    (stream(move a), stream(move b))
+}
+
+/// Release the stream. Closing without finish resets the writing side.
+pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
+    let Stream { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Stream.reset(move s: Stream) needs { std.sys.Net } {
+    s.close()
+}
+
+/// For readiness polling only. Do not read, write or close this descriptor.
+pub fn Stream.borrow(s: view Stream) -> std.os.BorrowedFd from { s } {
+    s.fd.borrow()
+}
+
+pub fn Stream.set_nonblocking(mut s: Stream, on: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(s.fd, on)?
+    s.nonblocking = on
+}
+
+/// Append up to max_bytes. Zero means clean FIN; reset or truncation fails.
+pub fn Stream.read(mut s: Stream, mut into: std.bytes.Bytes, max_bytes: u64) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if max_bytes == 0 { fail std.sys.io(.Invalid, "read size") }
+    if s.eof { return 0 }
+    if s.remaining == 0 {
+        while s.header.len() < 4 {
+            let need = 4 - s.header.len()
+            if std.sys.Net.recv_upto(s.fd, mut s.header, need)? == 0 {
+                fail std.sys.io(.UnexpectedEof, "stream reset")
+            }
+        }
+        let length = std.bytes.load_u32_be(s.header.view_of(), 0).to_u64()
+        if length > CHUNK { fail std.sys.io(.Invalid, "chunk size") }
+        s.header.clear()
+        if length == 0 {
+            s.eof = true
+            return 0
+        }
+        s.remaining = length
+    }
+    let n = std.sys.Net.recv_upto(s.fd, mut into, std.num.min(max_bytes, s.remaining))?
+    if n == 0 { fail std.sys.io(.UnexpectedEof, "truncated chunk") }
+    s.remaining -= n
+    n
+}
+
+pub fn Stream.pending(s: Stream) -> bool { s.offset < s.pending.len() }
+
+/// Retry after WouldBlock until all buffered bytes have been handed off.
+pub fn Stream.flush(mut s: Stream) needs { std.sys.Net } fails { std.sys.IoError } {
+    while s.pending() {
+        let n = std.sys.Net.send_from(s.fd, s.pending, s.offset)?
+        if n == 0 { fail std.sys.io(.BrokenPipe, "stream") }
+        s.offset += n
+    }
+    s.offset = 0
+    s.pending.clear()
+}
+
+/// Accept at most one chunk. WouldBlock accepts nothing from this call.
+pub fn Stream.write(mut s: Stream, data: [u8]) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    if s.finishing { fail std.sys.io(.BrokenPipe, "finished stream") }
+    s.flush()?
+    let n = std.num.min(CHUNK, data.len())
+    if n == 0 { return 0 }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(n.to_u32())
+    let sent = std.sys.Net.send_vectored2(s.fd, head.view_of(), data[0..n])?
+    if sent == 0 { fail std.sys.io(.BrokenPipe, "stream") }
+    if sent < n + 4 {
+        if sent < 4 { s.pending.push_bytes(head.view_of()[sent..4]) }
+        s.pending.push_bytes(data[std.num.max(sent, 4) - 4..n])
+    }
+    n
+}
+
+/// Write all bytes in blocking mode.
+pub fn Stream.send(mut s: Stream, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if s.nonblocking { fail std.sys.io(.Invalid, "send on nonblocking stream") }
+    let at: u64 = 0
+    while at < data.len() { at += s.write(data[at..])? }
+    s.flush()?
+}
+
+/// Finish only our writing half. Retry on WouldBlock.
+pub fn Stream.finish(mut s: Stream) needs { std.sys.Net } fails { std.sys.IoError } {
+    if !s.finishing {
+        s.flush()?
+        s.pending.push_u32_be(0)
+        s.finishing = true
+    }
+    s.flush()?
+}

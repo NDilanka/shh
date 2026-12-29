@@ -1,0 +1,6 @@
+Package {
+    name: "link"
+    version: "0.1.0"
+    caps: [.Net]
+    deps: [Dep { name: "cbor", source: .Blood }]
+}
