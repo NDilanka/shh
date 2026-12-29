@@ -1,0 +1,49 @@
+namespace files
+
+priv layer Fixture(): Grant {
+    fn root(_principal: link.Principal, _writing: bool) -> str fails { Error } { "." }
+    fn check() fails { Error } {}
+}
+
+test "wrong direction and unsafe roots are refused before accepting" {
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture } {
+        let p = link.Principal { device: "test", generation: 1, rights: ["file.read"] }
+        for params in [bytes(b"\x01\x01work"), bytes(b"\x01\x02../out"), bytes(b"\x01\x02/abs"), bytes(b"\x02\x02path"), bytes(b"\x01\x03bad")] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            client.open("file", params)?
+            let request = host.request(p)?
+            let result: Option<()> = try serve(mut host, request, .None)
+            assert result.is_none()
+            assert client.reply()? is .Refuse
+        }
+    }
+}
+
+test "malformed payload names are never handed to a directory syscall" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        for name in [bytes(b".."), bytes(b"."), bytes(b"/path"), bytes(b"a/b"), bytes(b"\x00"), bytes(b"")] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            let record = std.bytes.Bytes.new()
+            record.push_u16_le(name.len().to_u16())
+            record.resize(38, 0)
+            record.push_bytes(name)
+            client.send(record)?
+            client.finish()?
+            let limits = Limits {}
+            let result: Option<Entry> = try header(mut host, mut limits, 0)
+            assert result.is_none()
+        }
+    }
+}
+
+test "reject size overflow, too many files and excessive nesting" {
+    let limits = Limits {}
+    assert (try charge(mut limits, std.u64.MAX, 0)).is_err()
+    assert (try charge(mut limits, 1, 65)).is_err()
+    limits.count = 1000000
+    assert (try charge(mut limits, 0, 0)).is_err()
+}

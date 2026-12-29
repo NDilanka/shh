@@ -1,0 +1,142 @@
+namespace files
+
+priv fn describe(name: [u8], st: std.sys.CStat) -> Entry fails { Error } {
+    let count = kind(st)?
+    let size = if count == DIRECTORY { 0 } else { std.sys.stat_size(st).to_u64() }
+    let times = std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) }
+    Entry { name: bytes(name), size, mode: std.sys.stat_mode(st).to_u32() & 0o777, times }
+}
+
+priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.sys.CStat, mut limits: Limits, depth: u64)
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    Grant.check()?
+    let tag = kind(st)?
+    if tag == REGULAR {
+        send_file(mut s, parent, e, st)?
+        return
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_byte(tag)
+    encode(mut head, e)
+    if tag == LINK {
+        let target = read_link(parent, e.name)?
+        if target.len() != e.size { fail .Changed }
+        head.push_bytes(target)
+        verify(parent, e.name, st)?
+        s.send(head)?
+        return
+    }
+    let dir = parent.open_dir_at_nofollow_bytes(e.name)?
+    defer dir.close_quiet()
+    if !same(dir.borrow().fstat()?, st) { fail .Changed }
+    s.send(head)?
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let batch: Vec<SmallFile> = []
+    loop {
+        let .Some(child) = cursor.next(dir, mut buf, 32768)? else { break }
+        let name = buf.view_of()[child.name_off..child.name_off + child.name_len]
+        leaf(name)?
+        let before = info(dir, name)?
+        let entry = describe(name, before)?
+        charge(mut limits, entry.size, depth + 1)?
+        if kind(before)? == REGULAR && entry.size <= SMALL {
+            let file = open_regular(dir, name, before)?
+            defer std.os.close_quiet(move file)
+            let data = read_block(file, 0, entry.size)?
+            batch.push(SmallFile { entry, before, data })
+            if batch.len() == GROUP { send_batch(mut s, dir, mut batch)? }
+        } else {
+            send_batch(mut s, dir, mut batch)?
+            send_entry(mut s, dir, entry, before, mut limits, depth + 1)?
+        }
+    }
+    send_batch(mut s, dir, mut batch)?
+    verify(parent, e.name, st)?
+    s.send([COMMIT])?
+}
+
+priv fn send_tree(mut s: link.Stream, dir: std.os.DirFd, name: [u8])
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    leaf(name)?
+    let st = info(dir, name)?
+    let entry = describe(name, st)?
+    let limits = Limits {}
+    charge(mut limits, entry.size, 0)?
+    send_entry(mut s, dir, entry, st, mut limits, 0)?
+    s.finish()?
+    expect(mut s, DONE)?
+    expect_end(mut s)?
+}
+
+priv fn receive_entry(mut s: link.Stream, tag: u8, parent: std.os.DirFd, name: [u8], e: Entry, mut limits: Limits, depth: u64)
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    Grant.check()?
+    leaf(name)?
+    if tag == REGULAR {
+        receive_file(mut s, parent, name, e)?
+        return
+    }
+    if tag == LINK {
+        if e.size == 0 || e.size >= 4096 { fail .Limit }
+        let target = take(mut s, e.size)?
+        Grant.check()?
+        write_link(parent, name, target, e.times)?
+        parent.sync()?
+        return
+    }
+    if tag != DIRECTORY || e.size != 0 { fail .Invalid }
+    let found = existing(parent, name)?
+    if found is .Some(before) {
+        if kind(before)? != DIRECTORY { fail .Unsafe }
+    } else {
+        parent.mkdir_at_bytes(name, 0o700)?
+    }
+    let dir = parent.open_dir_at_nofollow_bytes(name)?
+    defer dir.close_quiet()
+    lock(dir.raw_fd())?
+    loop {
+        let next = byte(mut s)?
+        if next == COMMIT { break }
+        Grant.check()?
+        if next == BATCH {
+            receive_batch(mut s, dir, mut limits, depth + 1)?
+        } else {
+            let child = header(mut s, mut limits, depth + 1)?
+            receive_entry(mut s, next, dir, child.name, child, mut limits, depth + 1)?
+        }
+    }
+    verify(parent, name, dir.borrow().fstat()?)?
+    Grant.check()?
+    std.os.fchmod(dir.raw_fd(), e.mode)?
+    std.os.futimens(dir.raw_fd(), e.times)?
+    dir.sync()?
+    parent.sync()?
+}
+
+priv fn expect_end(mut s: link.Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let extra = std.bytes.Bytes.new()
+    if s.read(mut extra, 1)? != 0 { fail .Invalid }
+}
+
+priv fn receive_tree(mut s: link.Stream, parent: std.os.DirFd, name: [u8])
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let limits = Limits {}
+    let tag = byte(mut s)?
+    let e = header(mut s, mut limits, 0)?
+    let dest = existing(parent, name)?
+    if dest is .Some(st) && kind(st)? == DIRECTORY && (tag != DIRECTORY || std.bytes.eq(name, b".")) {
+        let dir = parent.open_dir_at_nofollow_bytes(name)?
+        defer dir.close_quiet()
+        receive_entry(mut s, tag, dir, e.name, e, mut limits, 0)?
+    } else {
+        receive_entry(mut s, tag, parent, name, e, mut limits, 0)?
+    }
+    expect_end(mut s)?
+    s.send([DONE])?
+    s.finish()?
+}

@@ -1,0 +1,94 @@
+namespace files
+
+priv struct SmallFile {
+    priv entry: Entry,
+    priv before: std.sys.CStat,
+    priv data: std.bytes.Bytes,
+}
+
+priv fn send_batch(mut s: link.Stream, dir: std.os.DirFd, mut batch: Vec<SmallFile>)
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError }
+{
+    if batch.is_empty() { return }
+    Grant.check()?
+    let head = std.bytes.Bytes.new()
+    head.push_byte(BATCH)
+    head.push_u16_le(batch.len().to_u16())
+    for item in batch {
+        encode(mut head, item.entry)
+        head.push_bytes(digest(item.data)?)
+    }
+    s.send(head)?
+    let need = take(mut s, batch.len())?
+    for i in 0..batch.len() {
+        if need.byte(i) > 1 { fail .Invalid }
+        if need.byte(i) == 1 { s.send(batch[i].data)? }
+    }
+    expect(mut s, DONE)?
+    for item in batch { verify(dir, item.entry.name, item.before)? }
+    s.send([COMMIT])?
+    batch.clear()
+}
+
+priv struct Incoming {
+    priv entry: Entry,
+    priv sum: std.bytes.Bytes,
+    priv old: Option<std.sys.CStat>,
+    priv data: std.bytes.Bytes,
+}
+
+priv fn unchanged(dir: std.os.DirFd, e: Entry, old: Option<std.sys.CStat>, hash: [u8]) -> bool
+    needs { std.os.Libc, Native } fails { Error, std.os.Errno }
+{
+    let .Some(st) = old else { return false }
+    if kind(st)? != REGULAR { fail .Unsafe }
+    let time = std.sys.stat_mtime(st)
+    if std.sys.stat_size(st).to_u64() != e.size || time.sec != e.times.modified.sec
+        || time.nsec != e.times.modified.nsec || std.sys.stat_mode(st).to_u32() & 0o777 != e.mode {
+        return false
+    }
+    let file = open_regular(dir, e.name, st)?
+    defer std.os.close_quiet(move file)
+    matches(file, 0, e.size, hash)?
+}
+
+priv fn receive_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64)
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let count = std.bytes.load_u16_le(take(mut s, 2)?, 0).to_u64()
+    if count == 0 || count > GROUP { fail .Limit }
+    let batch: Vec<Incoming> = []
+    let need = std.bytes.Bytes.new()
+    for _ in 0..count {
+        let entry = header(mut s, mut limits, depth)?
+        if entry.size > SMALL { fail .Limit }
+        let sum = take(mut s, 32)?
+        let old = existing(dir, entry.name)?
+        need.push_byte(if unchanged(dir, entry, old, sum)? { 0 } else { 1 })
+        batch.push(Incoming { entry, sum, old, data: std.bytes.Bytes.new() })
+    }
+    s.send(need)?
+    for i in 0..count {
+        if need.byte(i) == 1 {
+            let data = take(mut s, batch[i].entry.size)?
+            if !std.bytes.eq(digest(data)?, batch[i].sum) { fail .Mismatch }
+            batch[i].data = move data
+        }
+    }
+    s.send([DONE])?
+    expect(mut s, COMMIT)?
+    for i in 0..count {
+        let item = batch[i]
+        let name = item.entry.name.view_of()
+        if need.byte(i) == 0 {
+            if item.old is .Some(before) { verify(dir, name, before)? }
+        } else {
+            let part = stage_name(name)?
+            let file = stage(dir, name, part, item.sum)?
+            defer std.os.close_quiet(move file)
+            store(file, 0, item.data, item.sum)?
+            finish(dir, name, part, file, item.entry, item.old)?
+        }
+    }
+    dir.sync()?
+}

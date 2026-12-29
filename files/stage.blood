@@ -1,0 +1,80 @@
+namespace files
+
+/// Supplied by the connection, bound to the granted root, direction and generation.
+pub service Grant {
+    fn root(principal: link.Principal, writing: bool) -> str fails { Error }
+    fn check() fails { Error }
+}
+
+priv fn stage_name(name: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let path = ".shh-part-"
+    std.enc.push_hex(mut path, digest(name)?, 32)
+    bytes(path)
+}
+
+priv fn lock(fd: i32) needs { std.os.Libc } fails { Error } {
+    let _ = std.os.Libc.flock(fd, 6) catch { std.os.Errno { .. } => fail Error.Busy }
+}
+
+priv fn stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8]) -> std.os.Fd
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    Grant.check()?
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let found = existing(dir, part)?
+    let file = if found is .Some(st) {
+        if kind(st)? != REGULAR || std.sys.stat_nlink(st) != 1 || std.sys.stat_uid(st) != Native.owner() {
+            fail Error.Unsafe
+        }
+        dir.open_at_bytes(part, flags, 0)?
+    } else {
+        dir.open_at_bytes(part, flags | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+    }
+    errdefer std.os.close_quiet(move file)
+    let fd = file.borrow().raw_fd()
+    lock(fd)?
+    let opened = file.fstat()?
+    if found is .Some(st) {
+        if !same(st, opened) { fail .Busy }
+        let marker = buffer(32)
+        let n = Native.marker(fd, c"user.shh.partial", mut marker.slice_mut(0, 32))?
+        if n != 32 || !std.bytes.eq(marker, version) { fail .Changed }
+    } else {
+        let _ = Native.mark(fd, c"user.shh.partial", version, 1)?
+    }
+    if std.bytes.eq(name, part) { fail .Unsafe }
+    move file
+}
+
+priv fn finish(dir: std.os.DirFd, name: [u8], part: [u8], file: std.os.Fd, entry: Entry, old: Option<std.sys.CStat>)
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    let fd = file.borrow().raw_fd()
+    let st = file.fstat()?
+    if std.sys.stat_size(st).to_u64() != entry.size || std.sys.stat_nlink(st) != 1 { fail .Mismatch }
+    if old is .Some(before) {
+        verify(dir, name, before)?
+    } else if existing(dir, name)? is .Some { fail .Busy }
+    Grant.check()?
+    // Never leave a published file eligible for reopening as a partial.
+    let _ = Native.clear(fd, c"user.shh.partial")?
+    std.os.fchmod(fd, entry.mode)?
+    std.os.futimens(fd, entry.times)?
+    let _ = std.os.Libc.fsync(fd)?
+    verify(dir, part, file.fstat()?)?
+    Grant.check()?
+    dir.rename_at_bytes(part, dir, name)?
+}
+
+priv fn store(file: std.os.Fd, at: u64, data: [u8], expected: [u8])
+    needs { std.os.Libc, Native } fails { Error, std.os.Errno }
+{
+    if !std.bytes.eq(digest(data)?, expected) { fail .Mismatch }
+    let wrote: u64 = 0
+    while wrote < data.len() {
+        let count = file.pwrite(data[wrote..data.len()], at + wrote)?
+        if count == 0 { fail .Mismatch }
+        wrote += count
+    }
+    if !std.bytes.eq(digest(read_block(file, at, data.len())?)?, expected) { fail .Mismatch }
+}
