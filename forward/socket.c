@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -8,13 +9,21 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "forward counters must be lock-free");
 
 int shh_forward_add(unsigned pool, int delta) {
-    static atomic_int counters[3];
+    static atomic_int counters[36];
+    if (pool >= sizeof(counters) / sizeof(counters[0])) return INT_MAX;
     return atomic_fetch_add_explicit(&counters[pool], delta, memory_order_relaxed);
+}
+
+uint64_t shh_forward_now(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
 }
 
 static bool private_directory(const char *path) {

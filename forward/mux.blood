@@ -21,7 +21,8 @@ pub struct Slot {
     priv offset: u64 = 0
     priv handshake: Vec<u8>
     priv step: u64 = 0
-    priv window: u64 = WINDOW
+    priv window: u64 = 1
+    priv bonus: Credit = Credit {}
     priv peer_window: u64 = 0
     priv credit: u64 = 0
     priv acknowledge: u64 = 0
@@ -85,17 +86,7 @@ pub fn Slot.receive(mut s: Slot, listening: bool, route: Route, ports: Vec<u16>,
         return
     }
     if !(s.phase is .Copying | .Success) { fail .Protocol }
-    if tag == CREDIT && body.is_empty() && s.credit < s.peer_window {
-        s.credit += 1
-        return
-    }
-    // An explicit grant expands the peer window; an empty CREDIT returns one
-    // previously used block. Never infer extra credit from payload delivery.
-    if tag == CREDIT && body.len() == 1 && body[0] != 0 && s.peer_window + body[0].to_u64() <= 255 {
-        s.peer_window += body[0].to_u64()
-        s.credit += body[0].to_u64()
-        return
-    }
+    if tag == CREDIT { s.credit_message(body)?; return }
     if s.got_fin { fail .Protocol }
     if tag == DATA && !body.is_empty() && s.blocks.len() + s.acknowledge < s.window {
         s.blocks.push(body.to_vec())
@@ -127,6 +118,7 @@ pub fn Slot.write(mut s: Slot) needs { Posix } {
     }
     s.offset += n.to_u64()
     if s.offset == s.blocks[0].len() {
+        if s.offset >= 16384 && s.bonus.drained < s.window { s.bonus.drained += 1 }
         if (try s.blocks.remove(0)).is_err() { s.end(); return }
         s.offset = 0
         s.acknowledge += 1
@@ -150,10 +142,17 @@ pub fn Slot.set_peer_window(mut s: Slot, window: u8) fails { Error } {
     if window == 0 || window.to_u64() > WINDOW { fail .Protocol }
     s.peer_window = window.to_u64()
     s.credit = s.peer_window
+    s.bonus.floor = s.peer_window
+    // Fixed-window clients always announce eight. An adaptive client
+    // announces two and waits for the host's CREDIT hello before extending.
+    if window == 2 {
+        s.bonus.enabled = true
+        s.bonus.request = true
+    }
 }
 
 // Reuse a slot only after both ordered CLOSEs, even after a refused connect.
-pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { Posix } {
+pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event, now: u64) needs { Posix } {
     frame.bytes[HEADER] = id.to_u8()
     if s.phase is .Opening {
         frame.header(OPEN, 4)
@@ -170,10 +169,8 @@ pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { P
         s.sent_close = true
         if s.got_close { s.end() }
     } else if s.phase is .Copying {
-        if s.acknowledge > 0 {
-            frame.header(CREDIT, 1)
-            s.acknowledge -= 1
-        } else if s.credit > 0 && !s.sent_fin && event.readable() {
+        if s.credit_frame(mut frame, now) { return }
+        if s.credit > 0 && !s.sent_fin && event.readable() {
             let n = Posix.read(s.fd, mut frame.bytes.items.slice_mut(PREFIX, HEADER + BLOCK)) catch {
                 std.os.Errno { code } => {
                     if !again(code) { s.end() }
@@ -187,6 +184,8 @@ pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { P
             } else {
                 frame.header(DATA, 1 + n.to_u64())
                 s.credit -= 1
+                s.bonus.expiry = std.u64.saturating_add(now, IDLE_NS)
+                if s.bonus.enabled && s.credit == 0 && n >= 16384 && s.peer_window < CEILING { s.bonus.request = true }
             }
         }
     }
@@ -203,6 +202,7 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
     let slots = Vec.filled<Slot>(SLOTS, Slot.empty())
     defer {
         for i in 0..SLOTS {
+            slots[i].return_bonus()
             if slots[i].fd >= 0 {
                 Posix.abort(slots[i].fd)
                 close_fd(mut slots[i].fd)
@@ -215,17 +215,24 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
         let free = SLOTS
         let sending = outgoing.pending() || stream.pending()
         let control = false
+        let timeout: i32 = -1
+        let start = Posix.now()
         for i in 0..SLOTS {
             let s = slots[i]
             if s.phase is .Free { free = i }
             if s.phase is .Opening | .Accept || (s.phase is .Closing && !s.sent_close)
-                || (s.phase is .Copying && s.acknowledge > 0) { control = true }
+                || (s.phase is .Copying && s.credit_control()) { control = true }
+            if !sending && s.credit_due() is .Some(deadline) {
+                let delay = if deadline <= start { 0 } else { ((deadline - start + 999999) / 1000000).to_i32() }
+                if timeout < 0 || delay < timeout { timeout = delay }
+            }
             events[i] = s.events(!sending)
         }
         events[SLOTS] = watch(listener, free < SLOTS, false)
         events[SLOTS + 1] = watch(fd, true, sending)
         events[SLOTS + 2] = watch(cancel, true, false)
-        wait(mut events.items.slice_mut(0, SLOTS + 3), if !sending && control { 0 } else { -1 })?
+        wait(mut events.items.slice_mut(0, SLOTS + 3), if !sending && control { 0 } else { timeout })?
+        let now = Posix.now()
         if events[SLOTS + 2].readable() {
             end_stream(mut stream, mut incoming)?
             return
@@ -235,6 +242,7 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
             let data = incoming.data.view_of()
             if data.len() < PREFIX { fail .Protocol }
             let id = data[HEADER].to_u64()
+            if slots[id].phase is .Free { slots[id].window = 2 }
             slots[id].receive(listener >= 0, route, ports, data[0], data[PREFIX..])?
             incoming.clear()
         }
@@ -251,16 +259,18 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
             }
             slots[free] = Slot {
                 fd: client, phase: if route.dynamic { .Hello } else { .Opening },
-                port: route.destination.port, handshake: [],
+                port: route.destination.port, handshake: [], window: 2,
             }
         }
         let first = next
+        let free_bonus = spare(slots)
         for index in 0..SLOTS {
             let i = (first + index) % SLOTS
             if slots[i].phase is .Free { continue }
             slots[i].progress(events[i])
+            slots[i].adjust(now, mut free_bonus)
             if !outgoing.pending() && !stream.pending() {
-                slots[i].emit(mut outgoing, i, events[i])
+                slots[i].emit(mut outgoing, i, events[i], now)
                 if outgoing.pending() { next = (i + 1) % SLOTS }
             }
         }

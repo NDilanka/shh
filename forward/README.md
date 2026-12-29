@@ -248,8 +248,12 @@ Retry failed path cleanup separately; do not report removal prematurely.
 One step performs one immediate poll, at most one incoming frame, outgoing
 frame and accept, and a bounded round-robin pass over 256 slots. The Linux
 process pool for HostPorts limits registrations to 64 and connections to
-1,024. Each connected flow has independent credit. Reserve one receive
-block per flow plus seven extra for up to 128 flows; allocation is on demand.
+1,024. Each connected flow starts with one dedicated receive block. Keep
+four extra per registration independent of the shared pool, even when other
+devices stall. Share at most 640 further blocks. Each device's bucket can
+hold at most 320 across all its registrations. A bucket collision shares
+that quota conservatively but cannot take anyone's reserved credits. Allocate
+only when used.
 No more than 1,920 × 32,767 payload bytes (under 60 MiB) queued for targets,
 excluding per-listener frames, allocator overhead, kernel and transport buffers.
 At capacity additional OPENs wait for a reservation before `Want`; existing
@@ -261,9 +265,19 @@ big-endian u16 port, byte path length and path. A reverse listener replies
 with its actual u16 port after acceptance. Payload records use the same header
 as commands; byte one of the body identifies one of 256 sockets. Tags 10–15
 are OPEN (u16 target port, u8 receive window), READY (u8 receive window),
-DATA, CREDIT, FIN and CLOSE. OPEN and READY grant 1–8 blocks. An empty CREDIT
-returns one drained block. A nonzero byte grants that many *additional*
-blocks, up to 255 total. CLOSE must cross both ways before slot reuse.
+DATA, CREDIT, FIN and CLOSE. OPEN and READY start with a small fixed window.
+The client advertises two as an adaptive capability; the host sends an
+a zero demand control in reply. A fixed v2 peer never sends that control, so
+mixed builds keep the independent initial windows, with no adaptive messages.
+An empty CREDIT returns one drained block. A nonzero byte grants that many *additional*
+blocks, up to 255 total. A two-byte CREDIT `(0,0)` reports exhaustion of a
+bulk sender's entire window. Grow only after the target drains a full window
+of blocks of at least 16 KiB, up to 128 blocks, limited by available budget.
+After a second without sending DATA, return unused credits as `(0,count)`.
+The original credit remains reserved, and ordered return cannot revoke bytes
+in flight. Keep memory for undelivered bytes until drained or disconnected.
+No v1 fallback.
+CLOSE must cross both ways before slot reuse.
 FIN closes only one writing half after all queued data reaches the socket.
 
 ## Jump API
