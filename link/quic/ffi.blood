@@ -242,6 +242,8 @@ pub shareable extern service Native {
 
     priv fn conn_key_update(conn: std.ffi.MutPtr<u8>, now_ns: u64) -> i32 = "blood_quic_conn_key_update"
 
+    priv fn migrate(conn: std.ffi.MutPtr<u8>, mut local: RawAddr, now_ns: u64) -> i32 = "blood_quic_migrate"
+
     priv fn conn_scids(
         conn: std.ffi.MutPtr<u8>,
         @ptr mut out: [u8],

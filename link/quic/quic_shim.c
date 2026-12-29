@@ -2461,6 +2461,21 @@ int32_t blood_quic_conn_remote_addr(void *ptr, bq_addr *out) {
     return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
 }
 
+int32_t blood_quic_migrate(void *ptr, const bq_addr *local, uint64_t now_ns) {
+    bq_conn *c = ptr;
+    struct sockaddr_storage addr;
+    socklen_t len = 0;
+    if (!c || !c->conn || !local || bq_addr_to_sockaddr(local, &addr, &len) != 0)
+        return BQ_ERR_INVALID_ARG;
+    const ngtcp2_path *old = ngtcp2_conn_get_path2(c->conn);
+    ngtcp2_path_storage path;
+    ngtcp2_path_storage_init(&path, (const struct sockaddr *)&addr, len,
+                             old->remote.addr, old->remote.addrlen, NULL);
+    int rc = ngtcp2_conn_initiate_immediate_migration(c->conn, &path.path, now_ns);
+    if (rc == NGTCP2_ERR_CONN_ID_BLOCKED) return BQ_ERR_INVALID_STATE;
+    return bq_map_ngtcp2_err(rc);
+}
+
 int32_t blood_quic_conn_key_update(void *ptr, uint64_t now_ns) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->conn) return BQ_ERR_INVALID_ARG;
@@ -2932,6 +2947,10 @@ int32_t blood_quic_udp_send_batch(
     }
     int n = sendmmsg(fd, hdrs, (unsigned int)count, MSG_DONTWAIT);
     if (n < 0) {
+        /* A bound interface can disappear between route checks. QUIC owns
+           retransmission; a temporary missing route is not stream failure. */
+        if (errno == ENETUNREACH || errno == EHOSTUNREACH ||
+            errno == EADDRNOTAVAIL || errno == ENETDOWN) return BQ_OK;
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
             return BQ_OK;
         }

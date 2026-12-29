@@ -120,6 +120,7 @@ pub linear struct Client {
     priv conn: Connection,
     priv local: std.sys.SocketAddr,
     priv remote: std.sys.SocketAddr,
+    priv next_interface_check: u64 = 0,
     priv is_native: bool,
     priv is_connected: bool,
     priv fast_rx: bool,
@@ -465,10 +466,65 @@ priv fn Client.drain_rx_now(mut c: Client, rx_now: u64) -> u64 needs { Native, s
     drained
 }
 
+priv fn replacement_address(ip: std.sys.Ipv4Addr) -> bool {
+    let b = ip.octets()
+    b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
+        (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+}
+
+/// Change the local path on the existing authenticated connection. The old
+/// interface can already be gone, so ngtcp2 validates after switching paths.
+pub fn Client.migrate(mut c: Client, address: std.sys.SocketAddr)
+    needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if address.ip() == std.sys.SocketAddr.unspecified(0).ip() ||
+        address.ip() == std.sys.SocketAddr.unspecified_v6(0).ip() || address.family() != c.remote.family() {
+        fail Error.InvalidArgument { detail: "invalid migration source" }
+    }
+    let sock = std.sys.bind_udp(address) catch { e => fail io_err(e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
+    tune_udp_socket(sock)
+    let port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
+    let local = address.with_port(port)
+    if c.is_connected {
+        std.sys.Net.connect_fd(sock, c.remote) catch { e => fail io_err(e) }
+    }
+    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
+    errdefer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+    let source = raw_addr_of(local)
+    let rc = Native.migrate(conn_raw_ptr(c.conn), mut source, std.sys.Clock.now())
+    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
+    let old_poller = std.mem.replace(mut c.poller, move poller)
+    close_poller_quiet(mut old_poller)
+    let old = std.mem.replace(mut c.sock, move sock)
+    std.sys.Net.close_quiet(move old)
+    c.local = local
+}
+
+priv fn Client.follow_address(mut c: Client) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let .V4 { ip, .. } = c.local else { return }
+    if ip.octets()[0] == 127 { return }
+    let now = std.sys.Clock.now()
+    if now < c.next_interface_check || !c.conn.is_handshake_completed() { return }
+    c.next_interface_check = now + 250_000_000
+    let addresses = std.sys.Net.local_addrs() ?? []
+    if addresses.contains(ip) { return }
+    // Do not guess which interface a multi-homed client wants to move to.
+    let candidates = addresses.filter { next => next.octets()[0] != 127 }
+    if candidates.len() == 1 && replacement_address(candidates[0]) {
+        c.migrate(std.sys.SocketAddr.v4(candidates[0], 0)) catch {
+            Error.InvalidState { .. } | Error.IoError { .. } => return,
+            e => fail e,
+        }
+    }
+}
+
 pub fn Client.drive_once(
     mut c: Client,
     timeout_ms: u64,
 ) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    c.follow_address()?
     c.flush()?
     let now = std.sys.Clock.now()
     if c.drain_rx_now(now)? == 0 {
