@@ -86,7 +86,7 @@ def main_snapshot(screen, seed=False):
     return chars[:], info.cursor.x, info.cursor.y, bool(cursor.visible)
 
 
-def inspect_and_resize(screen, alternate=False):
+def inspect_and_resize(screen, probe=None):
     output = handle(screen)
     info = Screen()
     assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(info))
@@ -98,7 +98,7 @@ def inspect_and_resize(screen, alternate=False):
     assert count.value == 1 and color.value & 7 == 4, (count.value, color.value)
     rect = info.viewport
     rect.bottom -= 2
-    if alternate:
+    if probe:
         # SetConsoleWindowInfo can succeed without resizing the alternate
         # buffer. Resize the disposable console's window by two cell heights.
         font = Font()
@@ -110,6 +110,10 @@ def inspect_and_resize(screen, alternate=False):
         width = bounds.right - bounds.left
         pixels = bounds.bottom - bounds.top - 2 * height
         assert user.SetWindowPos(window, None, 0, 0, width, pixels, 0x16), kernel.GetLastError()
+        # A window resize and the console's viewport update are asynchronous.
+        ack = probe.stderr.readline().strip()
+        assert user.GetWindowRect(window, ctypes.byref(bounds))
+        assert ack == b"resized", (probe.poll(), width, pixels, height, bounds.bottom - bounds.top)
     else:
         assert kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
@@ -136,7 +140,7 @@ def run(exe, mode, expected):
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
                 if alternate:
-                    inspect_and_resize(out, alternate=True)
+                    inspect_and_resize(out, proc)
                     keyboard(source, "\x03" if mode == "alt-cancel" else "a")
                 elif mode == "normal":
                     inspect_and_resize(out)

@@ -11,12 +11,17 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
         if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { b.close(); return 17 }
         let initial = c.size()
         std.sys.Stdio.eprintln("ready")
+        let resized = false
         let keys = std.bytes.Bytes.new()
         for _ in 0..240 {
             let ready = c.poll(a.borrow(), 5, 80)
             if ready < 0 { b.close(); return 20 }
             if ready & 4 != 0 { let _ = c.read(mut keys) }
-            if c.size() == initial - (2u64 << 16) && !keys.is_empty() { break }
+            if !resized && c.size() == initial - (2u64 << 16) {
+                resized = true
+                std.sys.Stdio.eprintln("resized")
+            }
+            if resized && !keys.is_empty() { break }
         }
         if c.size() != initial - (2u64 << 16) { b.close(); return 29 }
         if mode == "alt-cancel" {
