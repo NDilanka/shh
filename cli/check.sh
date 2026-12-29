@@ -8,6 +8,7 @@ blood check
 blood lint
 blood build remote.main -o build/shh
 blood build remote.service.main -o build/shhd
+blood build term.worker.main -o build/shh-term-worker
 blood build server.main -o build/shh-host
 blood build judge.main -o build/shh-judge
 blood build forward.local.main -o build/exec-local

@@ -1,6 +1,6 @@
 # `shh` and `shhd` on Linux
 
-**Experiment. Not reviewed for security. Do not use on real machines.** This is a command preview. Help, argument checks, local refusal messages and the result descriptor work. No device store, invitation reader or network handler is connected yet. All remote work fails closed. The separate [QUIC test](../link/handshake/README.md) is not a login.
+**Experiment. Not reviewed for security. Do not use on real machines.** The Linux command trial connects the [QUIC transport](../link/handshake/README.md), pairing, command execution and status. Use disposable accounts and data only. Remote commands control the account. This is not a Windows login client.
 
 ## Try the preview
 
@@ -16,9 +16,13 @@ bash cli/check.sh
 
 The last line returns 255: **mybox is not paired. Nothing ran.** Check the name or use `shh pair mybox` with a pairing build. `shh` never treats a typo as a network address, falls back to SSH, or changes any SSH files. Build outputs stay in `build/`. Do not replace an installed `shh`; if the name is taken, use the explicit path.
 
-## Command design, not available for login yet
+## Pair for commands
 
-Start `shhd --listen IP:PORT` as the ordinary account you want to use, in a disposable private network. On its trusted console, run `shhd invite --allow terminal,attach.read,attach.write`. Copy the whole invitation privately. On the other machine run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing name must not be silently replaced.
+Start `shhd --listen 127.0.0.1:0` as an ordinary account in a disposable environment. In another trusted console on the host run `shhd invite --allow exec`. Copy the whole invitation privately. On the client run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing name cannot be replaced. If pairing was interrupted, check `shhd devices` before requesting another invitation.
+
+The default client bind address is loopback. Inside a closed private network, specify the host's address in `--listen` and set `SHH_BIND` to the client's own private address. Neither end accepts a wildcard. Keep the same host port across restarts. The client stores aliases in `$HOME/.shh`, the server stores records in `$HOME/.shhd`. Both must be private (0700), below trusted directories. `shhd` takes a nonblocking exclusive OS lock on `shhd.lock` there before startup and holds it for its lifetime. Never delete or replace the lock file. A second start is refused before it can invalidate invitations.
+
+The terminal, copy and forwarding rows below are the intended command design, not wired in this build.
 
 | What you want | Command |
 |---|---|
@@ -41,7 +45,7 @@ shh --result-fd 3 --request "$id" mybox -- program arg 3>result.json
 shh status mybox "$id"
 ```
 
-Use a fresh 32-character lowercase hexadecimal request ID. If omitted, SHH generates it. Supply it yourself to query even after losing the client. `--result-fd` takes a separate, open, writable local descriptor numbered 3 or higher. Reserve it before connecting and close it on exec. Do not combine this descriptor with command output. The result is one JSON line; `status` prints the same format to stdout and never launches work. Only `connection` can be observed in this preview.
+Use a fresh 32-character lowercase hexadecimal request ID. If omitted, SHH generates it. Supply it yourself to query even after losing the client. `--result-fd` takes a separate, open, writable local descriptor numbered 3 or higher. SHH checks it before connecting and sets close-on-exec. Do not combine it with command output. The result is one JSON line; `status` prints the same format to stdout and never launches work. The descriptor example is for Linux, not Windows `cmd.exe`.
 
 | JSON fields after `id` | Meaning |
 |---|---|
@@ -55,4 +59,4 @@ SHH errors return 255 with a diagnostic on stderr, never fake program output. Af
 
 ## Private integration test
 
-`python3 cli/end_to_end.py --check-isolation` checks the harness only. `python3 cli/end_to_end.py` requires the completed binaries and currently stops at the unavailable host. Requires Linux, Python 3.12+, `ip`, `unshare`, `setpriv`, `bwrap`, `ldd` and unprivileged user namespaces. Run as a non-root user. The harness confines both programs to private filesystems and PID namespaces with no SSH tools, and joins two private network namespaces with a single virtual cable. It uses no existing accounts, keys or configuration. This is a builder check, not an independent score.
+`python3 cli/end_to_end.py --commands-only` checks the paired command workflow, including a refused second daemon start, one-use invitation, remote exit 255, read-only status, removal and access by a second device. `--check-isolation` checks the harness only. The default scenario requires the remaining features. Requires Linux, Python 3.12+, `ip`, `unshare`, `setpriv`, `bwrap`, `ldd` and unprivileged user namespaces. Run as a non-root user. The harness confines both programs to private filesystems and PID namespaces with no SSH tools, and joins two private network namespaces with a single virtual cable. It uses no existing accounts, keys or configuration. This is a builder check, not an independent score.

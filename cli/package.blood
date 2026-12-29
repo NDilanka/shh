@@ -2,12 +2,17 @@ Package {
     name: "remote"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["shh_result_reserve", "shh_result_write"]
+        symbols: ["umask", "shh_result_reserve", "shh_result_write"]
         windows: Link {
             c_sources: ["win_result.c"]
             c_flags: ["-std=c11", "-O2"]
         }
     }
-    caps: [.Env, .Net, .Stdio, .Process, .Random]
-    deps: [Dep { name: "link", caps: [.Net] }]
+    caps: [.Env, .Net, .Stdio, .Process, .Random, .Fs, .Clock, .Scheduler, .Tty]
+    deps: [
+        Dep { name: "link", caps: [.Net] },
+        Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true },
+        Dep { name: "quic", caps: [.Net, .Clock, .Fs], allow_ffi: true },
+        Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },
+    ]
 }
