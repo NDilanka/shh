@@ -51,16 +51,32 @@ pub fn authenticate(body: str) -> str
     if f[0] == "P1" {
         let until = std.num.parse_i64(std.sys.Fs.read_text("expires")?.trim()) ?? 0
         if std.sys.Clock.wall().ns / 1000000000 >= until { fail std.Malformed { at: 0 } }
-        let slot = if f[2] == std.sys.Fs.read_text("invite")? { "phone" }
-            else if f[2] == std.sys.Fs.read_text("second")? { "laptop" }
+        let invite = std.sys.Fs.read_text("invite")?
+        let second = std.sys.Fs.read_text("second")?
+        let slot = if f[2] == invite || f[2] == invite.split(".")[0] { "phone" }
+            else if f[2] == second || f[2] == second.split(".")[0] { "laptop" }
             else { fail std.Malformed { at: 0 } }
-        if std.sys.Fs.exists(slot)? && std.sys.Fs.read_text(slot)? != key { return "taken" }
+        if std.sys.Fs.exists(slot)? {
+            if std.sys.Fs.read_text(slot)? != key { return "taken" }
+            return text.clone()
+        }
         put(slot, key)?
+        if std.sys.Fs.exists("selected")? {
+            let hash = std.sys.Fs.read_text("selected")?
+            if f[2].ends_with(".$hash") { put("$slot-baseline", "$key.$hash")? }
+        }
         return text.clone()
     }
     let phone = if std.sys.Fs.exists("phone")? { std.sys.Fs.read_text("phone")? } else { "" }
     let laptop = if std.sys.Fs.exists("laptop")? { std.sys.Fs.read_text("laptop")? } else { "" }
     if key != phone && key != laptop { fail std.Malformed { at: 0 } }
+    if f[0] == "A1" && std.sys.Fs.exists("selected")? {
+        let hash = std.sys.Fs.read_text("selected")?
+        let allowed = "$key.$hash"
+        let pinned = (key == phone && (std.sys.Fs.read_text("phone-baseline") ?? "") == allowed)
+            || (key == laptop && (std.sys.Fs.read_text("laptop-baseline") ?? "") == allowed)
+        if !pinned { fail std.Malformed { at: 0 } }
+    }
     return text.clone()
 }
 
