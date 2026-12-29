@@ -1,7 +1,8 @@
 namespace remote.service
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, handshake.OpenSSL, quic.Native, forward.Posix, std.tasks.PoolTasks, remote.Mask } {
+    provide { std.sys.Host, std.os.Libc, handshake.OpenSSL, quic.Native, forward.Posix, term.Sys,
+        files.Native, std.tasks.PoolTasks, remote.Mask } {
         let _ = remote.Mask.umask(0o077)
         remote.daemon(std.os.args())
     }

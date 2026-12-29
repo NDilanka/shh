@@ -23,26 +23,45 @@ priv fn drop_lane(move lane: Lane) needs { std.sys.Net } {
     stream.close()
 }
 
-priv fn handle(move job: Job, root: str, shell: str)
-    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix }
-    fails { std.sys.IoError, forward.Error, handshake.Error, std.os.Errno } {
+priv layer Files(root_path: str, who: link.Principal): files.Grant needs { std.os.Libc } {
+    fn root(p: link.Principal, writing: bool) -> str fails { files.Error } {
+        if p.device != who.device || p.generation != who.generation { fail files.Error.Denied }
+        let device = handshake.current(root_path, who) catch { _ => fail files.Error.Denied }
+        if !device.principal().has(if writing { "file.write" } else { "file.read" }) { fail files.Error.Denied }
+        if writing { device.grant.write_root.clone() } else { device.grant.read_root.clone() }
+    }
+    fn check() fails { files.Error } {
+        let _ = handshake.current(root_path, who) catch { _ => fail files.Error.Denied }
+    }
+}
+
+priv fn handle(move job: Job, root: str, shell: str, limit: i32)
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, forward.Error, handshake.Error, std.os.Errno, files.Error } {
     let Job { stream, principal, .. } = move job
     defer stream.close()
     let request = stream.request(principal)?
-    let _ = handshake.current(root, principal)?
+    let device = handshake.current(root, principal)?
     if request.kind == "exec" {
-        forward.serve_request(mut stream, request, shell, "$root/commands")?
+        forward.serve_request_limited(mut stream, request, shell, "$root/commands", limit)?
+    } else if request.kind == "terminal" || request.kind == "attach" {
+        serve_terminal(root, mut stream, request)?
+    } else if request.kind == "file" {
+        provide { Files(root, principal) } { files.serve(mut stream, request, .None)? }
+    } else if request.kind == "forward-local" {
+        let route = forward.route("-L", device.grant.target)?
+        forward.serve_forward(mut stream, request, route, [], -1)?
     } else {
         stream.refuse(501, "handler not available")?
     }
 }
 
-priv fn worker(jobs: std.sync.Channel<Job>, completed: std.sync.Channel<u64>, root: str, shell: str)
-    needs { std.sys.Net, std.sys.Process, forward.Posix, std.os.Libc } {
+priv fn worker(jobs: std.sync.Channel<Job>, completed: std.sync.Channel<u64>, root: str, shell: str, limit: i32)
+    needs { std.sys.Net, std.sys.Process, forward.Posix, std.os.Libc, files.Native, term.Sys, std.sys.Fs, std.sys.Random } {
     loop {
         let job = jobs.recv() ?? return
         let peer = job.peer
-        handle(move job, root, shell) ?? ()
+        handle(move job, root, shell, limit) ?? ()
         let _ = completed.send(peer)
     }
 }
@@ -64,7 +83,7 @@ priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, jobs: std
 }
 
 priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshake.Peer>,
-    active: Map<u64, link.Principal>) needs { std.os.Libc, quic.Native, std.sys.Net, std.sys.Clock }
+    active: Map<u64, link.Principal>) needs { std.os.Libc, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Fs, term.Sys }
     fails { handshake.Error, std.os.Errno, quic.Error } {
     for device in handshake.devices(root)? {
         if !device.pending { continue }
@@ -80,13 +99,13 @@ priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshak
                 busy = true
             }
         }
-        if !busy { handshake.completed(root, removal)? }
+        if !busy && (stop_terminals(root, removal) ?? false) { handshake.completed(root, removal)? }
     }
 }
 
 priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server,
     jobs: std.sync.Channel<Job>, completed: std.sync.Channel<u64>)
-    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll }
+    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Fs, term.Sys }
     fails { handshake.Error, std.os.Errno, quic.Error } {
     let peers: Map<u64, handshake.Peer> = Map.new()
     let active: Map<u64, link.Principal> = Map.new()
@@ -168,15 +187,23 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server,
     }
 }
 
-priv fn listen(root: str, shell: str, ip: str, port: u16)
+priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
     needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock,
-        std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks, std.sys.Stdio }
+        std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks, std.sys.Stdio,
+        std.sys.Fs, std.sys.Random, files.Native, term.Sys }
     fails { handshake.Error, std.os.Errno, quic.Error } {
     let addr = std.sys.SocketAddr.parse_ip(ip, port) catch { _ => fail handshake.Error.Refused }
     let guard = lifetime_lock(root)?
     defer std.os.close_quiet(move guard)
     private_dir("$root/commands")?
+    private_dir("$root/sessions")?
     let machine = handshake.start(root, ip, port)?
+    for d in handshake.devices(root)? {
+        if !d.pending { continue }
+        let removal = link.Revocation { device: d.id.clone(), generation: d.generation }
+        if !(stop_terminals(root, removal) ?? false) { fail handshake.Error.Unknown }
+        handshake.completed(root, removal)?
+    }
     let config = quic.ServerConfig {
         cert_pem: handshake.pem(false, machine.der)?, key_pem: handshake.pem(true, machine.seed)?,
         alpn: ["shh/1"], transport: quic.TransportConfig { max_idle_timeout_ms: 180000, keep_alive_ms: 5000 },
@@ -191,10 +218,10 @@ priv fn listen(root: str, shell: str, ip: str, port: u16)
     defer completed.release()
     std.sys.Stdio.eprintln("shhd: listening on $ip:$bound")
     scope {
-        let a = fork { worker(jobs, completed, root, shell) }
-        let b = fork { worker(jobs, completed, root, shell) }
-        let c = fork { worker(jobs, completed, root, shell) }
-        let d = fork { worker(jobs, completed, root, shell) }
+        let a = fork { worker(jobs, completed, root, shell, limit) }
+        let b = fork { worker(jobs, completed, root, shell, limit) }
+        let c = fork { worker(jobs, completed, root, shell, limit) }
+        let d = fork { worker(jobs, completed, root, shell, limit) }
         defer { jobs.close(); completed.close(); a.join_ok(); b.join_ok(); c.join_ok(); d.join_ok() }
         serve(root, machine, mut server, jobs, completed)?
     }

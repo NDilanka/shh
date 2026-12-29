@@ -6,14 +6,15 @@ priv fn host_error(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn daemon(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, handshake.OpenSSL,
-    quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks } {
+    quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks,
+    std.sys.Fs, std.sys.Random, term.Sys, files.Native } {
     if args.len() == 1 && args[0] is "help" | "-h" | "--help" {
         let text = """
 shhd · Secure Human Handshake
 Experiment only. Private test networks only.
 
-  shhd --listen IP:PORT          Serve your account in the foreground
-  shhd invite --allow RIGHTS     Make one five-minute invitation
+  shhd --listen IP:PORT [--claim-limit N]   Serve in the foreground
+  shhd invite --allow RIGHTS [--root DIR] [--target PORT:127.0.0.1:PORT]
   shhd devices                   Show device IDs and rights
   shhd remove DEVICE_ID          Revoke access and stop owned work
 
@@ -27,23 +28,40 @@ Experiment only. Private test networks only.
     }
     let .Some(home) = std.sys.Env.var("HOME") else { return host_error("set HOME to a private directory. Nothing started.") }
     let root = "$home/.shhd"
-    if args.len() == 2 && args[0] == "--listen" {
+    if (args.len() == 2 || (args.len() == 4 && args[2] == "--claim-limit")) && args[0] == "--listen" {
+        let limit: u64 = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 4096 }
+        if limit == 0 || limit > 65536 { return host_error("invalid claim limit. Choose 1 to 65536. Nothing started.") }
         let address = args[1].split(":")
         if address.len() != 2 { return host_error("expected private IPv4:PORT. Nothing started.") }
         let port = std.num.parse_u64(address[1]) ?? 65536
         if port > 65535 { return host_error("invalid port. Use 0 to choose a free port. Nothing started.") }
         let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
         if !shell.starts_with("/") { return host_error("expected an absolute account shell. Nothing started.") }
-        let ok: Option<()> = try listen(root, shell, address[0], port.to_u16())
+        let ok: Option<()> = try listen(root, shell, address[0], port.to_u16(), limit.to_i32())
         if ok.is_none() { return host_error("cannot serve. Check for an existing daemon, private state permissions and the listen address.") }
         return 0
     }
-    if args.len() == 3 && args[0] == "invite" && args[1] == "--allow" {
+    if args.len() >= 3 && args.len() % 2 == 1 && args[0] == "invite" && args[1] == "--allow" {
         let rights = args[2].split(",")
-        for right in rights {
-            if right != "exec" { return host_error("this build supports --allow exec only. No invitation issued.") }
+        let grant = handshake.Grant { rights: rights.clone() }
+        let i: u64 = 3
+        while i < args.len() {
+            let value = args[i + 1]
+            if args[i] == "--root" && grant.read_root.is_empty() && grant.write_root.is_empty() &&
+                value.starts_with("/") && (rights.contains("file.read") || rights.contains("file.write")) {
+                if rights.contains("file.read") { grant.read_root = value.clone() }
+                if rights.contains("file.write") { grant.write_root = value.clone() }
+            } else if args[i] == "--target" && grant.target.is_empty() && rights.contains("forward.local") &&
+                (try forward.route("-L", value)).is_ok() {
+                grant.target = value.clone()
+            } else { return host_error("invalid grant options. Check --root and --target. No invitation issued.") }
+            i += 2
         }
-        let grant = handshake.Grant { rights: move rights }
+        for right in rights {
+            if !(right is "exec" | "terminal" | "attach.read" | "attach.write" | "file.read" | "file.write" | "forward.local") {
+                return host_error("unsupported right. No invitation issued.")
+            }
+        }
         let code = handshake.invite(root, grant) ?? return host_error("invitation unavailable. Check the service and permissions.")
         std.sys.Stdio.write_out("$code\n") ?? return host_error("invitation output failed. Wait for expiry before issuing another.")
         return 0

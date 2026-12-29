@@ -2,7 +2,7 @@
 
 **Experimental. Not reviewed for security. Do not use on real machines.**
 
-The [Linux command trial](cli/README.md) pairs disposable devices, runs commands and checks their status over SHH. No SSH fallback or changes to your installed commands. The full terminal, copy and forwarding workflow is not connected yet.
+The [Linux trial](cli/README.md) pairs two disposable devices. Open a terminal, run a command and check its result, copy a file both ways or forward one loopback port. The [private test](cli/README.md#private-integration-test) changes the client's IP address and cuts both network paths for a minute. No SSH fallback or changes to your installed commands.
 
 **SSH, rearranged. Your agents stay quiet until they need you.**
 

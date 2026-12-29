@@ -1,6 +1,6 @@
 # `shh` and `shhd` on Linux
 
-**Experiment. Not reviewed for security. Do not use on real machines.** The Linux command trial connects the [QUIC transport](../link/handshake/README.md), pairing, command execution and status. Use disposable accounts and data only. Remote commands control the account. This is not a Windows login client.
+**Experiment. Not reviewed for security. Do not use on real machines.** Use disposable accounts and data on closed test networks only. This trial uses [QUIC](../link/handshake/README.md), not SSH. Remote commands and terminals control the account. This is not a Windows login client.
 
 ## Try the preview
 
@@ -16,13 +16,18 @@ bash cli/check.sh
 
 The last line returns 255: **mybox is not paired. Nothing ran.** Check the name or use `shh pair mybox` with a pairing build. `shh` never treats a typo as a network address, falls back to SSH, or changes any SSH files. Build outputs stay in `build/`. Do not replace an installed `shh`; if the name is taken, use the explicit path.
 
-## Pair for commands
+## Pair for a specific job
 
 Start `shhd --listen 127.0.0.1:0` as an ordinary account in a disposable environment. In another trusted console on the host run `shhd invite --allow exec`. Copy the whole invitation privately. On the client run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing name cannot be replaced. If pairing was interrupted, check `shhd devices` before requesting another invitation.
 
 The default client bind address is loopback. Inside a closed private network, specify the host's address in `--listen` and set `SHH_BIND` to the client's own private address. Neither end accepts a wildcard. Keep the same host port across restarts. The client stores aliases in `$HOME/.shh`, the server stores records in `$HOME/.shhd`. Both must be private (0700), below trusted directories. `shhd` takes a nonblocking exclusive OS lock on `shhd.lock` there before startup and holds it for its lifetime. Never delete or replace the lock file. A second start is refused before it can invalidate invitations.
 
-The terminal, copy and forwarding rows below are the intended command design, not wired in this build.
+For a terminal, keep `shh-term-worker` beside `shhd` and include `terminal,attach.read,attach.write` in the invitation. For the full test below, create a private directory `/home/test/share` first. Issue one invitation with the following options **instead** of the commands-only invitation. Use a private host console and do not log its output.
+
+```sh
+shhd invite --allow terminal,attach.read,attach.write,exec,file.read,file.write,forward.local \
+  --root /home/test/share --target 8080:127.0.0.1:8000
+```
 
 | What you want | Command |
 |---|---|
@@ -34,7 +39,9 @@ The terminal, copy and forwarding rows below are the intended command design, no
 | Keep a loopback listener without a shell | `shh -N -L 8080:127.0.0.1:8000 mybox` |
 | See devices or remove one, on the host console only | `shhd devices` or `shhd remove DEVICE_ID` |
 
-Rights are explicit and independent. For the isolated test use `--allow terminal,attach.read,attach.write,exec,file.read,file.write,forward.local` with `--root /home/test/share` and `--target 127.0.0.1:PORT`. An unrestricted command or terminal means control of the account. Copy paths are relative to the granted root; prefix local names containing `:` with `./`. On terminal connect, display detached work with its ID, or `state unknown` when the registered worker does not answer. Never create a replacement automatically. Reconnect a listener for **new** requests only; a broken transfer is not a success.
+Grant only the rights you need. `exec` and `terminal` are not confined to `--root`. For a download-only device use `--allow file.read --root /home/test/share`. Remote paths are relative to the granted root. Prefix local names containing `:` with `./`. A lost copy confirmation does not mean the destination is missing. Compare both ends before taking another action.
+
+A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. `state unknown` means the worker did not answer. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. Unconfirmed cleanup stays pending and may block startup. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
 
 Manual setup budget, not measured: one install per machine, start the host, issue one invitation, copy it, switch devices once, run pair, paste at one hidden prompt, open the terminal, enter a verification command. That is ten actions including the switch and prompt response, seven from running unpaired endpoints. No extra confirmation or configuration edit. A script can feed the invitation on private stdin instead of typing it.
 
@@ -57,6 +64,16 @@ Use a fresh 32-character lowercase hexadecimal request ID. If omitted, SHH gener
 
 SHH errors return 255 with a diagnostic on stderr, never fake program output. After submission, a lost reply, partial JSON or failed result write is **unknown**. Query the original ID; do not retry based on a missing result. Removal is not complete until owned workers and listeners stop and the removed device loses its attachments.
 
+`shhd --listen IP:PORT --claim-limit N` sets the host-wide command record limit (default 4096, maximum 65536), including abandoned requests and other devices. At capacity, new commands are refused. Status queries still work. Check the records in `$HOME/.shhd/commands` on the host. Once safe to interrupt active work, restart with the same home and port and a higher limit. **Do not delete, rotate or truncate records.** Repeating a command with a fresh ID may repeat its effects.
+
 ## Private integration test
 
-`python3 cli/end_to_end.py --commands-only` checks the paired command workflow, including a refused second daemon start, one-use invitation, remote exit 255, read-only status, removal and access by a second device. `--check-isolation` checks the harness only. The default scenario requires the remaining features. Requires Linux, Python 3.12+, `ip`, `unshare`, `setpriv`, `bwrap`, `ldd` and unprivileged user namespaces. Run as a non-root user. The harness confines both programs to private filesystems and PID namespaces with no SSH tools, and joins two private network namespaces with a single virtual cable. It uses no existing accounts, keys or configuration. This is a builder check, not an independent score.
+Run as an ordinary user after building. Requires Linux, Python 3.12+, `ip`, `unshare`, `setpriv`, `flock`, `bwrap`, `ldd` and unprivileged user namespaces. The harness creates private filesystems and PID namespaces with no SSH tools and joins two private network namespaces with a single virtual cable. It uses disposable homes and keys.
+
+```sh
+python3 cli/end_to_end.py --check-isolation
+python3 cli/end_to_end.py --commands-only
+python3 cli/end_to_end.py
+```
+
+The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.

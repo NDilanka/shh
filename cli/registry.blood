@@ -1,0 +1,91 @@
+namespace remote
+
+priv fn terminal(root: str, id: str, owner: str, generation: u64) -> link.Worker {
+    link.Worker {
+        id: id.clone(), kind: "terminal", owner: owner.clone(), generation,
+        socket: "$root/t-$id",
+    }
+}
+
+priv fn registered(root: str, id: str) -> link.Worker needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !hex_id(id, 32) { fail std.sys.io(.Invalid, "terminal ID") }
+    let text = std.sys.Fs.read_text("$root/sessions/$id") catch { _ => fail std.sys.io(.Invalid, "registration") }
+    let parts = text.split(":")
+    if parts.len() != 2 || !hex_id(parts[0], 64) { fail std.sys.io(.Invalid, "registration") }
+    let generation = std.num.parse_u64(parts[1]) ?? 0
+    if generation == 0 { fail std.sys.io(.Invalid, "generation") }
+    terminal(root, id, parts[0], generation)
+}
+
+priv fn create_terminal(root: str, request: link.Request) -> link.Worker
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let p = request.principal
+    let worker = terminal(root, id, p.device, p.generation)
+    if worker.socket.len() >= 108 { fail std.sys.io(.Invalid, "socket path") }
+    let path = "$root/sessions/$id"
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, "${p.device}:${p.generation}")?
+    std.os.sync(fd)?
+    std.os.sync_dir("$root/sessions")?
+    term.start(worker, request) catch {
+        e => {
+            std.sys.Fs.remove(path)?
+            fail e
+        }
+    }
+    move worker
+}
+
+priv fn summaries(root: str, owner: str, generation: u64) -> str
+    needs { std.sys.Fs, term.Sys } fails { std.sys.IoError } {
+    let result: str = ""
+    for entry in std.sys.Fs.list("$root/sessions")? {
+        let w = registered(root, entry.name)?
+        if w.owner != owner || w.generation != generation { continue }
+        let line = term.describe(w) ?? "${w.id}  state unknown"
+        result.push("$line\n")
+        if result.len() > 65536 { fail std.sys.io(.Invalid, "too many sessions") }
+    }
+    move result
+}
+
+priv fn serve_terminal(root: str, mut stream: link.Stream, request: link.Request)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Random, std.sys.Process, term.Sys }
+    fails { std.sys.IoError, std.os.Errno } {
+    let p = request.principal
+    if request.kind == "attach" && request.params.view_of().eq(b"list-v1") {
+        let text = summaries(root, p.device, p.generation)?
+        stream.accept()?
+        if !text.is_empty() { stream.send(text)? }
+        stream.finish()?
+        let data = std.bytes.Bytes.new()
+        let _ = stream.read(mut data, 1)?
+        return
+    }
+    let worker = if request.kind == "terminal" {
+        create_terminal(root, request)?
+    } else {
+        let .Some(id) = term.worker_id(request) else { stream.refuse(400, "unknown terminal")?; return }
+        registered(root, id) catch {
+            std.sys.IoError { .. } => { stream.refuse(404, "unknown terminal")?; return }
+        }
+    }
+    let access = link.Access { worker: move worker, share: .None, grantee: "", generation: 0 }
+    term.serve(mut stream, request, .Some(move access))?
+}
+
+priv fn stop_terminals(root: str, removal: link.Revocation) -> bool
+    needs { std.sys.Fs, std.os.Libc, term.Sys } fails { std.sys.IoError, std.os.Errno } {
+    let ok = true
+    for entry in std.sys.Fs.list("$root/sessions")? {
+        let worker = registered(root, entry.name)?
+        if !removal.owns(worker) { continue }
+        if removal.confirmed(worker, term.revoke(worker, removal)) {
+            std.sys.Fs.remove("$root/sessions/${worker.id}")?
+            std.os.sync_dir("$root/sessions")?
+        } else { ok = false }
+    }
+    ok
+}
