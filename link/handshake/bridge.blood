@@ -1,0 +1,86 @@
+namespace handshake
+
+/// One bounded buffer per direction. A slow worker stops advancing only its
+/// own QUIC receive window; a disconnected worker is not a successful FIN.
+pub struct Pump {
+    priv inbound: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv outbound: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv offset: u64 = 0
+    priv received: bool = false
+    priv delivered: bool = false
+    priv sent: bool = false
+}
+
+pub fn Pump.done(p: Pump) -> bool { p.delivered && p.sent }
+
+pub fn Pump.new() -> Pump { Pump {} }
+
+priv fn Pump.deliver(mut p: Pump, mut io: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if p.delivered { return false }
+    if io.pending() { io.flush()? }
+    if !p.inbound.is_empty() {
+        let n = io.write(p.inbound)?
+        if n != p.inbound.len() { fail std.sys.io(.Invalid, "short handoff") }
+        p.inbound.clear()
+        if io.pending() { return false }
+    }
+    if !p.received { return true }
+    io.finish()?
+    p.delivered = true
+    false
+}
+
+priv fn Pump.ready(mut p: Pump, mut io: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    p.deliver(mut io) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false,
+        e => fail e,
+    }
+}
+
+priv fn Pump.collect(mut p: Pump, mut io: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if p.sent { return false }
+    if p.offset < p.outbound.len() { return true }
+    p.offset = 0
+    p.outbound.clear()
+    let _ = io.read(mut p.outbound, 65536) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false,
+        e => fail e,
+    }
+    true
+}
+
+pub fn Pump.client(mut p: Pump, mut io: link.Stream, mut c: quic.Client, id: quic.StreamId) -> bool
+    needs { std.sys.Net, quic.Native } fails { std.sys.IoError, quic.Error } {
+    let progress = false
+    if p.collect(mut io)? {
+        let fin = p.outbound.is_empty()
+        let n = c.stream_write(id, p.outbound.view_of()[p.offset..], fin)?
+        p.offset += n
+        p.sent = fin
+        progress = n > 0 || fin
+    }
+    if p.ready(mut io)? {
+        let r = c.stream_read(id, mut p.inbound, 65536)?
+        p.received = r.fin
+        progress = progress || r.fin || r.bytes_read > 0
+    }
+    progress
+}
+
+pub fn Pump.host(mut p: Pump, mut io: link.Stream, mut s: quic.Server, peer: u64, id: quic.StreamId) -> bool
+    needs { std.sys.Net, quic.Native } fails { std.sys.IoError, quic.Error } {
+    let progress = false
+    if p.collect(mut io)? {
+        let fin = p.outbound.is_empty()
+        let n = s.stream_write(peer, id, p.outbound.view_of()[p.offset..], fin)?
+        p.offset += n
+        p.sent = fin
+        progress = n > 0 || fin
+    }
+    if p.ready(mut io)? {
+        let r = s.stream_read(peer, id, mut p.inbound, 65536)?
+        p.received = r.fin
+        progress = progress || r.fin || r.bytes_read > 0
+    }
+    progress
+}
