@@ -11,7 +11,7 @@ blood pkg fetch
 blood test --engine native term/
 blood check term/
 blood lint term/
-blood build term.main -o build/shh-term-worker
+blood build term.worker.main -o build/shh-term-worker
 blood build term.local.main -o build/term-local
 ```
 
@@ -41,3 +41,16 @@ unshare --user --map-current-user --keep-caps --mount --propagation private \
 The first command runs local link pairs. It cuts the worker relay within input and acknowledgment records, holds a reconnect while typing, and checks the resulting file independently of the screen. It also checks applications, real PTY control, detached progress, distinct guest grants, revocation and terminal cleanup. The second runs a temporary loopback OpenSSH server with pinned throwaway keys, not a system service. It needs Debian-style OpenSSH paths and a checkout whose ancestors satisfy StrictModes.
 
 The final command needs unprivileged user namespaces, `runsv` and `sv`. It overlays synthetic account files **only in the private mount namespace**, starts the installed worker via the local launcher and uses an isolated runit service. It checks shell identity and state across a managed stop/start of that launcher, not a stop of the whole cgroup or the real encrypted daemon. None of these commands measures network performance.
+
+## Encrypted loopback fixture
+
+The test package `term/encrypted` supplies a fresh ephemeral QUIC connection through [the shared trial adapter](../link/trial/README.md) for each attempt. Do not ship it. The fixed logical identities are for tests only. No enrollment, persistent host authentication, roaming, shaping or production sign-in is exercised.
+
+```sh
+make -j2 -f link/handshake/native.mk
+blood test --engine native link/trial/
+blood build term.encrypted.main -o build/term-encrypted
+python3 -B term/tests/terminal.py build/term-local --encrypted build/term-encrypted --flood
+```
+
+Worker launch, listing and revocation are local controls. Input, screen updates, resize, receipts and history cross encrypted streams. The byte-cut tests interrupt the local worker relay at known offsets, then reconnect over a new encrypted stream. They do not inject IP packet loss. Clean exits require a FIN in both directions. The timing printout measures the local fixture only and is not a speed comparison.

@@ -58,7 +58,7 @@ priv fn account(field: i32) -> str needs { Sys } {
     buf.to_str() ?? ""
 }
 
-priv fn worker_main(args: Vec<str>) -> u8
+pub fn worker_main(args: Vec<str>) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if args.len() != 5 || !valid_id(args[2]) { return 255 }
     let worker = link.Worker {
@@ -78,12 +78,4 @@ priv fn worker_main(args: Vec<str>) -> u8
         ]),
     }
     worker_loop(worker, shell, options, true)
-}
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, Sys, pty.PtySys, std.os.Libc } {
-        let args = std.os.args()
-        if args.is_empty() || args[0] != "worker" { return 255 }
-        worker_main(args)
-    }
 }

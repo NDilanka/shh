@@ -1,7 +1,0 @@
-namespace term.local
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, term.Sys, term.Tty, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
-        term.run_fixture()
-    }
-}

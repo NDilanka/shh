@@ -307,7 +307,8 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
     255
 }
 
-priv fn worker_loop(worker: link.Worker, shell: str, options: pty.SpawnOptions, ready: bool) -> u8
+/// Only trusted local launchers supply the program and environment.
+pub fn worker_loop(worker: link.Worker, shell: str, options: pty.SpawnOptions, ready: bool) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let listener = Sys.unix(worker.socket, 1)
     if listener < 0 { return 255 }

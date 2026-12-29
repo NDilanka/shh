@@ -12,7 +12,7 @@ import tempfile
 import termios
 import time
 
-from terminal import Terminal
+from terminal import Terminal, typing
 
 
 def compare(home):
@@ -48,7 +48,7 @@ PrintMotd no
 PrintLastLog no
 ForceCommand {shlex.quote(str(shell))}
 """)
-    cmd = ["ssh", "-tt", "-F", "/dev/null", "-p", str(port),
+    cmd = ["ssh", "-C", "-tt", "-F", "/dev/null", "-p", str(port),
            "-o", f"UserKnownHostsFile={hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
            "-o", "StrictHostKeyChecking=yes", "-o", "IdentityAgent=none",
            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
@@ -66,6 +66,8 @@ ForceCommand {shlex.quote(str(shell))}
             time.sleep(0.2)
             t.send(b"stty size\r")
             t.until(b"32 98")
+            t.prompt()
+            typing(t, home)
             t.send(b"read -rs -p enter: pw; echo 'got''-it'\r")
             t.until(b"\renter:")
             t.send(b"not-a-secret\r")

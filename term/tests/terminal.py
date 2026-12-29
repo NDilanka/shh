@@ -8,6 +8,7 @@ from pathlib import Path
 import pty
 import select
 import socket
+import statistics
 import struct
 import subprocess as sp
 import tempfile
@@ -103,8 +104,36 @@ def finish(t):
     assert t.proc.wait(timeout=5) == 17
 
 
-def apps(exe):
-    with worker(exe) as folder, contextlib.closing(Terminal([exe, "attach", folder])) as t:
+def typing(t, folder):
+    # No key echo: every match must come from the remote reader.
+    (folder / "keys.py").write_text(
+        "import tty, termios, os\n"
+        "saved = termios.tcgetattr(0)\n"
+        "tty.setraw(0)\n"
+        "try:\n"
+        " os.write(1, b'keys-ready')\n"
+        " for i in range(20):\n"
+        "  key = os.read(0, 1)\n"
+        "  os.write(1, b'confirmed:' + key + b'\\r\\n')\n"
+        "finally: termios.tcsetattr(0, termios.TCSANOW, saved)\n"
+    )
+    t.send(b"python3 keys.py\r")
+    t.until(b"keys-ready")
+    elapsed = []
+    for k in b"abcdefghijklmnopqrst":
+        key = bytes([k])
+        start = time.monotonic_ns()
+        t.send(key)
+        t.until(b"confirmed:" + key + b"\r\n", timeout=10)
+        elapsed.append((time.monotonic_ns() - start) / 1e6)
+    elapsed.sort()
+    print(f"loopback only: 20 keys, confirmed ms median {statistics.median(elapsed):.2f}, "
+          f"p95 {elapsed[18]:.2f}, max {elapsed[-1]:.2f}")
+    t.prompt()
+
+
+def apps(exe, local):
+    with worker(local) as folder, contextlib.closing(Terminal([exe, "attach", folder])) as t:
         t.until(b"test>")
         t.send(b"stty size; test -t 0 && test -t 1 && echo 'ok''tty'\r")
         t.until(b"24 80\r\noktty")
@@ -114,6 +143,7 @@ def apps(exe):
         t.send(b"stty size\r")
         t.until(b"32 98")
         t.prompt()
+        typing(t, folder)
 
         t.send(b"read -rs -p 'enter:' pw; echo; test ${#pw} = 12 && echo 'hidden''ok'\r")
         t.until(b"\x1b[?2004l\renter:")
@@ -162,8 +192,8 @@ def apps(exe):
         t.until(b"inside-mux")
         t.send(b"\r")
         t.prompt()
-        t.send(b"sleep 60\r")
-        t.until(b"\x1b[?2004l")
+        t.send(b"sh -c 'printf \"%s%s\\n\" ready -child; exec sleep 60'\r")
+        t.until(b"ready-child\r\n")
         t.send(b"\x03")
         t.prompt()
 
@@ -173,13 +203,13 @@ def apps(exe):
     print("ok: resize, no-echo, Vim, paste, mouse, less, htop, tmux, interrupt, exit")
 
 
-def lifecycle(exe):
-    with worker(exe, "never") as folder, contextlib.ExitStack() as stack:
+def lifecycle(exe, local):
+    with worker(local, "never") as folder, contextlib.ExitStack() as stack:
         def attach(*args):
             return stack.enter_context(contextlib.closing(Terminal([exe, "attach", folder], *args)))
 
         def status():
-            return sp.check_output([exe, "list", folder], timeout=3)
+            return sp.check_output([local, "list", folder], timeout=3)
 
         with contextlib.closing(Terminal([exe, "attach", folder])) as first:
             first.until(b"test>")
@@ -190,6 +220,7 @@ def lifecycle(exe):
         line = status()
         assert b"detached" in line and b"no idle expiry" in line and line.count(b"sleep") == 2, line
         pid = (folder / "pid").read_bytes().strip()
+        assert pid.isdigit() and int(pid) > 0
         current = attach()
         current.until(b"go-now")
         current.send(b"echo check-$v-$$\r")
@@ -209,17 +240,17 @@ def lifecycle(exe):
         assert current.proc.wait(timeout=4) == 255
         other.send(b"stty size; echo 'new''-writer'\r")
         assert b"27 100" in other.until(b"new-writer")
-        sp.run([exe, "remove", folder, "viewer"], check=True, timeout=4)
+        sp.run([local, "remove", folder, "viewer"], check=True, timeout=4)
         assert viewer.proc.wait(timeout=4) == 255
         other.send(b"echo 'still''-live'\r")
         other.until(b"still-live")
-        sp.run([exe, "remove", folder, "fixture"], check=True, timeout=5)
+        sp.run([local, "remove", folder, "fixture"], check=True, timeout=5)
         assert other.proc.wait(timeout=4) == 255
     print("ok: same PID after SIGKILL, job listing, viewer, takeover, revocation")
 
 
-def editor(exe):
-    with worker(exe) as folder:
+def editor(exe, local):
+    with worker(local) as folder:
         with contextlib.closing(Terminal([exe, "attach", folder])) as t:
             t.until(b"test>")
             t.send(b"vim.tiny -Nu NONE -n -i NONE draft\r")
@@ -239,8 +270,8 @@ def editor(exe):
     print("ok: Vim kept the alternate screen and unsaved edit across reconnect")
 
 
-def counter(exe):
-    with worker(exe) as folder:
+def counter(exe, local):
+    with worker(local) as folder:
         (folder / "counter.py").write_text(
             "import os,time\n"
             "for i in range(10):\n"
@@ -311,8 +342,8 @@ class Bridge:
                     target.sendall(packet)
 
 
-def drops(exe):
-    with worker(exe) as folder, tempfile.TemporaryDirectory(dir=exe.parent) as src:
+def drops(exe, local):
+    with worker(local) as folder, tempfile.TemporaryDirectory(dir=exe.parent) as src:
         (folder / "read.py").write_text(
             "import sys\nwith open('seen','wb',buffering=0) as f:\n"
             " print('started')\n for i,line in enumerate(sys.stdin.buffer):\n"
@@ -354,8 +385,8 @@ def drops(exe):
     print(f"ok: {len(steps)} cuts plus queued typing during outage, exact independent input file")
 
 
-def flood(exe):
-    with worker(exe) as folder, contextlib.closing(Terminal([exe, "attach", folder])) as t:
+def flood(exe, local):
+    with worker(local) as folder, contextlib.closing(Terminal([exe, "attach", folder])) as t:
         t.until(b"test>")
         data = b"abcdefghijklmnopqrstuvwxyz0123456789" + b"." * 63 + b"\n"
         assert len(data) == 100
@@ -383,13 +414,15 @@ def flood(exe):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--encrypted", type=Path, help="QUIC test client; keep local worker controls")
     parser.add_argument("--flood", action="store_true")
     args = parser.parse_args()
-    binary = args.fixture.resolve(strict=True)
-    apps(binary)
-    lifecycle(binary)
-    editor(binary)
-    counter(binary)
-    drops(binary)
+    local = args.fixture.resolve(strict=True)
+    binary = args.encrypted.resolve(strict=True) if args.encrypted else local
+    apps(binary, local)
+    lifecycle(binary, local)
+    editor(binary, local)
+    counter(binary, local)
+    drops(binary, local)
     if args.flood:
-        flood(binary)
+        flood(binary, local)
