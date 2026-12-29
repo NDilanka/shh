@@ -3,11 +3,19 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "forward counters must be lock-free");
+
+int shh_forward_add(unsigned pool, int delta) {
+    static atomic_int counters[3];
+    return atomic_fetch_add_explicit(&counters[pool], delta, memory_order_relaxed);
+}
 
 static bool private_directory(const char *path) {
     char parent[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -37,8 +45,10 @@ bool shh_forward_connected(int fd) {
 
 bool shh_forward_unlink(const char *path, size_t size, uint64_t inode) {
     struct stat s;
-    return size && !path[size - 1] && !lstat(path, &s) && S_ISSOCK(s.st_mode)
-        && s.st_ino == inode && s.st_uid == geteuid() && !unlink(path);
+    if (!size || path[size - 1]) return false;
+    if (lstat(path, &s)) return errno == ENOENT;
+    if (!S_ISSOCK(s.st_mode) || s.st_ino != inode || s.st_uid != geteuid()) return false;
+    return !unlink(path) || errno == ENOENT;
 }
 
 int shh_forward_socket(uint16_t port, const char *path, size_t size,

@@ -1,6 +1,6 @@
 Package {
     name: "forward.harness"
-    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Scheduler]
     deps: [
         Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
