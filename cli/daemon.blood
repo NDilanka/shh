@@ -1,0 +1,41 @@
+namespace remote
+
+priv fn dispatch(mut stream: link.Stream, principal: link.Principal)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = stream.request(principal)?
+    stream.refuse(501, "handler not available")?
+}
+
+priv fn daemon(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 1 && args[0] is "help" | "-h" | "--help" {
+        let text = """
+shhd · Secure Human Handshake
+Experiment only. No listener or device store in this build.
+
+  shhd --listen IP:PORT          Serve your account in the foreground
+  shhd invite --allow RIGHTS     Make one five-minute invitation
+  shhd devices                   Show device IDs, rights and live work
+  shhd remove DEVICE_ID          Revoke access and stop owned work
+
+"""
+        std.sys.Stdio.write_out(text) ?? return 255
+        return 0
+    }
+    if (std.os.current_euid() ?? 0) == 0 {
+        std.sys.Stdio.eprintln("shhd: cannot run as root. Nothing started. Use an ordinary account.")
+        return 255
+    }
+    if args.len() == 2 && args[0] == "remove" && hex_id(args[1], 64) {
+        std.sys.Stdio.eprintln("shhd: no device store in this build. Nothing revoked. Use the paired host console.")
+        return 255
+    }
+    if (args.len() == 2 && args[0] == "--listen") || (args.len() == 1 && args[0] == "devices")
+        || (args.len() >= 3 && args[0] == "invite" && args[1] == "--allow") {
+        std.sys.Stdio.eprintln("shhd: host service unavailable in this build. Nothing started or changed. Wait for a host build.")
+        return 255
+    }
+    std.sys.Stdio.eprintln("shhd: invalid arguments. Nothing changed. Try shhd --help.")
+    255
+}
+
+pub fn serve_cli() -> u8 needs { std.sys.Env, std.sys.Stdio } { daemon(std.os.args()) }

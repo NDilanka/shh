@@ -1,0 +1,104 @@
+namespace remote
+
+priv enum Action {
+    Help
+    Pair
+    Terminal
+    List
+    Attach(str)
+    Exec { argv: Vec<str>, shell: bool, id: str, fd: i32 }
+    Status(str)
+    Copy { source: str, destination: str }
+    Forward(str)
+}
+
+priv struct Command {
+    priv host: str
+    priv action: Action
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") || name.starts_with(".") { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            || c == '-' || c == '.' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn alias(name: str) -> bool {
+    identifier(name) && !(name is "pair" | "list" | "attach" | "cp" | "status" | "help")
+}
+
+priv fn hex_id(id: str, digits: u64) -> bool {
+    if id.len() != digits { return false }
+    for c in id.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn copy_host(path: str) -> Option<str> {
+    let i = path.find(":") ?? return .None
+    if path[..i].contains("/") { return .None }
+    .Some(path[..i].clone())
+}
+
+priv fn parse(args: Vec<str>) -> Option<Command> {
+    if args.is_empty() || (args.len() == 1 && args[0] is "help" | "-h" | "--help") {
+        return .Some(Command { host: "", action: .Help })
+    }
+    let at: u64 = 0
+    let fd: i32 = -1
+    let id: str = ""
+    while at < args.len() && (args[at] == "--result-fd" || args[at] == "--request") {
+        if at + 1 >= args.len() { return .None }
+        let value = args[at + 1]
+        if args[at] == "--result-fd" {
+            let n = std.num.parse_u64(value) ?? return .None
+            if fd >= 0 || n < 3 || n > 2147483647 { return .None }
+            fd = n.to_i32()
+        } else {
+            if !id.is_empty() || !hex_id(value, 32) { return .None }
+            id = value.clone()
+        }
+        at += 2
+    }
+    if at == 0 && args.len() == 3 && args[0] == "cp" {
+        if args[1].is_empty() || args[2].is_empty() { return .None }
+        let host = match (copy_host(args[1]), copy_host(args[2])) {
+            (.Some(h), .None) | (.None, .Some(h)) => h.clone(),
+            _ => return .None,
+        }
+        if !alias(host) { return .None }
+        return .Some(Command { host: move host, action: .Copy { source: args[1].clone(), destination: args[2].clone() } })
+    }
+    if at == 0 && args.len() >= 2 && alias(args[1]) {
+        let host = args[1].clone()
+        if args[0] == "pair" && args.len() == 2 { return .Some(Command { host: move host, action: .Pair }) }
+        if args[0] == "list" && args.len() == 2 { return .Some(Command { host: move host, action: .List }) }
+        if args[0] == "attach" && args.len() == 3 && identifier(args[2]) {
+            return .Some(Command { host: move host, action: .Attach(args[2].clone()) })
+        }
+        if args[0] == "status" && args.len() == 3 && hex_id(args[2], 32) {
+            return .Some(Command { host: move host, action: .Status(args[2].clone()) })
+        }
+    }
+    if at == 0 && args.len() == 4 && args[0] == "-N" && args[1] == "-L" && alias(args[3]) {
+        return .Some(Command { host: args[3].clone(), action: .Forward(args[2].clone()) })
+    }
+    if at >= args.len() || !alias(args[at]) { return .None }
+    let host = args[at].clone()
+    if at == 0 && args.len() == 1 { return .Some(Command { host: move host, action: .Terminal }) }
+    at += 1
+    if at >= args.len() { return .None }
+    let shell = args[at] != "--"
+    if !shell { at += 1 }
+    if at >= args.len() || args[at].is_empty() || (shell && (args.len() != at + 1 || args[at].starts_with("-"))) {
+        return .None
+    }
+    .Some(Command {
+        host: move host,
+        action: .Exec { argv: args.slice(at, args.len()), shell: shell, id: move id, fd: fd },
+    })
+}

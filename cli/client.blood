@@ -1,0 +1,74 @@
+namespace remote
+
+priv fn help() -> u8 needs { std.sys.Stdio } {
+    let text = """
+shh · Secure Human Handshake
+Experiment only. No connections in this build. Never falls back to SSH.
+
+  shh pair NAME                Pair using a private invitation, not a password
+  shh NAME                     Open a terminal
+  shh list NAME                List terminals
+  shh attach NAME ID           Return to a terminal
+  shh NAME -- PROGRAM [ARG...] Run literal arguments
+  shh NAME 'shell text'        Run one shell string
+  shh cp FROM TO               Copy with exactly one NAME:path
+  shh -N -L PORT:HOST:PORT NAME  Forward a loopback port
+
+Scripts: put --result-fd N and --request ID before NAME for commands.
+Check without repeating: shh status NAME ID
+
+"""
+    std.sys.Stdio.write_out(text) ?? return 255
+    0
+}
+
+priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("shh: $message")
+    255
+}
+
+// Only an inherited, writable local descriptor may receive a result. Never
+// acquire a network socket first: it might reuse a closed descriptor number.
+priv fn reserve(fd: i32) -> bool needs { std.os.Libc } {
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? return false
+    if (flags & 3) != 1 && (flags & 3) != 2 { return false }
+    (std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? -1) == 0
+}
+
+priv fn result(fd: i32, id: str, state: str) -> bool needs { std.os.Libc } {
+    let line = "{\"id\":\"$id\",\"state\":\"$state\"}\n"
+    (std.os.Libc.write(fd, line) ?? -1) == line.len().to_i64()
+}
+
+priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Random } {
+    let .Some(cmd) = parse(args) else {
+        return error("invalid arguments. Nothing ran. Try shh --help.")
+    }
+    if cmd.action is .Help { return help() }
+    if cmd.action is .Pair {
+        return error("pairing is not available in this build. No invitation read. Wait for a pairing build.")
+    }
+    let name = cmd.host
+    if cmd.action is .Exec { id, fd, .. } && fd >= 0 {
+        if !reserve(fd) {
+            return error("result descriptor is not writable. Nothing ran. Open a separate output descriptor numbered 3 or higher.")
+        }
+        let guard = std.sys.ignore_sigpipe_scoped() ?? return error("cannot protect result output. Nothing ran. Check the local pipe.")
+        defer guard.restore()
+        let job = if id.is_empty() {
+            std.enc.hex_str(std.sys.Random.bytes(16) ?? return error("cannot create a request ID. Nothing ran. Check the system random source."))
+        } else { id.clone() }
+        if !result(fd, job, "connection") {
+            return error("could not write the result. Nothing ran. Check the result destination.")
+        }
+    }
+    if cmd.action is .Status(id) {
+        let _ = result(1, id, "connection")
+        return error("$name is not paired. Earlier result unknown. Check the name before trying another status query.")
+    }
+    error("$name is not paired. Nothing ran. Check the name or use shh pair $name with a pairing build.")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } { client(std.os.args()) }
+}
