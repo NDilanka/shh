@@ -1,0 +1,68 @@
+namespace decisions
+
+priv fn fingerprint(value: str) -> bool fails { std.Malformed } {
+    value.len() == 64 && std.enc.hex_str(std.enc.hex_decode_vec(value)?) == value
+}
+
+priv fn clear_text(value: str, multiline: bool) -> bool {
+    let count = 0u64
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if c == 10 && multiline { count = 0; continue }
+        if c < 32 || c > 126 || count >= 160 { return false }
+        count += 1
+    }
+    true
+}
+
+priv fn quoted(hex: str, multiline: bool) -> str fails { std.Malformed, Invalid } {
+    let value = plain(hex)?
+    if !clear_text(value, multiline) { fail Invalid {} }
+    escape(std.json.encode(value))
+}
+
+priv fn version_side(label: str, mode: str, hex: str) -> str fails { std.Malformed, Invalid } {
+    if mode == "" {
+        if hex != "" { fail Invalid {} }
+        return "<label>$label · file absent</label>"
+    }
+    if mode.len() != 4 || mode.byte(0) != 48 { fail Invalid {} }
+    for i in 1u64..4u64 {
+        if mode.byte(i) < 48 || mode.byte(i) > 55 { fail Invalid {} }
+    }
+    "<label>$label · $mode</label><code>${quoted(hex, true)?}</code>"
+}
+
+priv fn versions(rows: Vec<str>) -> str fails { std.Malformed, Invalid } {
+    if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
+    let html = ""
+    let bytes = 0u64
+    for i in 2u64..rows.len()-1 {
+        let row = rows[i].split("\t")
+        bytes += rows[i].len()+1
+        if row.len() != 6 || row[0] != "M" || row[1] == "" && row[2] == "" || row[3] == "" || bytes > 98304 {
+            fail Invalid {}
+        }
+        let file = quoted(row[3], false)?
+        let a = version_side("Before", row[1], row[4])?
+        let b = version_side("Now", row[2], row[5])?
+        html.push("<div class='file'><h2>$file</h2>$a$b</div>")
+    }
+    if html == "" { return "<p>No file changes since the selected baseline.</p>" }
+    "<p>All changed files. Quoted text shows line breaks as <strong>\\n</strong>.</p>$html"
+}
+
+priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool) -> bool fails { std.Malformed, Invalid } {
+    if r.previous == "" { return true }
+    if !proof || receipt[1] != "applied" || receipt[2] != receipt[6] || receipt[5] != "approve" { return false }
+    let prior = review(receipt[6])?
+    prior.previous == "" && prior.baseline == r.baseline && prior.revision == r.previous
+}
+
+test "full versions retain newlines, quotes, removed files and empty creations" {
+    let files = versions(["header", "identity", "M\t0600\t\t61\t610a\t", "M\t\t0700\t62\t\t", ""])?
+    assert files.contains("Before · 0600") && files.contains("Now · file absent")
+    assert files.contains("a\\n") && files.contains("Now · 0700") && files.contains("\"\"")
+    assert !clear_text("tab\t", true) && !clear_text("break\nline", false)
+    assert !clear_text(std.text.repeat("x", 161), true)
+}

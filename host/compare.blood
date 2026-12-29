@@ -51,7 +51,7 @@ priv fn project_summary() -> str needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, Unavailable } {
     let p = selected()?
     let after = std.sys.Fs.resolve("output")?
-    if tree_path(p.root, 2)? != after { fail Unavailable {} }
+    if tree_path(p.root, p.n+1)? != after { fail Unavailable {} }
     let rows = ""
     let from = file_mode(std.sys.Fs.stat(p.lower)?)
     let to = file_mode(std.sys.Fs.stat(after)?)

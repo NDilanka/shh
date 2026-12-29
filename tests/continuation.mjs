@@ -1,0 +1,137 @@
+import {spawnSync} from 'node:child_process';
+import assert from 'node:assert/strict';
+import {mkdirSync,readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {once} from 'node:events';
+import {createServer} from 'node:net';
+import {device,read,write,fixture,launch,stop,clean,pair,post,hostBinary,until,exists} from './harness.mjs';
+import {model} from './model.mjs';
+
+export async function setup(kind){
+  const job=fixture(),store=join(job,'managed');
+  mkdirSync(store,{mode:0o700});
+  const channels=new Set();
+  let actions=0;
+  const listener=createServer(socket=>{
+    channels.add(socket);
+    actions++;
+    socket.on('close',()=>channels.delete(socket));
+  });
+  listener.listen(0,'127.0.0.1');
+  await once(listener,'listening');
+  const real='python3 step.py';
+  const command=kind==='binary'?'printf "\\0" > blob':kind==='large'?'truncate -s 49153 blob':
+    kind==='invisible'?'printf "\\033" > hidden':kind==='long'?'printf "%200s" hello > wide':real;
+  const close=await model(job,[command,real]);
+  const source=join(job,'work');
+  write(source,'step.py',`import socket,os,time
+from pathlib import Path
+s=socket.create_connection(('127.0.0.1',${listener.address().port}))
+with Path('notes.txt').open('a') as f: f.write('step\\n')
+if not os.fork():
+    for fd in [0,1,2]: os.close(fd)
+    time.sleep(20)
+`);
+  const cli=(...args)=>{
+    const call=spawnSync(hostBinary,args,{cwd:store,encoding:'utf8'});
+    assert.equal(call.status,0);
+    return call.stdout.trim();
+  };
+  const expected=cli('--import',source).split(' ')[1];
+  const args=['--session',store,expected];
+  const host=await launch(job,args);
+  return {job,source,expected,cli,host,args,command,real,close,actions:()=>actions,alive:()=>channels.size,
+    async finish(){close();for(const socket of channels)socket.destroy();listener.close();await clean(job)}};
+}
+const decode=hex=>Buffer.from(hex,'hex').toString();
+async function exercise(kind){
+  const t=await setup(kind);
+  const {job,source,expected,cli,host,args,command,real,close}=t;
+  try{
+    const dev=device();
+    const first=await pair(job,dev);
+    const original=readFileSync(join(source,'notes.txt'),'utf8');
+    assert.equal(decode(first.split('|')[3]),command);
+    const a=dev.sign(`A1!${dev.key}!approve!${first}`);
+    const receipt=await post(job,a);
+    assert(receipt.startsWith('R1!applied!'));
+    await until(()=>exists(job,'next/question'));
+    const snapshot=(await post(job,dev.sign(`S1!${dev.key}!nonce!all`))).split('!');
+    assert(snapshot[2]===first&&snapshot[3]==='applied'&&snapshot[11]==='pending');
+    const second=snapshot[12];
+    assert(close.resumed(),'Expected history of the first command and tool result in the next model input');
+    const prior=decode(first.split('|')[4]).split('\n')[0].split('\t');
+    const [header,proof,...files]=decode(second.split('|')[4]).split('\n');
+    const now=header.split('\t');
+    assert(prior[5]===now[5]&&prior[6]!==now[6]&&prior[7]!==now[7]);
+    assert(prior[3]==='1'&&now[3]==='2');
+    assert.equal(decode(second.split('|')[3]),real);
+    assert.equal(t.alive(),0);
+    assert.equal(t.actions(),command===real?1:0);
+    const [tag,base,hash,rev]=proof.split('\t');
+    assert(base===expected&&hash!==expected&&rev===first.split('|')[1]);
+    const v2=cli('--current');
+    assert(v2.startsWith('2 '));
+    assert(!exists(job,'next/decision')&&!exists(job,'next/accepted'));
+    assert.equal(await post(job,a),receipt);
+    assert.equal(t.actions(),command===real?1:0);
+    if(command!==real){
+      assert.equal(tag,'X2');
+      assert.deepEqual(files,['']);
+      const response=await post(job,dev.sign(`A1!${dev.key}!approve!${second}`));
+      assert(response.startsWith('R1!unavailable!'));
+      assert(!exists(job,'next/decision'));
+      assert.equal(t.actions(),0);
+      console.log(kind,'read only');
+      return;
+    }
+    assert.equal(tag,'B2');
+    assert.equal(files.length,2);
+    const [type,mode1,mode2,name,old,fresh]=files[0].split('\t');
+    assert(type==='M'&&mode1==='0600'&&mode2==='0600');
+    assert.equal(decode(name),'notes.txt');
+    assert.equal(decode(old),original);
+    assert.equal(decode(fresh),original+'step\n');
+    const alternate=device();
+    await pair(job,alternate,'second');
+    const blocked=await post(job,alternate.sign(`A1!${alternate.key}!approve!${second}`));
+    assert(blocked.startsWith('R1!conflict!'));
+    assert(!exists(job,'next/decision')&&t.actions()===1);
+    if(kind==='change'){
+      const other=join(job,'other');
+      mkdirSync(other,{mode:0o700});
+      write(other,'notes.txt','New work');
+      assert.equal(cli('--update','2',other),'ok 3');
+    }
+    const choice=kind==='deny'?'deny':'approve';
+    const b=dev.sign(`A1!${dev.key}!${choice}!${second}`);
+    const result=await post(job,b);
+    const status=kind==='change'?'stale':'applied';
+    assert(result.startsWith(`R1!${status}!`));
+    const n=kind==='approve'?2:1;
+    assert.equal(t.actions(),n);
+    assert.equal(t.alive(),0);
+    assert.equal(await post(job,a),receipt);
+    assert.equal(await post(job,b),result);
+    assert.equal(t.actions(),n);
+    assert.equal(readFileSync(join(source,'notes.txt'),'utf8'),original);
+    assert.equal(readFileSync(join(v2.slice(2),'notes.txt'),'utf8'),original+'step\n');
+    const live=cli('--current');
+    if(kind==='approve'){
+      assert(live.startsWith('3 '));
+      assert.equal(readFileSync(join(live.slice(2),'notes.txt'),'utf8'),original+'step\nstep\n');
+    }else if(kind==='deny'){
+      assert.equal(live,v2);
+      assert.equal(read(job,'next/outcome'),'denied');
+    }else assert.equal(read(live.slice(2),'notes.txt'),'New work');
+    await stop(host);
+    await launch(job,args);
+    assert.equal(await post(job,a),receipt);
+    assert.equal(await post(job,b),result);
+    assert.equal(t.actions(),n);
+    console.log(kind,'same session, new IDs, no inherited permission, actions',n);
+  }finally{await t.finish()}
+}
+if(import.meta.url===new URL('file://'+process.argv[1]).href){
+  for(const kind of process.argv.length>2?process.argv.slice(2):['approve','change','deny','binary','large','invisible','long'])await exercise(kind);
+}

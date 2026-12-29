@@ -9,6 +9,8 @@ priv struct Project {
     priv lower: str
     priv source: str
     priv seal: str
+    priv pin: str
+    priv n: u64
 }
 
 priv fn checked_program(program: str, args: Vec<str>) -> str
@@ -125,16 +127,24 @@ priv fn selected() -> Project needs { std.sys.Fs }
     let hash = std.sys.Fs.read_text("selected")?
     let source = std.sys.Fs.read_text("$root/source")?
     if hash != std.sys.Fs.read_text("$root/seal")? || hash.len() != 64 { fail Unavailable {} }
-    Project { root: root.clone(), lower: tree_path(root, 1)?, source, seal: hash }
+    let next = std.sys.Fs.exists("resume")?
+    let n = if next { 2u64 } else { 1u64 }
+    let seal = if next { std.sys.Fs.read_text("../after")? } else { hash.clone() }
+    let lower = tree_path(root, n)?
+    if next && (lower != std.sys.Fs.resolve("../output")? || !lower.starts_with("$root/result-")) { fail Unavailable {} }
+    Project { root: root.clone(), lower, source, seal, pin: hash, n }
 }
 
 priv fn pristine(p: Project) -> bool needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Unavailable } {
     if !room(p.root)? || !room(".")? { return false }
-    if !supported_tree(p.source)? || std.sys.Fs.read_text("selected")? != p.seal ||
-        std.sys.Fs.read_text("${p.root}/source")? != p.source || std.sys.Fs.read_text("${p.root}/seal")? != p.seal ||
-        p.root != workspace()? || p.lower != "${p.root}/base" || tree_path(p.root, 1)? != p.lower { return false }
-    seal(p.lower)? == p.seal && seal(p.source)? == p.seal && generation(p.root)? == 1
+    if !supported_tree(p.source)? || std.sys.Fs.read_text("selected")? != p.pin ||
+        std.sys.Fs.read_text("${p.root}/source")? != p.source || std.sys.Fs.read_text("${p.root}/seal")? != p.pin ||
+        p.root != workspace()? || tree_path(p.root, 1)? != "${p.root}/base" ||
+        tree_path(p.root, p.n)? != p.lower { return false }
+    if p.n == 2 && (std.sys.Fs.read_text("../selected")? != p.pin ||
+        std.sys.Fs.read_text("../after")? != p.seal || seal("${p.root}/base")? != p.pin) { return false }
+    seal(p.lower)? == p.seal && seal(p.source)? == p.pin && generation(p.root)? == p.n
 }
 
 priv fn project_mount(p: Project, base: str) -> Vec<str> {
@@ -155,7 +165,11 @@ priv fn project_launch(p: Project) -> std.sys.IoChild
     check.push("--version")
     let _ = projection(p, check)?
     let sandbox = std.os.env("SHH_BWRAP")?
-    launch_droid(Agent { base: base.clone(), sandbox, mount: project_mount(p, base) })?
+    let mount = project_mount(p, base)
+    if std.sys.Fs.exists("sessions")? {
+        for arg in ["--bind", std.sys.Fs.resolve("sessions")?, "/home/user/.factory/sessions"] { mount.push(arg.clone()) }
+    }
+    launch_droid(Agent { base: base.clone(), sandbox, mount })?
 }
 
 priv fn projection(p: Project, helper: Vec<str>) -> str
@@ -207,12 +221,15 @@ priv fn materialize(p: Project) -> str
     let path = "${p.root}/$name"
     let helper: Vec<str> = ["--bind", p.root.clone(), "/publish"]
     for x in sync_tool() { helper.push(x.clone()) }
-    for x in ["-acHS", "--link-dest=/publish/base", "--", "/work/", "/publish/$name/"] {
+    let relative = p.lower[p.root.len()..p.lower.len()]
+    for x in ["-acHS", "--link-dest=/publish$relative", "--", "/work/", "/publish/$name/"] {
         helper.push(x.clone())
     }
     let _ = projection(p, helper)?
     let expected = merged_digest(p)?
-    if expected != "${seal(path)?}  -\n" { return "changed" }
+    let hash = seal(path)?
+    if expected != "$hash  -\n" { return "changed" }
+    put("after", hash)?
     std.sys.Fs.symlink(path, "output")?
     let space = Capacity { managed: true }
     let why = inspect_output(path, p.lower, mut space, std.sys.Fs.stat(path)?.dev, 0)?
@@ -289,7 +306,7 @@ priv fn retire_layers() needs { std.sys.Fs, std.os.Libc, std.sys.Process }
     std.sys.Fs.lock(lock, .Exclusive)?
     if state[0] == "applied" && state[1] != "denied" {
         let output = std.sys.Fs.resolve("output")?
-        if !output.starts_with("${p.root}/result-") || tree_path(p.root, 2)? != output { return }
+        if !output.starts_with("${p.root}/result-") || tree_path(p.root, p.n+1)? != output { return }
     }
     for i in 1u64..generation(p.root)?+1 {
         if tree_path(p.root, i)?.starts_with("$run/") { return }

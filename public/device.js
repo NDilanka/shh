@@ -57,7 +57,7 @@ export async function connect(api, mount) {
   const capacity = 2*1024*1024;
   const input = api.blood_alloc(capacity, 16);
   const output = api.blood_alloc(capacity, 16);
-  let row, selected = '', view = 'home', pairing = fragment;
+  let row, selected = '', recognized = '', view = 'home', pairing = fragment;
   function lastReply() {
     if (!row.verifiedAt) return 'No reply yet';
     const when = new Date(row.verifiedAt);
@@ -67,7 +67,7 @@ export async function connect(api, mount) {
   }
   function step(event, nonce, reply) {
     const data = enc.encode([event, lastReply(), row.key, row.snapshot,
-      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline].join('\n'));
+      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline, recognized].join('\n'));
     if (data.length > capacity) throw Error('Input too long');
     new Uint8Array(api.memory.buffer, input, data.length).set(data);
     const n = api.device(input, data.length, output, capacity);
@@ -159,7 +159,7 @@ export async function connect(api, mount) {
     else mount.textContent = 'Could not verify this device. Open a current pairing link from your computer.';
   }
   function home() {
-    selected = '';
+    selected = recognized = '';
     view = 'home';
     history.replaceState(null, '', location.pathname);
     dispatch('refresh').catch(failed);
@@ -173,7 +173,13 @@ export async function connect(api, mount) {
       else home();
       return;
     }
+    if (action === 'recognize' && view === 'question' && selected) {
+      recognized = selected;
+      draw();
+      return;
+    }
     if (action === 'question' || action === 'last') {
+      recognized = '';
       selected = button.dataset.request || '';
       view = action;
       history.pushState({detail:true}, '', '#request');

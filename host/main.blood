@@ -21,12 +21,19 @@ priv fn wait_for_answer(first: str, files: str, project: Option<Project>) -> str
     let child = if project is .Some(managed) { project_launch(managed)? } else { launch(first)? }
     defer child.abort()
     let buf = std.bytes.Bytes.new()
-    let p = begin(mut child, mut buf, "/work")?
+    let previous = std.sys.Fs.read_text("resume") ?? ""
+    let p = ask(mut child, mut buf, "/work", previous)?
     if !ready(project, files)? { fail Unavailable {} }
-    let q = question(p, files)?
+    let ongoing = std.sys.Fs.exists("sessions")?
+    if ongoing && previous == "" { put("session", p.session)? }
+    let n = if project is .Some(managed) { managed.n } else { 1u64 }
+    let q = scoped_question(p, files, Scope { generation: n })?
+    let readonly = files.starts_with("X2\t") || ongoing && !legible(p.command, false)
+    if readonly { put("read-only", digest(q))? }
     put("question", q)?
+    if readonly { return "read-only" }
     while !std.sys.Fs.exists("decision")? { std.time.sleep(std.time.nanos(20000000)) }
-    let claim = saved()?
+    let claim = saved(".")?
     let answer = claim.split("!")
     if answer.len() != 5 || answer[0] != "claim" || answer[4] != q { fail Unavailable {} }
     if !(ready(project, files) ?? false) { return "stale" }
@@ -46,8 +53,9 @@ priv fn worker() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
     fails { std.sys.IoError, std.os.Errno, std.NotFound, std.Malformed, std.json.Bad, Unavailable } {
     let project: Option<Project> = if std.sys.Fs.exists("selected")? { .Some(selected()?) } else { .None }
     let first = if project is .Some(p) { p.lower.clone() } else { import_workspace()? }
-    let files = if project is .Some(p) { "B1\t${p.seal}\n" } else { evidence(first)? }
+    let files = if project is .Some(p) { project_inputs(p)? } else { evidence(first)? }
     let outcome = wait_for_answer(first, files, project)?
+    if outcome == "read-only" { put("result", "unavailable!!!read-only")?; return }
     if outcome == "stale" { record(".", outcome)? }
     if outcome == "denied" {
         put("result", "applied!denied!!none")?
@@ -64,8 +72,9 @@ priv fn worker() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
     let state = if why != "" { withhold(".", why)? }
         else if !stable { withhold(".", "changed")? }
         else {
-            plan_switch(".", 1)?
-            commit_output(".", workspace()?, 1)?
+            let n = if project is .Some(p) { p.n } else { 1u64 }
+            plan_switch(".", n)?
+            commit_output(".", workspace()?, n)?
         }
     save_result(state, outcome)?
 }
@@ -139,10 +148,14 @@ pub fn trial() needs { Linux, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clo
             fail Unavailable {}
         }
         cleanup()
+        continue_session()?
         return
     }
-    if args.len() == 3 && args[0] == "--project" {
+    if args.len() == 3 && (args[0] == "--project" || args[0] == "--session") {
         select_project(args[1], args[2])?
+        if args[0] == "--session" && !std.sys.Fs.exists("sessions")? {
+            std.sys.Fs.create_dir_mode("sessions", 0o700)?
+        }
     } else if args.len() != 1 || args[0] != "--fixture" {
         std.sys.Stdio.eprintln("Local model trial only. Run --fixture in a fresh private network namespace.")
         fail Unavailable {}
@@ -155,9 +168,18 @@ pub fn trial() needs { Linux, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clo
         defer std.os.close_quiet(move lock)
         std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
         if !std.sys.Fs.exists("result")? {
-            let claim = saved()?
+            let claim = saved(".")?
             let state = if claim.starts_with("claim!") { recover(".", workspace()?, claim[6..claim.len()]) ?? "unknown" } else { "unavailable" }
             save_result(state, std.sys.Fs.read_text("outcome") ?? "")?
+        }
+        if std.sys.Fs.exists("next/question")? && !std.sys.Fs.exists("next/result")? {
+            let second = std.sys.Fs.open("next/worker.lock", .ReadWriteCreateNoFollow)?
+            defer std.os.close_quiet(move second)
+            std.sys.Fs.lock(second, .ExclusiveNonBlocking)?
+            let claim = saved("next")?
+            let state = if claim.starts_with("claim!") { recover("next", workspace()?, claim[6..claim.len()]) ?? "unknown" } else { "unavailable" }
+            let outcome = std.sys.Fs.read_text("next/outcome") ?? ""
+            put("next/result", "$state!$outcome!!summary")?
         }
         cleanup()
         serve(fd)?
