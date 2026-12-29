@@ -210,7 +210,19 @@ priv fn relay(mut stream: link.Stream, input: i32, output: i32, error: i32) -> E
             watch(input, !eof && !outbound.pending(), false),
             watch(target, false, inbound.pending()),
         ]
-        wait(mut events, -1)?
+        if std.os.target() is .Windows {
+            let mask = events[0].events.to_i32()
+                | (events[1].events.to_i32() << 1) | (events[2].events.to_i32() << 1)
+            let active = std.os.with_win32_socket(stream.borrow()) { socket =>
+                Posix.win_wait(socket, mask)
+            } ?? -1
+            if active < 0 { fail .Io }
+            events[0].ready = (active & 5).to_i16()
+            events[1].ready = ((active & 2) >> 1).to_i16()
+            events[2].ready = ((active & 8) >> 1).to_i16()
+        } else {
+            wait(mut events, -1)?
+        }
         if events[0].readable() && !inbound.pending() && inbound.receive(mut stream)? {
             let tag = inbound.data.view_of()[0]
             if tag == FAILED && !inbound.pending() { fail .Spawn }

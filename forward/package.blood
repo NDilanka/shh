@@ -10,5 +10,10 @@ Package {
             c_sources: ["posix.c", "socket.c", "store.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
+        windows: Link {
+            c_sources: ["win_io.c"]
+            c_flags: ["-std=c11", "-O2"]
+            libs: ["ws2_32"]
+        }
     }
 }

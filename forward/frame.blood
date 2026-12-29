@@ -64,12 +64,17 @@ pub fn Frame.header(mut f: Frame, tag: u8, size: u64) {
 priv fn again(code: i32) -> bool { code == std.os.EAGAIN || code == std.os.EINTR }
 
 pub fn Frame.fill(mut f: Frame, fd: i32, tag: u8) -> bool needs { Posix } fails { Error } {
-    let n = Posix.read(fd, mut f.bytes.items.slice_mut(HEADER, BLOCK + HEADER)) catch {
-        std.os.Errno { code } => {
-            if again(code) { return true }
-            fail .Io
+    let n = if std.os.target() is .Windows {
+        Posix.win_read(fd, mut f.bytes.items.slice_mut(HEADER, BLOCK + HEADER))
+    } else {
+        Posix.read(fd, mut f.bytes.items.slice_mut(HEADER, BLOCK + HEADER)) catch {
+            std.os.Errno { code } => {
+                if again(code) { return true }
+                fail .Io
+            }
         }
     }
+    if n < 0 { fail .Io }
     if n == 0 { return false }
     f.header(tag, n.to_u64())
     true
@@ -120,14 +125,18 @@ pub fn Frame.receive(mut f: Frame, mut stream: link.Stream) -> bool needs { std.
 }
 
 pub fn Frame.drain(mut f: Frame, fd: i32) -> bool needs { Posix } fails { Error } {
-    let n = Posix.write(fd, f.data.view_of()[f.offset..f.size]) catch {
-        std.os.Errno { code } => {
-            if again(code) { return true }
-            if code == std.os.EPIPE { return false }
-            fail .Io
+    let n = if std.os.target() is .Windows {
+        Posix.win_write(fd, f.data.view_of()[f.offset..f.size])
+    } else {
+        Posix.write(fd, f.data.view_of()[f.offset..f.size]) catch {
+            std.os.Errno { code } => {
+                if again(code) { return true }
+                if code == std.os.EPIPE { return false }
+                fail .Io
+            }
         }
     }
-    if n == 0 { fail .Io }
+    if n <= 0 { fail .Io }
     f.offset += n.to_u64()
     if f.offset == f.size { f.clear() }
     true
