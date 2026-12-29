@@ -38,3 +38,13 @@ jobs:
           blood check cli/
           blood lint cli/
           python win/cli_tests.py "$out\shh.exe"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $id = [guid]::NewGuid().ToString('N')
+          $stdout = & "$out\shh.exe" --request $id lab -- echo test
+          if ($LASTEXITCODE -ne 255 -or $stdout) { throw 'Expected no work' }
+          $status = & "$out\shh.exe" status lab $id | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 255 -or $status.id -cne $id -or $status.state -ne 'connection') {
+            throw 'Unexpected status result'
+          }
+          Write-Host 'Caller request ID and status refusal matched; no work submitted'
+          exit 0

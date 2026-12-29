@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     assert b"invalid arguments" in invoke("cp", "alpha:file", "beta:file").stderr
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr
     assert b"descriptor" in invoke("--result-fd", "2147483647", "lab", "true").stderr
+    invalid = invoke("--request", "a" * 32, "--result-fd", "999", "lab", "--", "echo", "test")
+    assert not invalid.stdout and b"descriptor" in invalid.stderr and b"Nothing ran" in invalid.stderr
 
     def redirect(name, mode):
         # A CRT-aware launcher must pass the descriptor table, not just a
