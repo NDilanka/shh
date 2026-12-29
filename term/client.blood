@@ -184,12 +184,17 @@ pub fn Client.opener(c: Client) -> (str, Vec<u8>) needs { Sys } {
 
 pub fn Client.session(c: Client) -> str { c.session.clone() }
 
+pub fn create_params(rows: u16, cols: u16) -> Vec<u8> {
+    let c = Client { mode: .Create, tty: -1, session: "" }
+    params(c, (rows.to_u64() << 16) | cols.to_u64()).into_vec()
+}
+
 /// The caller retains the client and authenticates a fresh stream on Resume.
 /// A lost create reply never starts a second job.
 pub fn run(mut client: Client, mut stream: link.Stream) -> link.Continuation needs { Sys, std.sys.Net, std.sys.Stdio } {
     let outcome = pump(mut client, mut stream, Sys.size(client.tty)) ?? .Reconnect
     match outcome {
-        .Exit(status) => .Done { status },
+        .Exit(status) => if (try finish(mut stream, true)).is_ok() { .Done { status } } else { .Unknown },
         .Reconnect if !client.lease.is_empty() => {
             let (kind, params) = client.opener()
             .Resume { kind: move kind, params: move params }
