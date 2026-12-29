@@ -8,6 +8,7 @@ pub enum Error {
     Changed,
     Mismatch,
     Unsafe,
+    LocalInUse,
     Busy,
     Hash,
     Denied,

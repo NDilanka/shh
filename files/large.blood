@@ -89,14 +89,21 @@ priv fn receive_windows(mut s: link.Stream, file: std.os.Fd, size: u64, partial:
     }
 }
 
-priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry)
+priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, single: bool)
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let token = take(mut s, 32)?
     let old = existing(dir, name)?
     if old is .Some(st) && kind(st)? != REGULAR { fail .Unsafe }
     let part = stage_name(name)?
-    let file = stage(dir, name, part, token)?
+    let file = stage(dir, name, part, token) catch {
+        Error.Busy => {
+            // A directory transfer might already have published earlier entries.
+            if single { fail Error.LocalInUse }
+            fail Error.Busy
+        },
+        _ => ?
+    }
     defer std.os.close_quiet(move file)
     let partial = std.sys.stat_size(file.fstat()?).to_u64()
     if partial > e.size { fail .Mismatch }
