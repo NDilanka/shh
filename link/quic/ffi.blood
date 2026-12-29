@@ -230,6 +230,8 @@ pub shareable extern service Native {
 
     priv fn conn_alpn(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "blood_quic_conn_alpn"
 
+    priv fn shh_channel(conn: std.ffi.MutPtr<u8>, leaf: [u8], mut out: [u8]) -> i32 = "blood_quic_shh_channel"
+
     priv fn conn_close_reason(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "blood_quic_conn_close_reason"
 
     priv fn conn_stats(conn: std.ffi.MutPtr<u8>, mut out: RawConnStats) = "blood_quic_conn_stats"

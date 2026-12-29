@@ -236,6 +236,7 @@ pub struct TransportConfig {
 /// `ca_pem`, `ca_file`, or the host's default OpenSSL trust store. Non-empty names are validated
 /// even with `InsecureSkipVerify`, since DNS names are sent as SNI.
 pub struct ClientConfig {
+    pub local: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0),
     pub server_name: str = "",
     pub alpn: Vec<str> = ["h3"],
     pub ca_pem: Option<std.bytes.Bytes> = .None,
