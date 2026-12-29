@@ -1,0 +1,103 @@
+namespace forward
+
+pub struct Invocation {
+    pub host: str = ""
+    pub user: str = ""
+    pub port: u16 = 0
+    pub timeout_seconds: u64 = 0
+    pub probe: bool = false
+    pub git: bool = false
+    pub no_input: bool = false
+    pub script: str = ""
+}
+
+priv fn simple_name(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.len() > 255 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122
+            || b == 45 || b == 46 || b == 95) { return false }
+    }
+    true
+}
+
+priv fn account(mut call: Invocation, user: str) fails { Error } {
+    if !simple_name(user) || (!call.user.is_empty() && call.user != user) { fail .InvalidCommand }
+    call.user = user.clone()
+}
+
+priv fn set_port(mut call: Invocation, text: str) fails { Error } {
+    let port = port_number(text)?
+    if port == 0 || (call.port != 0 && call.port != port) { fail .InvalidCommand }
+    call.port = port
+}
+
+priv fn option(mut call: Invocation, text: str) fails { Error } {
+    let equal = text.find("=") ?? text.len()
+    if equal >= text.len() { fail .InvalidCommand }
+    let name = std.text.ascii_lower_str(text[0..equal].clone())
+    let value = text[equal + 1..].trim()
+    match name {
+        "port" => set_port(mut call, value)?,
+        "user" => {
+            if value.len() > 2 && value.starts_with("\"") && value.ends_with("\"") {
+                account(mut call, value[1..value.len() - 1].clone())?
+            } else { account(mut call, value)? }
+        }
+        "connecttimeout" => {
+            let n = std.num.parse_u64(value) ?? 0
+            if n == 0 || n > 86400 || call.timeout_seconds != 0 { fail .InvalidCommand }
+            call.timeout_seconds = n
+        }
+        "sendenv" if value == "GIT_PROTOCOL" => call.git = true,
+        "preferredauthentications" if value == "publickey"
+            || value == "gssapi-with-mic,gssapi-keyex,hostbased,publickey" => (),
+        "batchmode" | "stricthostkeychecking" if value == "yes" => (),
+        "numberofpasswordprompts" if value == "1" || value == "0" => (),
+        "kbdinteractiveauthentication" | "passwordauthentication" | "forwardagent" if value == "no" => (),
+        _ => fail .InvalidCommand,
+    }
+}
+
+/// Parse only explicit SSH-tool calls; native `host -- argv` never passes here.
+pub fn compatibility(args: Vec<str>) -> Invocation fails { Error } {
+    let call = Invocation {}
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") {
+        let arg = args[i]
+        i += 1
+        if arg == "--" { break }
+        if arg == "-T" { continue }
+        if arg == "-G" { call.probe = true; continue }
+        if arg == "-n" { call.no_input = true; continue }
+        if !arg.starts_with("-o") && !arg.starts_with("-p") && !arg.starts_with("-l") { fail .InvalidCommand }
+        let text = if arg.len() > 2 { arg[2..].clone() } else {
+            if i >= args.len() { fail .InvalidCommand }
+            i += 1
+            args[i - 1].clone()
+        }
+        if arg.starts_with("-p") { set_port(mut call, text)? }
+        else if arg.starts_with("-l") { account(mut call, text)? }
+        else { option(mut call, text)? }
+    }
+    if i == args.len() { fail .InvalidCommand }
+    let parts = args[i].split("@")
+    if parts.len() == 2 { account(mut call, parts[0])? }
+    if parts.is_empty() || parts.len() > 2 || !simple_name(parts[parts.len() - 1]) { fail .InvalidCommand }
+    call.host = parts[parts.len() - 1].clone()
+    if i + 1 == args.len() && !call.probe { fail .InvalidCommand }
+    call.script = std.text.join(args.slice(i + 1, args.len()), " ")
+    call
+}
+
+/// Invoke only after matching the requested user and port to the paired alias.
+pub fn tool(mut stream: link.Stream, call: Invocation, protocol: str) -> Exit
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    if call.probe { fail .InvalidCommand }
+    let params = command([call.script.clone()], true)?
+    if call.git && !protocol.is_empty() {
+        if protocol != "version=2" { fail .InvalidCommand }
+        params[0] = 2
+    }
+    execute(mut stream, params, if call.no_input { -1 } else { 0 }, 1, 2)?
+}

@@ -2,6 +2,7 @@ Workspace {
     members: [
         "app",
         "forward",
+        "forward/lab",
         "link",
         "link/quic",
         "cli",

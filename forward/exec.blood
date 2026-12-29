@@ -34,7 +34,7 @@ pub fn command(argv: Vec<str>, shell: bool) -> Vec<u8> fails { Error } {
 pub fn valid(params: [u8]) -> bool {
     if params.len() < 2 || params.len() > 65000 || params[params.len() - 1] != 0 { return false }
     if params[0] == 0 { return params[1] != 0 }
-    if params[0] != 1 { return false }
+    if params[0] != 1 && params[0] != 2 { return false }
     for i in 1..params.len() - 1 {
         if params[i] == 0 { return false }
     }
@@ -46,6 +46,7 @@ priv fn start(params: [u8], shell: str) -> Child needs { Posix } fails { Error }
     if params[0] == 0 { return spawn(params[1..params.len()]) }
     if !shell.starts_with("/") || shell.contains("\0") { fail .InvalidCommand }
     let args = std.bytes.Bytes.new()
+    if params[0] == 2 { args.push_str("/usr/bin/env\0GIT_PROTOCOL=version=2\0") }
     args.push_str(shell)
     args.push_str("\0-c\0")
     args.push_bytes(params[1..params.len()])
@@ -73,7 +74,7 @@ pub fn Child.result(mut child: Child, mut frame: Frame) -> bool needs { Posix } 
     true
 }
 
-priv fn pump(mut stream: link.Stream, mut child: Child) needs { Posix, std.sys.Net } fails { Error } {
+priv fn pump(mut stream: link.Stream, mut child: Child, cancel: i32) -> bool needs { Posix, std.sys.Net } fails { Error } {
     let fd = stream.borrow().raw_fd()
     let inbound = Frame.new()
     let outbound = Frame.new()
@@ -83,7 +84,7 @@ priv fn pump(mut stream: link.Stream, mut child: Child) needs { Posix, std.sys.N
     loop {
         let drained = child.output < 0 && child.error < 0
         if drained && !outbound.pending() {
-            if done { return }
+            if done { return true }
             done = child.result(mut outbound)?
         }
         let events = [
@@ -91,11 +92,13 @@ priv fn pump(mut stream: link.Stream, mut child: Child) needs { Posix, std.sys.N
             watch(child.input, false, inbound.pending()),
             watch(child.output, !outbound.pending(), false),
             watch(child.error, !outbound.pending(), false),
+            watch(cancel, true, false),
         ]
         // Keep the stream watched for a reset even with a full input pipe.
         events[0].fd = fd
         events[0].events = events[0].events | 8192
         wait(mut events, if drained && !done { 10 } else { -1 })?
+        if events[4].readable() { return false }
         if events[0].ready & 8248 != 0 { fail .Unknown }
         if events[0].writable() { outbound.send(mut stream)? }
         if events[0].readable() && !inbound.pending() && inbound.receive(mut stream)? {
@@ -123,6 +126,11 @@ priv fn pump(mut stream: link.Stream, mut child: Child) needs { Posix, std.sys.N
 /// Dispatch only after the link has checked the current user's exec grant.
 pub fn serve(mut stream: link.Stream, request: link.Request, shell: str)
     needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
+    serve_exec(mut stream, request, shell, -1)?
+}
+
+priv fn serve_exec(mut stream: link.Stream, request: link.Request, shell: str, cancel: i32)
+    needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
     if request.kind != "exec" || !request.principal.has("exec") {
         stream.refuse(403, "exec not permitted")?
         fail .Refused
@@ -137,7 +145,10 @@ pub fn serve(mut stream: link.Stream, request: link.Request, shell: str)
     stream.set_nonblocking(true)?
     let child = start(request.params, shell)?
     defer child.dispose()
-    pump(mut stream, mut child)?
+    if !pump(mut stream, mut child, cancel)? {
+        if !child.stop() { fail .Unknown }
+        return
+    }
     stream.set_nonblocking(false)?
     stream.finish()?
     // Drain in-flight input after an early exit so close cannot reset the reply.
@@ -148,6 +159,11 @@ pub fn serve(mut stream: link.Stream, request: link.Request, shell: str)
 pub fn client(mut stream: link.Stream, args: Vec<str>, shell: bool, input: i32, output: i32, error: i32) -> Exit
     needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
     let params = command(args, shell)?
+    execute(mut stream, params, input, output, error)?
+}
+
+priv fn execute(mut stream: link.Stream, params: [u8], input: i32, output: i32, error: i32) -> Exit
+    needs { Posix, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError } {
     stream.open("exec", params)?
     if stream.reply()? is .Refuse { .. } { fail .Refused }
     let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }

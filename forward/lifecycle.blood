@@ -1,0 +1,93 @@
+namespace forward
+
+pub enum Policy {
+    Exec { shell: str }
+    Forward { route: Route, ports: Vec<u16> }
+    Jump { name: str, target: std.sys.SocketAddr }
+}
+
+pub struct Client {
+    pub args: Vec<str>
+    pub shell: bool
+    priv sent: bool = false
+}
+
+pub fn Client.new(args: Vec<str>, shell: bool) -> Client {
+    Client { args: args.clone(), shell }
+}
+
+pub fn run(mut state: Client, mut stream: link.Stream) -> link.Continuation
+    needs { Posix, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    if state.sent { return .Unknown }
+    state.sent = true
+    let result = client(mut stream, state.args, state.shell, 0, 1, 2) catch {
+        Error.Refused | Error.InvalidCommand | Error.Spawn => {
+            std.sys.Stdio.eprintln("shh: command was refused or could not start")
+            return .Done { status: 255 }
+        }
+        std.sys.IoError { .. } | Error.Unknown | Error.Protocol | Error.Io => return .Unknown,
+    }
+    if result is .Signal(n) { std.sys.Stdio.eprintln("shh: remote signal $n") }
+    .Done { status: result.status() }
+}
+
+priv fn supported(worker: link.Worker) -> bool {
+    simple_name(worker.id) && worker.generation > 0 && !worker.owner.is_empty() && worker.socket.starts_with("/")
+        && (worker.kind == "exec" || worker.kind == "jump" || worker.kind == "forward-local"
+            || worker.kind == "forward-reverse" || worker.kind == "forward-dynamic" || worker.kind == "forward-unix")
+}
+
+priv fn receipt(w: link.Worker) -> str { "stopped ${w.id} ${w.generation}\n" }
+
+/// Register one fresh private socket per live worker. There is no attachment
+/// or replay path: ordinary stream loss also tears down these jobs.
+pub fn serve_live(mut stream: link.Stream, req: link.Request, worker: link.Worker, policy: Policy)
+    needs { Posix, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Unix } fails { Error, std.sys.IoError } {
+    if !supported(worker) || worker.kind != req.kind || worker.owner != req.principal.device
+        || worker.generation != req.principal.generation {
+        stream.refuse(403, "invalid worker grant")?
+        fail .Refused
+    }
+    let control = std.sys.Unix.listen_with_mode(worker.socket, 1, 0o600)?
+    defer { let _ = try std.sys.Fs.remove(worker.socket) }
+    defer std.sys.Net.close_quiet(move control)
+    let cancel = control.borrow().raw_fd()
+    match policy {
+        .Exec { shell } => serve_exec(mut stream, req, shell, cancel)?,
+        .Forward { route, ports } => serve_forward(mut stream, req, route, ports, cancel)?,
+        .Jump { name, target } => serve_jump(mut stream, req, name, target, cancel)?,
+    }
+    std.sys.Net.set_nonblocking(control, true)?
+    let peer = std.sys.Unix.accept(control) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { return }
+            fail .Io
+        }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    if std.sys.Unix.peer(peer)?.uid() != Posix.uid() { fail .Refused }
+    std.sys.Net.send(peer, std.bytes.of_str(receipt(worker)))?
+}
+
+priv fn confirm(worker: link.Worker) -> bool needs { Posix, std.sys.Net, std.sys.Unix }
+    fails { Error, std.sys.IoError } {
+    let fd = std.sys.Unix.connect(worker.socket)?
+    defer std.sys.Net.close_quiet(move fd)
+    if std.sys.Unix.peer(fd)?.uid() != Posix.uid() { return false }
+    let expected = std.bytes.of_str(receipt(worker))
+    let data = std.bytes.Bytes.new()
+    while data.len() < expected.len() {
+        let events = [watch(fd.borrow().raw_fd(), true, false)]
+        wait(mut events, 3000)?
+        if !events[0].readable() { return false }
+        let need = expected.len() - data.len()
+        if std.sys.Net.recv_upto(fd, mut data, need)? == 0 { return false }
+    }
+    data.view_of().eq(expected.view_of())
+}
+
+pub fn revoke(worker: link.Worker, removal: link.Revocation) -> link.Cleanup
+    needs { Posix, std.sys.Net, std.sys.Unix } {
+    if !supported(worker) || !removal.owns(worker) { return .Incomplete }
+    if confirm(worker) ?? false { .Stopped } else { .Incomplete }
+}

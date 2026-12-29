@@ -13,7 +13,7 @@ test "preserve literal words and distinguish shell text" {
 test "host refuses unsupported mode, missing terminator and ambiguous shell" {
     provide { std.sys.Host, Posix } {
         let principal = link.Principal { device: "test", generation: 1, rights: ["exec"] }
-        for bytes in ["\x02id\0", "\0id", "\x01id\0other\0"] {
+        for bytes in ["\x03id\0", "\0id", "\x01id\0other\0"] {
             let (client, host) = link.pair()?
             defer client.close()
             defer host.close()

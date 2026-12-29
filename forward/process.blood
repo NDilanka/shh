@@ -1,6 +1,8 @@
 namespace forward
 
 pub shareable extern service Posix {
+    priv fn uid() -> u32 = "geteuid"
+    priv fn config(home: [u8]) -> i32 = "shh_forward_config"
     priv fn spawn(args: [u8], mut input: i32, mut output: i32, mut error: i32) -> i32 = "shh_forward_spawn"
     priv fn close(fd: i32) -> i32 = "close"
     priv fn kill(pid: i32, sig: i32) -> i32 = "kill"
@@ -8,9 +10,15 @@ pub shareable extern service Posix {
     priv fn poll(@ptr mut fds: [Event], count: u64, millis: i32) -> i32 fails { std.os.Errno } = "poll"
     priv fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
     priv fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
+    priv fn socket(port: u16, path: [u8], listen: bool, mut bound: u16, mut inode: u64) -> i32 = "shh_forward_socket"
+    priv fn accept(fd: i32) -> i32 fails { std.os.Errno } = "shh_forward_accept"
+    priv fn connected(fd: i32) -> bool = "shh_forward_connected"
+    priv fn abort(fd: i32) = "shh_forward_abort"
+    priv fn unlink(path: [u8], inode: u64) -> bool = "shh_forward_unlink"
+    priv fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
 }
 
-pub struct Child {
+pub linear struct Child {
     priv pid: i32 = -1
     priv input: i32 = -1
     priv output: i32 = -1
@@ -24,24 +32,32 @@ priv fn close_fd(mut fd: i32) needs { Posix } {
     }
 }
 
-pub fn Child.dispose(mut child: Child) needs { Posix } {
+pub fn Child.dispose(move child: Child) needs { Posix } {
+    let _ = child.stop()
+    let Child { .. } = move child
+}
+
+pub fn Child.stop(mut child: Child) -> bool needs { Posix } {
     close_fd(mut child.input)
     close_fd(mut child.output)
     close_fd(mut child.error)
     if child.pid > 0 {
         let _ = Posix.kill(-child.pid, 1)
-        let _ = Posix.kill(-child.pid, 9)
+        let killed = Posix.kill(-child.pid, 9) == 0
         let status: i32 = 0
         loop {
             let _ = Posix.waitpid(child.pid, mut status, 0) catch {
                 std.os.Errno { code } => {
                     if code == std.os.EINTR { continue }
-                    return
+                    child.pid = -1
+                    return false
                 }
             }
-            return
+            child.pid = -1
+            return killed
         }
     }
+    true
 }
 
 priv fn spawn(args: [u8]) -> Child needs { Posix } {
