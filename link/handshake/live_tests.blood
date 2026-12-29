@@ -1,0 +1,117 @@
+namespace handshake
+
+priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready: std.sync.Channel<u64>,
+    stop: std.sync.Atomic<u64>, revoking: std.sync.Channel<link.Revocation>) -> u64
+    needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
+    let s = quic.Server.bind(std.sys.SocketAddr.localhost(0), cfg) catch {
+        e => { let _ = ready.send(0); fail e }
+    }
+    defer s.close()
+    let _ = ready.send(s.local_addr().port().to_u64())
+    let peers: Map<u64, Peer> = Map.new()
+    let closed: u64 = 0
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while stop.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        s.drive_once(2)?
+        while s.next_event() is .Some(ev) {
+            if ev is .PeerConnected { conn_id, .. } { peers.insert(conn_id, Peer.new(conn_id)) }
+            if ev is .PeerClosed { conn_id, .. } { let _ = peers.remove(conn_id) }
+            if ev is .StreamReadable { conn_id, stream_id, .. } {
+                let .Some(peer) = peers.remove(conn_id) else { continue }
+                let result: Option<Option<link.Principal>> = try peer.readable(mut s, stream_id, root, machine)
+                if result.is_none() {
+                    let _ = try s.close_conn(conn_id, 2, "refused")
+                    continue
+                }
+                if result is .Some(.Some(principal)) {
+                    assert principal.has("exec")
+                    let req = std.bytes.Bytes.new()
+                    let r = s.stream_read(conn_id, stream_id, mut req, 16)?
+                    assert r.fin && req.view_of().eq(b"live")
+                    assert s.stream_write(conn_id, stream_id, b"ok", true)? == 2
+                }
+                peers.insert(conn_id, move peer)
+            }
+        }
+        if revoking.try_recv() is .Ok(removal) {
+            let ids = peers.keys_view().to_vec()
+            for id in ids {
+                let .Some(peer) = peers.remove(id) else { continue }
+                if peer.revoke(mut s, removal)? { closed += 1 } else { peers.insert(id, move peer) }
+            }
+        }
+    }
+    closed
+}
+
+priv fn check_live(mut c: quic.Client) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
+    let id = c.open_bidi_stream()?
+    c.stream_write_all(id, b"live", true)?
+    let response = std.bytes.Bytes.new()
+    let _ = c.stream_read_to_end(id, mut response, 16, 2000)?
+    assert response.view_of().eq(b"ok")
+}
+
+test "live enrollment, fresh sign-in and selective device removal" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, quic.Native, std.os.Libc, LinuxStore, std.sys.SystemFs,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-live")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let host = "$root/machine"
+        let client = "$root/client"
+        let machine = start(host, "127.0.0.1", 0)?
+        let config = quic.ServerConfig {
+            cert_pem: pem(false, machine.der)?, key_pem: pem(true, machine.seed)?, alpn: ["shh/1"],
+        }
+        let ready = std.sync.Channel.new<u64>(1)
+        defer ready.release()
+        let removing = std.sync.Channel.new<link.Revocation>(1)
+        defer removing.release()
+        let stop = std.sync.Atomic.new(0u64)
+        scope {
+            let task = fork { exercise_host(host, machine, config, ready, stop, removing) ?? std.u64.MAX }
+            errdefer { stop.store(1, .Release); let _ = task.join() }
+            let port = ready.recv()?
+            assert port != 0
+            set_port(host, port.to_u16())?
+            let local = std.sys.SocketAddr.localhost(0)
+            for alias in ["one", "two"] {
+                let invitation = invite(host, Grant { label: "fixture", rights: ["exec"] })?
+                let login = prepare(client, alias, invitation)?
+                let pair = dial(login, local)?
+                pair.close(0, "enrolled")
+            }
+            let a = dial(lookup(client, "one")?, local)?
+            defer a.close(0, "done")
+            let b = dial(lookup(client, "two")?, local)?
+            defer b.close(0, "done")
+            check_live(mut a)?
+            check_live(mut b)?
+            let batch: Vec<quic.Client> = Vec.with_capacity(98)
+            defer std.Vec.drain_with(move batch) { move c => c.close(0, "done") }
+            let login = lookup(client, "two")?
+            for _ in 0..98 {
+                let c = dial(login, local)?
+                batch.push(move c)
+            }
+            for i in 0..batch.len() { check_live(mut batch[i])? }
+            let list = devices(host)?
+            assert list.len() == 2
+            let removal = remove(host, list[0].id)?
+            let _ = removing.send(removal.clone())
+            let deadline = std.sys.Clock.now() + 2000000000
+            while !a.is_closed() && std.sys.Clock.now() < deadline { let _ = try a.drive_once(2) }
+            assert a.is_closed()
+            check_live(mut b)?
+            let retry: Option<quic.Client> = try dial(lookup(client, "one")?, local)
+            match move retry {
+                .Some(c) => { c.destroy(); assert false },
+                .None => (),
+            }
+            stop.store(1, .Release)
+            assert task.join_ok() == 1
+        }
+    }
+}

@@ -1,0 +1,52 @@
+namespace handshake
+
+/// One instance per live QUIC peer. The caller drops this object and all
+/// corresponding worker streams on any error or peer close.
+pub struct Peer {
+    priv id: u64
+    priv opener: std.bytes.Bytes
+    priv authenticated: bool
+    priv identity: Option<link.Principal>
+}
+
+pub fn Peer.new(id: u64) -> Peer {
+    Peer { id, opener: std.bytes.Bytes.new(), authenticated: false, identity: .None }
+}
+
+/// Use on StreamReadable. None means no work may be dispatched; a paired
+/// peer must always reconnect before it can request a feature.
+pub fn Peer.readable(mut p: Peer, mut server: quic.Server, stream: quic.StreamId, root: str, machine: Machine)
+    -> Option<link.Principal> needs { quic.Native, OpenSSL, std.sys.Clock, std.os.Libc }
+    fails { Error, quic.Error, std.os.Errno } {
+    if !stream.is_client_initiated() || !stream.is_bidirectional() { fail .Refused }
+    if stream.raw() != 0 {
+        let .Some(principal) = p.identity else { fail .Refused }
+        return .Some(current(root, principal)?.principal())
+    }
+    if p.authenticated { fail .Refused }
+    let remaining = 1025 - p.opener.len()
+    let got = server.stream_read(p.id, stream, mut p.opener, remaining)?
+    if p.opener.len() > 1024 { fail .Protocol }
+    if !got.fin { return .None }
+    let binding = server.channel(p.id)?
+    let verified = credentials(p.opener, machine.der, binding) catch { _ => fail Error.Refused }
+    p.opener.truncate_zeroize(0)
+    let device = authorize(root, verified)?
+    confirm(mut server, p.id)?
+    p.authenticated = true
+    if device is .Some(d) { p.identity = .Some(d.principal()) }
+    .None
+}
+
+pub fn Peer.principal(p: Peer) -> Option<link.Principal> { p.identity.clone() }
+
+/// Returns true only for the peer this revocation closed. The daemon must
+/// also terminate its local endpoints and get acknowledgments from workers.
+pub fn Peer.revoke(mut p: Peer, mut server: quic.Server, removal: link.Revocation) -> bool
+    needs { quic.Native, std.sys.Net, std.sys.Clock } fails { quic.Error } {
+    let .Some(principal) = p.identity else { return false }
+    if principal.device != removal.device || principal.generation != removal.generation { return false }
+    p.identity = .None
+    server.close_conn(p.id, 1, "permission removed")?
+    true
+}
