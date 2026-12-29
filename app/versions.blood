@@ -15,34 +15,54 @@ priv fn clear_text(value: str, multiline: bool) -> bool {
     true
 }
 
-priv fn quoted(hex: str, multiline: bool) -> str fails { std.Malformed, Invalid } {
-    let value = plain(hex)?
-    if !clear_text(value, multiline) { fail Invalid {} }
-    escape(std.json.encode(value))
-}
-
-priv fn version_side(label: str, mode: str, hex: str) -> str fails { std.Malformed, Invalid } {
+priv fn version_text(mode: str, hex: str) -> str fails { std.Malformed, Invalid } {
     if mode == "" {
         if hex != "" { fail Invalid {} }
-        return "<label>$label · file absent</label>"
+        return ""
     }
     if mode.len() != 4 || mode.byte(0) != 48 { fail Invalid {} }
     for i in 1u64..4u64 {
         if mode.byte(i) < 48 || mode.byte(i) > 55 { fail Invalid {} }
     }
-    "<label>$label · $mode</label><code>${quoted(hex, true)?}</code>"
+    let text = plain(hex)?
+    if !clear_text(text, true) { fail Invalid {} }
+    text
+}
+
+priv fn version_side(label: str, mode: str, text: str) -> str {
+    if mode == "" { return "<label>$label · file absent</label>" }
+    "<label>$label · $mode</label><code>${escape(std.json.encode(text))}</code>"
+}
+
+priv fn permission_change(before: str, after: str) -> str {
+    if before == "" || after == "" { return "" }
+    let html = ""
+    for i in 1u64..4u64 {
+        let a = before.byte(i) - 48
+        let b = after.byte(i) - 48
+        let who = if i == 1 { "Owner" } else if i == 2 { "Group" } else { "Others" }
+        for bit in [1u8, 2, 4] {
+            if a / bit % 2 != b / bit % 2 {
+                let state = if b / bit % 2 == 1 { "now" } else { "no longer" }
+                let word = if bit == 1 { "executable" } else if bit == 2 { "writable" } else { "readable" }
+                html.push("<p>$who: $state $word</p>")
+            }
+        }
+    }
+    html
 }
 
 priv struct Versions {
     priv full: str = ""
     priv overview: str = ""
     priv limited: bool = false
+    priv has_changes: bool = false
 }
 
 priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
     if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
     let full = ""
-    let tabs = ""
+    let links = ""
     let panels = ""
     let bytes = 0u64
     let lines = 0u64
@@ -54,28 +74,29 @@ priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
         if row.len() != 6 || row[0] != "M" || row[1] == "" && row[2] == "" || row[3] == "" || bytes > 98304 {
             fail Invalid {}
         }
-        let file = quoted(row[3], false)?
-        let a = version_side("Before", row[1], row[4])?
-        let b = version_side("Now", row[2], row[5])?
-        full.push("<div class='file'><h2>$file</h2>$a$b</div>")
-        if limited || row[1] == row[2] && row[4] == row[5] { continue }
-        let before = plain(row[4])?
-        let after = plain(row[5])?
+        let path = plain(row[3])?
+        if !clear_text(path, false) { fail Invalid {} }
+        let before = version_text(row[1], row[4])?
+        let after = version_text(row[2], row[5])?
+        let a = version_side("Before", row[1], before)
+        let b = version_side("Now", row[2], after)
+        full.push("<div class='file'><h2>${escape(std.json.encode(path))}</h2>$a$b</div>")
+        if limited || row[1] == row[2] && before == after { continue }
         let diff: Option<Diff> = try hunk(before, after)
         if diff is .Some(d) {
             lines += d.lines
             if lines > 4096 { limited = true; continue }
-            let status = if row[1] == "" { "New · ${row[2]}" }
+            let status = if row[1] == "" { "New" }
                 else if row[2] == "" { "Deleted" }
-                else if row[1] != row[2] { "${row[1]} → ${row[2]}" }
+                else if row[1] != row[2] { "Permissions" }
                 else { "" }
             let net = if before == after { "" } else if d.additions == 0 && d.removals == 0 { "Line ending" }
                 else { "<b>+${d.additions}</b> <b>−${d.removals}</b>" }
-            let path = show_hex(row[3])?
-            tabs.push("<button class='pick' aria-controls='edit$count'><span>$path</span><small>$status</small><span>$net</span></button>")
+            let label = escape(path)
+            links.push("<a class='pick' href='#edit$count'><span>$label</span><small>$status</small><span>$net</span></a>")
             let note = if before == after && before == "" && (row[1] == "" || row[2] == "") { "Empty file" }
-                else if before == after { "Permissions changed. Text is unchanged." } else { "" }
-            panels.push("<div class='hunk' id='edit$count' hidden>$note${d.html}</div>")
+                else if before == after { "Text is unchanged." } else { "" }
+            panels.push("<div class='edit'><h3 id='edit$count' tabindex='-1'>$label</h3>${permission_change(row[1], row[2])}<div class='hunk'>$note${d.html}</div></div>")
             count += 1
         } else { limited = true }
     }
@@ -83,9 +104,9 @@ priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
         else {
             let title = if count == 1 { "1 file changed" } else { "$count files changed" }
             let key = if panels.contains("·") || panels.contains("↵") { "<small>· space &nbsp; ↵ blank line</small>" } else { "" }
-            "<h2>$title</h2><div class='picks'>$tabs</div>$panels$key"
+            "<h2>$title</h2><nav class='picks' aria-label='Changed files'>$links</nav>$key$panels"
         }
-    Versions { full, overview, limited }
+    Versions { full, overview, limited, has_changes: count != 0 && !limited }
 }
 
 priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool, confirmed: bool) -> bool fails { std.Malformed, Invalid } {
@@ -107,8 +128,15 @@ test "full versions retain newlines, quotes, removed files and empty creations" 
 
 test "mode-only changes and same-byte rewrites never invent changed lines" {
     let v = versions(["header", "identity", "M\t0600\t0700\t61\t61\t61", ""])?
-    assert v.overview.contains("0600 → 0700") && v.overview.contains("Text is unchanged")
+    assert v.overview.contains("Owner: now executable") && !v.overview.contains("0700") && v.overview.contains("Text is unchanged")
     let identical = versions(["header", "identity", "M\t0600\t0600\t61\t61\t61", ""])?
     assert identical.overview.contains("No files changed")
     assert identical.full.contains("Before")
+}
+
+test "permission summaries cover all affected groups and access" {
+    let memo = permission_change("0641", "0452")
+    assert memo.contains("Owner: no longer writable") && memo.contains("Group: now executable")
+    assert memo.contains("Others: no longer executable") && memo.contains("Others: now writable")
+    assert permission_change("0600", "") == ""
 }

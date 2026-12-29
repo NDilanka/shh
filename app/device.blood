@@ -44,6 +44,7 @@ priv struct Review {
     priv files: str
     priv grant: str
     priv previous: str
+    priv changes: bool
     priv blocked: bool
     priv baseline: str
     priv provenance: str
@@ -59,6 +60,7 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
     let h = rows[0].split("\t")
     if h.len() != 8 || h[0] != "E1" || h[1].len() != 2 || h[1] < "01" || h[1] > "20" || h[4] != "droid" { fail Invalid {} }
     let previous = ""
+    let changes = false
     let blocked = false
     let baseline = ""
     let overview = ""
@@ -81,6 +83,7 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
         let v = if blocked { Versions {} } else { versions(rows)? }
         blocked = blocked || v.limited
         overview = v.overview.clone()
+        changes = v.has_changes
         files = "<label>Selected baseline</label><code>$baseline</code><label>Generation 2 · not a new baseline</label><code>${version[2]}</code><label>Previous approval</label><code>$previous</code>${v.full}"
     } else {
         overview = show_files(rows, 1, false)?
@@ -98,7 +101,7 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
     let origin = "Droid · ${escape(h[1])} · ${escape(h[2])} · generation ${escape(h[3])}\nSession $session\nRequest $rpc\nTool $tool\nRevision ${q[1]}"
     let dir = show_hex(q[5])?
     let directory = if dir == "." { "/work" } else { "/work/$dir" }
-    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), overview, files, previous, blocked, baseline, grant: show_hex(q[6])?, provenance: origin }
+    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), overview, files, previous, changes, blocked, baseline, grant: show_hex(q[6])?, provenance: origin }
 }
 
 priv fn identity(r: Review) -> str {
@@ -163,7 +166,7 @@ priv fn home(queue: Vec<Item>, history: bool) -> str fails { std.Malformed, Inva
     "<main class='dashboard'><div>$title$cards$link</div><div class='support'>$support$limits</div></main><footer>SSH, rearranged. Your agents stay quiet until they need you.</footer>"
 }
 
-priv fn inspect(r: Review, allowed: bool, recognized: bool) -> str {
+priv fn inspect(r: Review, allowed: bool, seen: bool) -> str {
     let scope = "<div class='permit'>${icon("shield")}<p>This command can run once on this version. It can read or change the whole private copy, not your originals.</p></div>"
     let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}\nOutput limit: 1 GiB and 100,000 entries</code>${r.files}</details>"
     let warning = if r.blocked {
@@ -171,15 +174,21 @@ priv fn inspect(r: Review, allowed: bool, recognized: bool) -> str {
     } else if !allowed {
         "<div class='flag'>Read only</div><p>Check this baseline and the previous signed answer on your trusted computer before continuing.</p>"
     } else { "" }
-    let buttons = if !allowed { "" } else if r.previous != "" && !recognized {
-        "<p class='review-hint' hidden>Open each file to review its changes.</p><button class='secondary wide' data-action='recognize' disabled>I recognize this version</button>"
-    } else {
-        "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
+    let buttons = ""
+    if allowed {
+        let hint = if !r.changes { "" } else {
+            let text = if seen { "Ready to approve" } else { "Reach the end of the changes to approve." }
+            "<p id='review-status' role='status'>$text</p>"
+        }
+        let guard = if r.changes { " aria-describedby='review-status'" } else { "" }
+        let disabled = if r.changes && !seen { " disabled" } else { "" }
+        buttons = "<div class='review-bar'>$hint<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'$guard$disabled>Approve once</button></div></div>"
     }
+    let end = if r.changes && allowed { "<p id='review-end' tabindex='0'>End of changes</p>" } else { "" }
     let title = if r.previous == "" { "Run this command?" } else { "Run on this version?" }
     let cmd = "<label>Exact command · ${r.directory}</label>${actual_command(r)}"
     let intro = "${back()}${identity(r)}<h1>$title</h1>$cmd"
-    let content = "$warning<div class='inputs'>${r.overview}</div>$proof$scope"
+    let content = "$warning<div class='inputs'>${r.overview}$end</div>$proof$scope"
     "<main class='focus review'>$intro<article class='details'>$content</article>$buttons</main>"
 }
 
@@ -288,9 +297,9 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
             let r = review(item.question)?
             if r.revision != selected { continue }
             let allowed = !r.blocked && f[9] == r.baseline && previous_matches(r, receipt, proof, resolved && fields[3] == "applied")?
-            let recognized = r.previous == "" || f[10] == r.revision
-            if event == "question" { return "${header(label)}${inspect(r, allowed, recognized)}" }
-            if !allowed || !recognized { fail Invalid {} }
+            let seen = !r.changes || f[10] == r.revision
+            if event == "question" { return "${header(label)}${inspect(r, allowed, seen)}" }
+            if !allowed || event == "approve" && !seen { fail Invalid {} }
             if proof && receipt[6] == item.question { fail Invalid {} }
             return "A1!$key!$event!${item.question}"
         }

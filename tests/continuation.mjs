@@ -28,6 +28,10 @@ export async function setup(kind){
     write(source,'config.ini','[worker]\nqueue = tests\nworkers = 2\nretry = off\n');
     write(source,'obsolete.txt','Old steps\n');
   }
+  if(kind==='many'){
+    for(let i=1;i<20;i++)write(source,'file-'+String(i).padStart(2,'0')+'.txt','before\n');
+  }
+  if(kind==='many-lines')write(source,'notes.txt','old\n'.repeat(300));
   if(kind==='complex')write(source,'notes.txt','old\n'.repeat(520));
   write(source,'step.py',`import socket,os,time
 from pathlib import Path
@@ -36,6 +40,8 @@ ${kind==='oversize'?"if 'step' in Path('notes.txt').read_text(): open('full','wb
 ${kind==='multi'?`Path('config.ini').write_text('[worker]\\nqueue = tests\\nworkers = 4\\nretry = off\\n')
 Path('notes.txt').chmod(0o700)
 Path('obsolete.txt').unlink(missing_ok=True)`:''}
+${kind==='many'?"for f in Path('.').glob('file-*.txt'): f.write_text('after\\n')":''}
+${kind==='many-lines'?"Path('notes.txt').write_text('new\\n' * 300)":''}
 ${kind==='complex'?"Path('notes.txt').write_text('new\\n' * 520)":''}
 ${kind==='unchanged'?'':"with Path('notes.txt').open('a') as f: f.write('step\\n')"}
 if not os.fork():
