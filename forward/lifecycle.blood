@@ -55,7 +55,7 @@ pub fn serve_live(mut stream: link.Stream, req: link.Request, worker: link.Worke
     let cancel = control.borrow().raw_fd()
     match policy {
         .Exec { shell } => serve_exec(mut stream, req, shell, cancel)?,
-        .Tracked { shell, store } => dispatch(mut stream, req, shell, store, cancel)?,
+        .Tracked { shell, store } => dispatch(mut stream, req, shell, store, cancel, DEFAULT_CLAIMS)?,
         .Forward { route, ports } => serve_forward(mut stream, req, route, ports, cancel)?,
         .Jump { name, target } => serve_jump(mut stream, req, name, target, cancel)?,
     }

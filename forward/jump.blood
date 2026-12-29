@@ -50,10 +50,17 @@ priv fn datagrams(mut stream: link.Stream, udp: std.os.Fd, target: std.sys.Socke
             watch(cancel, true, false),
         ]
         wait(mut events, -1)?
-        if events[2].readable() { return }
+        if events[2].readable() {
+            end_stream(mut stream, mut incoming)?
+            return
+        }
         if events[0].writable() { outgoing.send(mut stream)? }
         if events[0].readable() && !incoming.pending() && incoming.receive(mut stream)? {
             if incoming.data.view_of()[0] != DATAGRAM || !incoming.pending() { fail .Protocol }
+        }
+        if incoming.finished {
+            end_stream(mut stream, mut incoming)?
+            return
         }
         if events[1].writable() && incoming.pending() {
             let data = incoming.data.view_of()[HEADER..]

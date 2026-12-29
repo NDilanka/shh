@@ -8,6 +8,7 @@ Package {
         symbols: ["shh_forward_*", "close", "kill", "waitpid", "poll", "read", "write", "shutdown", "geteuid", "flock", "fsync"]
         linux: Link {
             c_sources: ["posix.c", "socket.c", "store.c"]
+            libs: ["crypto"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
     }
