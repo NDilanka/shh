@@ -76,6 +76,7 @@ priv fn client(root: str) needs { std.sys.Stdio, handshake.OpenSSL, handshake.Cl
     let login = handshake.lookup(root, "box")?
     let c = handshake.dial(login, initial)?
     defer c.close(0, "finished")
+    let original = c.local_addr()
     let binding = c.channel(login.der)?
     let id = c.open_bidi_stream()?
     for i in 0u64..4u64 {
@@ -87,7 +88,15 @@ priv fn client(root: str) needs { std.sys.Stdio, handshake.OpenSSL, handshake.Cl
         let deadline = std.sys.Clock.now() + 85_000_000_000
         while reply.is_empty() {
             if std.sys.Clock.now() >= deadline { fail handshake.Error.Unknown }
-            c.drive_once(10)?
+            c.drive_once(10) catch {
+                quic.Error.InvalidState { detail } => {
+                    if detail.starts_with("ambiguous replacement IPv4 address") && c.is_closed() && c.local_addr() == original {
+                        std.sys.Stdio.write_out("ambiguous replacement; stream lost; delivery unknown\n")?
+                    }
+                    fail quic.Error.InvalidState { detail }
+                },
+                e => fail e,
+            }
             let r = c.stream_read(id, mut reply, 16)?
             if r.fin { fail handshake.Error.Unknown }
         }
@@ -105,9 +114,16 @@ priv fn client(root: str) needs { std.sys.Stdio, handshake.OpenSSL, handshake.Cl
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, handshake.LinuxStore, handshake.OpenSSL, quic.Native } {
         let args = std.os.args()
-        if args.len() != 2 { return 2 }
         try {
-            if args[0] == "server" { server(args[1])? } else { client(args[1])? }
+            if args.len() == 4 && args[0] == "host" {
+                enrollment_host(args[1], args[2], args[3])?
+            } else if args.len() == 3 && args[0] == "device" {
+                enrollment_client(args[1], args[2])?
+            } else if args.len() == 2 && args[0] == "server" {
+                server(args[1])?
+            } else if args.len() == 2 && args[0] == "client" {
+                client(args[1])?
+            } else { return 2 }
             0u8
         } catch {
             quic.Error.IoError { detail } => { std.sys.Stdio.eprintln("network: $detail"); 1u8 },

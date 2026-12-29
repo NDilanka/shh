@@ -1,0 +1,87 @@
+namespace roam
+
+priv fn barrier(marker: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, handshake.Error } {
+    std.sys.Stdio.write_out("$marker\n")?
+    if line()? != "go" { fail handshake.Error.Protocol }
+}
+
+priv fn enrollment_host(root: str, mode: str, port_text: str)
+    needs { std.os.Libc, std.sys.Stdio, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.os.Errno, std.sys.IoError, handshake.Error, quic.Error, std.Malformed } {
+    let port = std.json.decode<u16>(port_text) catch { _ => fail handshake.Error.Protocol }
+    let machine = handshake.start(root, "127.0.0.1", port)?
+    let cfg = quic.ServerConfig {
+        cert_pem: handshake.pem(false, machine.der)?, key_pem: handshake.pem(true, machine.seed)?,
+        alpn: ["shh/1"],
+    }
+    let s = quic.Server.bind(std.sys.SocketAddr.localhost(port), cfg)?
+    defer s.close()
+    let bound = s.local_addr().port()
+    if port == 0 { handshake.set_port(root, bound)? }
+    let count = handshake.devices(root)?.len()
+    std.sys.Stdio.write_out("ready $bound $count\n")?
+    if mode == "started" { barrier("started")? }
+    if port == 0 {
+        let invitation = handshake.invite(root, handshake.Grant {})?
+        std.sys.Stdio.write_out("$invitation\n")?
+    }
+    let waiting: Vec<u64> = []
+    let race = mode == "race"
+    let peers: Map<u64, handshake.Peer> = Map.new()
+    loop {
+        s.drive_once(5)?
+        while s.next_event() is .Some(ev) {
+            if ev is .PeerConnected { conn_id, .. } { peers.insert(conn_id, handshake.Peer.new(conn_id)) }
+            if ev is .PeerClosed { conn_id, .. } { let _ = peers.remove(conn_id) }
+            let .StreamReadable { conn_id, stream_id, .. } = ev else { continue }
+            if stream_id.raw() != 0 { fail handshake.Error.Protocol }
+            if mode == "received" { barrier("received")? }
+            if !waiting.contains(conn_id) { waiting.push(conn_id) }
+            if race {
+                if waiting.len() < 2 { continue }
+                std.sys.Stdio.write_out("both pending\n")?
+                race = false
+            }
+            for id in waiting {
+                let .Some(peer) = peers.remove(id) else { fail handshake.Error.Protocol }
+                let accepted = peer.readable(mut s, stream_id, root, machine) catch {
+                    handshake.Error.Refused => {
+                        s.close_conn(id, 1, "refused")?
+                        std.sys.Stdio.write_out("refused\n")?
+                        continue
+                    },
+                    _ => ?,
+                }
+                if accepted.is_some() { fail handshake.Error.Protocol }
+                if peer.principal() is .Some(p) {
+                    if !p.rights.is_empty() { fail handshake.Error.Protocol }
+                    std.sys.Stdio.write_out("signed in\n")?
+                } else if handshake.devices(root)?.len() == 1 {
+                    // confirm only queues the reply. Do not drive or flush the socket here.
+                    if mode == "committed" { barrier("committed")? }
+                    std.sys.Stdio.write_out("enrolled\n")?
+                }
+                peers.insert(id, move peer)
+            }
+            waiting.clear()
+        }
+    }
+}
+
+priv fn enrollment_client(root: str, mode: str)
+    needs { handshake.OpenSSL, handshake.ClientStore, std.sys.Stdio, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, std.Malformed, handshake.Error } {
+    let login = if mode == "login" {
+        handshake.lookup(root, "box")?
+    } else {
+        let saved = handshake.prepare(root, "box", line()?)?
+        barrier("reserved")?
+        move saved
+    }
+    let conn = handshake.dial(login, std.sys.SocketAddr.localhost(0)) catch {
+        _ => { std.sys.Stdio.write_out("not accepted\n")?; return },
+    }
+    defer conn.close(0, "done")
+    if mode == "ack" { barrier("ack")? }
+    std.sys.Stdio.write_out("accepted\n")?
+}
