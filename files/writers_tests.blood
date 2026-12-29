@@ -1,0 +1,75 @@
+namespace files
+
+priv fn attempt(id: u64) -> Attempt {
+    Attempt { connection: id + 100, stream: 4, handler: id }
+}
+
+priv fn claim() -> Claim {
+    Claim { key: "file", scope: "grant", version: "same", destination: "old" }
+}
+
+priv fn setup_copy(w: Writers) {
+    assert reserve(w, attempt(1), claim()) is .Open
+    assert receiving(w, attempt(1), FileId { dev: 1, ino: 2 })
+}
+
+test "one contender may fence, but not inherit without both acknowledgments" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+    assert reserve(w, attempt(3), claim()) is .Busy
+    let wrong = r
+    wrong.old = attempt(4)
+    assert !fence(w, wrong)
+    assert fence(w, r)
+    assert !fence(w, r)
+    assert !committing(w, attempt(1))
+    assert inherit(w, r, .Stopped) is .None
+    release(w, attempt(1))
+    assert inherit(w, r, .Unconfirmed) is .None
+    assert inherit(w, r, .Stopped) is .Some(FileId { dev: 1, ino: 2 })
+    assert inherit(w, r, .Stopped) is .None
+    release(w, attempt(1))
+    assert receiving(w, attempt(2), FileId { dev: 1, ino: 2 })
+    assert committing(w, attempt(2))
+    assert reserve(w, attempt(3), claim()) is .Busy
+    release(w, attempt(2))
+}
+
+test "commit wins before fencing, and replacement grants and sources never cancel" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let other = claim()
+    other.scope = "different owner"
+    assert reserve(w, attempt(2), other) is .Busy
+    let changed = claim()
+    changed.version = "changed"
+    assert reserve(w, attempt(2), changed) is .Changed
+    let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+    assert committing(w, attempt(1))
+    assert !fence(w, r)
+    abandon(w, r)
+    assert reserve(w, attempt(3), claim()) is .Busy
+    release(w, attempt(1))
+    assert reserve(w, attempt(4), claim()) is .Open
+    release(w, attempt(4))
+}
+
+test "aborted claims leave a live copy alone and unconfirmed cancellation stays fenced" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(a) = reserve(w, attempt(2), claim()) else { assert false; return }
+    abandon(w, a)
+    assert !fence(w, a)
+    let .Wait(b) = reserve(w, attempt(3), claim()) else { assert false; return }
+    assert fence(w, b)
+    abandon(w, b)
+    assert !committing(w, attempt(1))
+    assert reserve(w, attempt(4), claim()) is .Busy
+    release(w, attempt(1))
+    assert reserve(w, attempt(5), claim()) is .Open
+    release(w, attempt(5))
+}

@@ -1,0 +1,117 @@
+namespace files
+
+priv struct Upload {
+    priv attempt: Attempt,
+    priv principal: link.Principal,
+    priv root: str,
+    priv root_id: FileId,
+    priv path: std.bytes.Bytes,
+}
+
+priv fn file_id(st: std.sys.CStat) -> FileId {
+    FileId { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+}
+
+priv fn matches_id(st: std.sys.CStat, id: FileId) -> bool {
+    std.sys.stat_dev(st) == id.dev && std.sys.stat_ino(st) == id.ino
+}
+
+priv fn check_target(u: Upload, parent: FileId, name: [u8], old: Option<std.sys.CStat>)
+    needs { Grant, std.os.Libc } fails { Error, std.os.Errno }
+{
+    Grant.check()?
+    if Grant.root(u.principal, true)? != u.root { fail .Denied }
+    let root = std.os.DirFd.open_dir_nofollow(u.root)?
+    defer root.close_quiet()
+    if !matches_id(root.borrow().fstat()?, u.root_id) { fail .Changed }
+    let (dir, leaf) = split(root, u.path, false)?
+    defer dir.close_quiet()
+    let mapped = existing(dir, leaf)?
+    let wanted = if mapped is .Some(st) && kind(st)? == DIRECTORY {
+        let target = dir.open_dir_at_nofollow_bytes(leaf)?
+        defer target.close_quiet()
+        if !matches_id(target.borrow().fstat()?, parent) { fail .Changed }
+        existing(target, name)?
+    } else {
+        if !matches_id(dir.borrow().fstat()?, parent) || !std.bytes.eq(leaf, name) { fail .Changed }
+        mapped
+    }
+    match (wanted, old) {
+        (.None, .None) => (),
+        (.Some(now), .Some(before)) => { if !same(now, before) { fail .Changed } },
+        _ => fail .Changed,
+    }
+}
+
+priv fn upload_scope(u: Upload, key: [u8], source: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let identity = std.bytes.Bytes.new()
+    identity.push_u64_le(u.principal.generation)
+    identity.push_u64_le(u.root_id.dev)
+    identity.push_u64_le(u.root_id.ino)
+    identity.push_bytes(digest(u.principal.device)?)
+    identity.push_bytes(digest(u.root)?)
+    identity.push_bytes(digest(u.path)?)
+    identity.push_bytes(key)
+    identity.push_bytes(source)
+    digest(identity)?
+}
+
+priv fn admit(mut s: link.Stream, writers: Writers, a: Attempt, claim: Claim) -> Option<FileId>
+    needs { Handover, Grant, Native, std.os.Libc, std.sys.Net } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    match reserve(writers, a, claim) {
+        .Open => .None,
+        .Busy => fail .InUse,
+        .Changed => fail .Changed,
+        .Wait(r) => {
+            defer abandon(writers, r)
+            let result = confirm_claim(mut s, writers, r)?
+            let .Some(id) = inherit(writers, r, result) else { fail .InUse }
+            .Some(id)
+        },
+    }
+}
+
+priv fn receive_upload(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, writers: Writers, u: Upload)
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    leaf(name)?
+    let token = take(mut s, 32)?
+    let source = take(mut s, 32)?
+    let old = existing(dir, name)?
+    if old is .Some(st) && kind(st)? != REGULAR { fail .Unsafe }
+    let parent = file_id(dir.borrow().fstat()?)
+    check_target(u, parent, name, old)?
+    let part = stage_name(name)?
+    let address = std.bytes.Bytes.new()
+    address.push_u64_le(parent.dev)
+    address.push_u64_le(parent.ino)
+    address.push_bytes(name)
+    let key = digest(address)?
+    let owner = upload_scope(u, key, source)?
+    let claim = Claim {
+        key: std.enc.hex_str(key), scope: std.enc.hex_str(owner), version: std.enc.hex_str(token),
+        destination: if old is .Some(st) { std.enc.hex_str(version(st)?) } else { "" },
+    }
+    let a = u.attempt
+    let expected = admit(mut s, writers, a, claim) catch {
+        Error.InUse => { s.send([IN_USE])?; s.finish()?; fail Error.InUse },
+        _ => ?
+    }
+    defer release(writers, a)
+    check_target(u, parent, name, old)?
+    let file = open_stage(dir, name, part, token, owner, expected) catch {
+        Error.Busy => { s.send([IN_USE])?; s.finish()?; fail Error.InUse },
+        _ => ?
+    }
+    defer std.os.close_quiet(move file)
+    if !receiving(writers, a, file_id(file.fstat()?)) { fail .Busy }
+    s.send([READY])?
+    receive_data(mut s, dir, name, e, file, old)?
+    if !committing(writers, a) { fail .Disconnected }
+    check_target(u, parent, name, old)?
+    std.os.ftruncate(mut file, e.size)?
+    let _ = Native.clear(file.borrow().raw_fd(), c"user.shh.upload")?
+    finish(dir, name, part, file, e, old)?
+    dir.sync()?
+}

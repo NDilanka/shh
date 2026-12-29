@@ -41,13 +41,16 @@ concurrent writes, permission failures and attempts to redirect a copy.
   stream)`. On loss the outcome may be unknown. Invoke the same copy again
   to resume, with fresh authorization; never assume a lost receipt means no
   file was installed.
-- Dispatch `files.serve(mut stream, request, .None)` with `files.Native`,
+- A daemon must dispatch `files.serve_guarded(mut stream, request, .None,
+  writers, attempt)` with `files.Handover`, `files.Native`,
   `std.os.Libc`, `std.sys.Net` and an implementation of `files.Grant` bound
   to that verified request, direction and generation. `root` must look up
   the owner's absolute, trusted directory, never a path from the wire.
   `check` must refuse a revoked or superseded grant, including just before
-  publication. Never install the fixture grant in a daemon.
-- File params are `01`, direction (`01` upload, `02` download), then 1–4096
+  publication. Never install the fixture grant in a daemon. `files.serve`
+  uses a private gate for single-request test fixtures only; **never use it
+  in the daemon for a request that could write**.
+- File params are `02`, direction (`01` upload, `02` download), then 1–4096
   raw path bytes relative to the granted directory. No absolute remote
   paths, `..` or intermediate symlinks. `box:` as destination selects the
   root directory. A directory is copied recursively to the named directory
@@ -80,3 +83,48 @@ concurrent writes, permission failures and attempts to redirect a copy.
   Files up to 64 KiB within directories are batched in groups of at most
   256. The sender checks path identity, size and nanosecond mtime/ctime
   before the commit record. A directory scan is not a filesystem snapshot.
+
+## Restarting a single regular upload
+
+The daemon lends one `let writers = files.Writers.new()` to all handlers
+and to the network loop. Call `writers.close()` after they exit. Supply
+`files.Attempt { connection, stream, handler }` from the transport; the
+handler ID must be nonzero and never reused in this daemon. The loop
+adapter, not file code, owns authentication, freshness and cancellation.
+
+- Version 2 changes both endpoints. Refuse an older opener with 426, before
+  any writes. A newer client refused by an old host may see 403 instead:
+  report denied access or incompatible version. Never fall back to writing.
+- After a top-level regular upload header, the sender supplies its 32-byte
+  source token followed by SHA-256 of the raw source path. It must wait for
+  `READY` (8) before sending hashes or data. `IN_USE` (10) is a definite
+  no-write refusal, `CHANGED` (7) signals a mismatch. Show `files.message`
+  for `Error.InUse` or `Error.Changed`, exit 255, without a second unknown
+  message. A lost final receipt remains unknown.
+- A competitor for the same pinned parent and raw leaf needs the same
+  current device, grant generation, root, paths, source version and previous
+  destination. During the 15 s bound the receiver sends `WAITING` (9) plus
+  a fresh 16-byte challenge approximately once a second. Only an exact echo
+  allows a call to `files.Handover.cancel_if_silent(request)`. The client
+  reports the wait once on stderr. A silent claimant cannot take over.
+- The network loop drains pending input, validates the exact handles and
+  requires fresh claimant RX (at most 2 s old). Return `.Active` immediately
+  if the old connection has not been silent for `request.quiet_ns` (12 s).
+  Otherwise call `files.fence(writers, request)` before interrupting the
+  exact old stream. A false result forbids cancellation. `Committing` wins
+  against fencing; only one competing handler can reserve a handover.
+- Return `.Stopped` only after that handler has fully exited within
+  `request.drain_ns` (2 s). Return `.Unconfirmed` on uncertainty. Only a
+  fenced and confirmed stop may be reported to the old client as superseded.
+  If undeliverable, that client reports an unconfirmed outcome. The
+  successor still needs the kernel lock and must recheck the stage identity,
+  `user.shh.upload` ownership tag, source marker and every reused block.
+  No durable fence survives a daemon crash.
+
+Silence alone never cancels a job. Two lost keepalives may make a live but
+idle client look silent when another eligible client asks to take over.
+A client killed after its last challenge reply may still displace the old
+attempt. Neither case allows two writers or revokes the final commit gate.
+The tests in `handover_tests.blood` use real file streams with a test loop
+adapter, not paired QUIC. Download handover between live local processes is
+not implemented here.

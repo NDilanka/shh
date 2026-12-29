@@ -27,9 +27,9 @@ priv fn closing_peer(mut s: link.Stream, mode: str) -> bool needs { std.sys.Net 
         return true
     }
     if mode.starts_with("end:upload") {
-        let head = read_exact(mut s, 76)?
+        let head = read_exact(mut s, 108)?
         if head.byte(0) != 1 || std.bytes.load_u64_le(head, 3) != 0 { return false }
-        s.send([6])?
+        s.send([8, 6])?
         if read_exact(mut s, 1)?.byte(0) != 5 || !eof(mut s)? { return false }
         s.send([6])?
         if clean { s.finish()? }
