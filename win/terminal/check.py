@@ -21,9 +21,8 @@ class Screen(ctypes.Structure):
                 ("viewport", Rect), ("max_size", Point)]
 
 
-class Extended(ctypes.Structure):
-    _fields_ = [("length", w.ULONG), *Screen._fields_, ("popup", w.WORD),
-                ("fullscreen", w.BOOL), ("palette", w.DWORD * 16)]
+class Font(ctypes.Structure):
+    _fields_ = [("index", w.DWORD), ("size", Point)]
 
 
 class Cursor(ctypes.Structure):
@@ -37,6 +36,8 @@ class Event(ctypes.Structure):
 
 kernel = ctypes.windll.kernel32
 kernel.CreateFileW.restype = w.HANDLE
+kernel.GetConsoleWindow.restype = w.HWND
+kernel.GetConsoleFontSize.restype = Point
 
 
 def screen_buffer():
@@ -98,12 +99,17 @@ def inspect_and_resize(screen, alternate=False):
     rect = info.viewport
     rect.bottom -= 2
     if alternate:
-        # Alternate buffers are sized to their viewport. The extended setter
-        # resizes both and takes exclusive right/bottom coordinates.
-        extended = Extended(length=ctypes.sizeof(Extended))
-        assert kernel.GetConsoleScreenBufferInfoEx(output, ctypes.byref(extended))
-        extended.viewport = Rect(rect.left, rect.top, rect.right + 1, rect.bottom + 1)
-        assert kernel.SetConsoleScreenBufferInfoEx(output, ctypes.byref(extended)), kernel.GetLastError()
+        # SetConsoleWindowInfo can succeed without resizing the alternate
+        # buffer. Resize the disposable console's window by two cell heights.
+        font = Font()
+        assert kernel.GetCurrentConsoleFont(output, False, ctypes.byref(font))
+        height = kernel.GetConsoleFontSize(output, font.index).y
+        window, bounds = w.HWND(kernel.GetConsoleWindow()), w.RECT()
+        user = ctypes.windll.user32
+        assert window and height > 0 and user.GetWindowRect(window, ctypes.byref(bounds))
+        width = bounds.right - bounds.left
+        pixels = bounds.bottom - bounds.top - 2 * height
+        assert user.SetWindowPos(window, None, 0, 0, width, pixels, 0x16), kernel.GetLastError()
     else:
         assert kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
