@@ -64,8 +64,16 @@ try:
     assert call("read", "box", expected) == 1
     record.unlink()
     assert call("read", "box") == 1 and not record.exists()
+    assert call("prepare", "laptop") == 0
+    assert call("lookup", "laptop") == 0
+    assert call("prepare", "laptop") == 1
+    assert call("lookup", "laptop") == 0
+    (root / "alias-laptop.dpapi").unlink()
+    assert call("lookup", "laptop") == 1
     subprocess.run(["icacls", root, "/grant", "*S-1-5-18:R"], check=True, capture_output=True)
     assert call("reserve", "unsafe", b"x") == 1 and not list(root.iterdir())
+    assert call("prepare", "unsafe") == 1 and not list(root.iterdir())
+    print("Enrollment reservation, restart lookup without invitation and pre-send refusal passed")
     print("Junction, hardlink, damage, missing record and ACL refusals passed")
 finally:
     if junction.exists():
