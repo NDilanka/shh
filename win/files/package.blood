@@ -1,0 +1,9 @@
+Package {
+    name: "winfileprobe"
+    caps: [.Env, .Stdio, .Fs]
+    ffi: Ffi {
+        symbols: ["ReOpenFile", "CloseHandle", "GetFileInformationByHandleEx", "NtSetInformationFile",
+            "NtSetEaFile", "NtQueryEaFile"]
+        windows: Link { libs: ["ntdll"] }
+    }
+}

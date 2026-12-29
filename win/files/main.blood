@@ -1,0 +1,124 @@
+namespace winfileprobe
+
+priv fn valid_leaf(input: [u8]) -> bool {
+    if input.len() > 255 || (try std.os.validate_single_leaf_bytes_in(true, input)).is_err() { return false }
+    let name = std.text.from_utf8_slice(input) ?? return false
+    if name.ends_with(" ") || name.ends_with(".") { return false }
+    for c in name.chars() {
+        if c < 32 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' { return false }
+    }
+    let end = name.find(".") ?? name.len()
+    let stem = std.text.ascii_upper_str(name[..end].trim())
+    if stem is "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$" { return false }
+    if stem.starts_with("COM") || stem.starts_with("LPT") {
+        if stem[3..] is "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.win_stat_number(a) == std.sys.win_stat_number(b)
+        && std.sys.stat_size(a) == std.sys.stat_size(b)
+        && std.sys.stat_mtime(a).sec == std.sys.stat_mtime(b).sec
+        && std.sys.stat_mtime(a).nsec == std.sys.stat_mtime(b).nsec
+        && std.sys.stat_ctime(a).sec == std.sys.stat_ctime(b).sec
+        && std.sys.stat_ctime(a).nsec == std.sys.stat_ctime(b).nsec
+}
+
+priv fn pause() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("ready\n")?
+    let _ = std.sys.Stdio.read_all_bytes(1)?
+}
+
+priv fn exercise(action: str, root: str) -> u8 needs { std.os.Libc, std.sys.Stdio, Native }
+    fails { std.os.Errno, std.sys.IoError } {
+    let parent = std.os.DirFd.open_dir_nofollow(root)?
+    defer parent.close_quiet()
+    if !safe_handle(parent.borrow()) { return 20 }
+    let read = std.os.O_RDONLY | std.os.o_nofollow()
+    let write = std.os.O_RDWR | std.os.o_nofollow()
+    if action == "nested" || action == "pin" {
+        let dir = parent.open_dir_at_nofollow_bytes(b"nested") ?? return 20
+        defer dir.close_quiet()
+        if !safe_handle(dir.borrow()) { return 20 }
+        let handle = guard(dir.borrow(), true)
+        if handle == std.u64.MAX { return 21 }
+        defer { let _ = Native.close(handle) }
+        if action == "pin" { pause()? }
+        let created = dir.open_at_bytes(b"payload.bin", write | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        defer std.os.close_quiet(move created)
+        std.os.write_all(created, b"private")?
+        std.os.sync(created)?
+        return 0
+    }
+    if action == "source" || action == "deny-write" {
+        let file = parent.open_at_bytes(b"source", read, 0)?
+        defer std.os.close_quiet(move file)
+        if !safe_handle(file.borrow()) { return 20 }
+        let handle = if action == "deny-write" { guard(file.borrow(), false) } else { 0 }
+        if handle == std.u64.MAX { return 21 }
+        defer { if handle != 0 { let _ = Native.close(handle) } }
+        let start = file.fstat()?
+        let block = [0u8; 4]
+        if file.pread(mut block, 0)? != 4 { return 22 }
+        pause()?
+        if file.pread(mut block, 4)? != 4 { return 22 }
+        if !same(start, file.fstat()?) { return 23 }
+        return if same(start, parent.fstatat_bytes(b"source", std.os.AT_SYMLINK_NOFOLLOW)?) { 0 } else { 24 }
+    }
+    if action == "stock-rename" {
+        parent.rename_at_bytes(b"stage", parent, b"target") catch {
+            std.os.Errno { code } => return if code == std.os.ENOSYS { 40 } else { 41 },
+        }
+        return 0
+    }
+    let name = if action == "upper" { b"STAGE" } else { b"stage" }
+    let file = parent.open_at_bytes(name, write, 0) ?? return 20
+    defer std.os.close_quiet(move file)
+    if !safe_handle(file.borrow()) || std.sys.stat_nlink(file.fstat()?) != 1 { return 20 }
+    std.os.flock(file, .ExclusiveNonBlocking) catch {
+        std.os.Errno { code } => return if code == std.os.EAGAIN { 31 } else { 32 },
+    }
+    if action == "hold" {
+        if file.pwrite(b"prefix", 0)? != 6 { return 34 }
+        std.os.sync(file)?
+        pause()?
+        return 0
+    }
+    if action == "lock" || action == "upper" { return 0 }
+    if action == "get" || action == "clear" || action == "set" {
+        let rc = marker(file, action)
+        std.os.sync(file)?
+        return rc
+    }
+    if action != "replace" && action != "create" && action != "switch" { return 64 }
+    let pin = guard(parent.borrow(), true)
+    if pin == std.u64.MAX { return 21 }
+    defer { let _ = Native.close(pin) }
+    let payload = b"new\x00\xffcontents"
+    if file.pwrite(payload, 0)? != payload.len() { return 34 }
+    std.os.ftruncate(mut file, payload.len())?
+    std.os.sync(file)?
+    if action == "switch" { pause()? }
+    if !same(file.fstat()?, parent.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) { return 24 }
+    let rc = publish(parent, file, action != "create")
+    if rc == 0 { parent.sync()? }
+    rc
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.os.Libc, Native } {
+        let args = std.os.args()
+        if args.len() != 2 { return 64 }
+        if args[0] == "leaf" {
+            let raw = std.sys.Stdio.read_all_bytes(4096) ?? return 20
+            return if valid_leaf(raw) { 0 } else { 20 }
+        }
+        exercise(args[0], args[1]) catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("OS error $code"); return 70 },
+            std.sys.IoError { .. } => return 71,
+        }
+    }
+}
