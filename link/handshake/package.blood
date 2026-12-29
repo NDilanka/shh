@@ -10,6 +10,11 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["shh_secret", "shh_public", "shh_sign", "shh_verify", "shh_digest", "shh_leaf", "shh_pem"]
+        windows: Link {
+            c_sources: ["identity.c"]
+            c_flags: ["-std=c11", "-O2"]
+            libs: ["libcrypto"]
+        }
         linux: Link {
             c_sources: ["identity.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I.native/include"]

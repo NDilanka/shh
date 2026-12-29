@@ -18,17 +18,22 @@
 #endif
 #endif
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 #include <errno.h>
 #include <limits.h>
-#include <netinet/in.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -36,6 +41,7 @@
 #include <ngtcp2/version.h>
 
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -189,7 +195,7 @@ typedef struct {
 /* One-time OpenSSL / ngtcp2_crypto_ossl initialization                       */
 /* -------------------------------------------------------------------------- */
 
-static pthread_once_t g_bq_init_once = PTHREAD_ONCE_INIT;
+static CRYPTO_ONCE g_bq_init_once = CRYPTO_ONCE_STATIC_INIT;
 static int g_bq_init_ok = 0;
 
 static void bq_do_init(void) {
@@ -199,7 +205,7 @@ static void bq_do_init(void) {
 }
 
 static int bq_ensure_init(void) {
-    pthread_once(&g_bq_init_once, bq_do_init);
+    if (!CRYPTO_THREAD_run_once(&g_bq_init_once, bq_do_init)) return -1;
     return g_bq_init_ok ? 0 : -1;
 }
 
@@ -2842,6 +2848,9 @@ int32_t blood_quic_write_version_neg(
     return BQ_OK;
 }
 
+#ifdef _WIN32
+#include "win_udp.h"
+#else
 int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
     if (fd < 0) return BQ_ERR_INVALID_ARG;
     int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
@@ -3117,3 +3126,4 @@ int32_t blood_quic_conn_recv_udp_batch(
     }
     return BQ_OK;
 }
+#endif
