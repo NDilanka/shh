@@ -416,6 +416,13 @@ pub fn Connection.write_packets_batch(
     PacketBatch { packet_count: count, total_bytes: total }
 }
 
+/// Timestamp supplied to read_packet for the latest accepted 1-RTT packet
+/// on the validated path, or None when no such receipt is known.
+pub fn Connection.last_authenticated_rx_ns(c: Connection) -> Option<u64> needs { Native } {
+    let ts = Native.last_authenticated_rx(c.ptr)
+    if ts == 0 { .None } else { .Some(ts) }
+}
+
 /// Returns the next absolute timer deadline in nanoseconds, or `.None` when no timer is armed.
 pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> needs { Native } {
     let ts = Native.conn_expiry(c.ptr)
