@@ -1,7 +1,7 @@
 Package {
     name: "forward"
     src: "."
-    caps: [.Env, .Net, .Process, .Stdio, .Scheduler]
+    caps: [.Net, .Process]
     deps: [Dep { name: "link", caps: [.Net] }]
     ffi: Ffi {
         symbols: ["shh_forward_*", "close", "kill", "waitpid", "poll", "read", "write"]

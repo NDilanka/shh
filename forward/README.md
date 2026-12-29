@@ -8,10 +8,15 @@ blood pkg fetch
 blood test --engine native forward/
 blood check forward/
 blood lint forward/
-blood build forward.fixture.main -o ./exec-local
+blood build forward.local.main -o ./exec-local
 ./exec-local argv printf '<%s>\n' 'a b' '' '$(not expanded)'
 ./exec-local shell 'printf out; printf err >&2; exit 42'
 ```
+
+`forward/local` is a separate executable package, not part of the `forward`
+dependency. A normal consumer declares `Dep { name: "forward", caps:
+[.Net, .Process], allow_ffi: true }` plus `Dep { name: "link", caps: [.Net] }`.
+No extra workspace grants are needed.
 
 `exec-local` runs both sides over a local `link.pair()`. It does not authenticate,
 contact another machine or implement an SSH fallback. The host uses `/bin/sh`
