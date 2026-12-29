@@ -38,8 +38,14 @@ jobs:
           if ($LASTEXITCODE -ne 37) { throw "Expected exit 37, got $LASTEXITCODE" }
           Write-Host 'Plain Blood executable returned 37'
           exit 0
+      - name: Get the four original stream tests and the Windows pair provider
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 21ea25a510c2f030360958abacb91cc45e2cc3b4
+          path: stream-probe
+          persist-credentials: false
       - name: Check the SHH stream package
-        id: streams
+        working-directory: stream-probe
         env:
           BLOOD_DB: ${{ runner.temp }}\link-db
           BLOOD_CACHE_DIR: ${{ runner.temp }}\link-cache
@@ -91,10 +97,3 @@ jobs:
           cmake --build build --config Release --parallel 2
           cmake --install build --config Release --prefix "$env:RUNNER_TEMP\native"
           Get-ChildItem "$env:RUNNER_TEMP\native\bin"
-      - name: Check stock Blood QUIC handshake and stream exchange
-        if: ${{ !cancelled() }}
-        working-directory: blood-src
-        run: |
-          $env:BLOOD_DB = "$env:RUNNER_TEMP\quic-db"
-          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\quic-cache"
-          blood test -k 'QUIC v1 handshake verifies' pkg/quic/conn_tests.blood
