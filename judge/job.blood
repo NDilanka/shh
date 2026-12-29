@@ -1,0 +1,77 @@
+namespace judge
+
+priv struct Job {
+    priv slot: str
+    priv name: str
+    priv base: str
+    priv directory: str
+    priv command: str
+    priv cwd: str
+    priv ticket: str
+}
+
+priv fn valid_slot(slot: str) -> bool {
+    slot.len() == 2 && slot.byte(0) >= 48 && slot.byte(0) <= 50 && slot.byte(1) >= 48 && slot.byte(1) <= 57 && slot >= "01" && slot <= "20"
+}
+
+priv fn label(name: str) -> bool {
+    if name == "" || name.len() > 64 { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn job(slot: str, request: str) -> Job needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, shh.Unavailable } {
+    let q = std.json.Cursor.new(request)
+    let name = q.field("request")?.as_str()?
+    let cwd = q.field("cwd")?.as_str()?
+    let command = q.field("command")?.as_str()?
+    if !valid_slot(slot) || !label(name) || q.field("adapter")?.as_str()? != "droid" ||
+       q.field("permission")?.as_str()? != "one run, write workspace" { fail shh.Unavailable {} }
+    if cwd != "." {
+        for part in cwd.split("/") { if !label(part) { fail shh.Unavailable {} } }
+    }
+    let base = std.sys.Fs.resolve("jobs/$slot")?
+    Job { slot: slot.clone(), name, base, directory: "$base/history/$name", command, cwd, ticket: request.clone() }
+}
+
+priv fn optional(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn same_job(j: Job) -> bool needs { std.sys.Fs } {
+    optional("${j.base}/request.json") == j.ticket && optional("${j.base}/cancel").trim() != j.name
+}
+
+priv fn barrier(j: Job, stage: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let hold = "${j.base}/hold"
+    if optional(hold).trim() != stage { return }
+    shh.put("${j.base}/paused", "$stage ${j.name}")?
+    while std.sys.Fs.exists(hold)? { std.time.sleep(std.time.nanos(5000000)) }
+}
+
+priv fn current(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, shh.Unavailable } {
+    if args.len() < 4 || !valid_slot(args[2]) || !label(args[3]) { fail shh.Unavailable {} }
+    let dir = "${args[1]}/jobs/${args[2]}/history/${args[3]}"
+    let n = shh.generation(dir)?
+    if n == 0 { fail shh.Unavailable {} }
+    if args[0] == "current" {
+        std.sys.Stdio.write_out("$n ${shh.tree_path(dir, n)?}\n")?
+        return
+    }
+    if args.len() != 6 || args[0] != "update" { fail shh.Unavailable {} }
+    let expected = std.num.parse_u64(args[4]) ?? 0
+    if n == expected {
+        let dest = shh.stage_tree(dir, args[5])?
+        if shh.publish(dir, n, dest)? {
+            std.sys.Stdio.write_out("ok ${n+1}\n")?
+            return
+        }
+    }
+    std.sys.Stdio.write_out("conflict ${shh.generation(dir)?}\n")?
+    std.os.exit(3)
+}

@@ -3,11 +3,11 @@
 **Experiment only. No security review. Do not use on real machines.** This test has no installation step and opens only temporary loopback ports. From a clean Linux checkout with Blood v0.0.26, Clang 19, GCC, Perl, make, pkg-config, curl and standard archive tools:
 
 ```sh
-make -j2 -f cli/native.mk
+make -j2 -f link/handshake/native.mk
 blood pkg fetch
-blood test --engine native cli/
-blood check cli/
-blood lint cli/
+blood test --engine native link/handshake/
+blood check link/handshake/
+blood lint link/handshake/
 ```
 
 The build verifies source archives against `link/quic/SHA256SUMS`, builds static libraries in `build/pin`, and copies them into ignored package-local directories for Blood. Use a fresh build directory after changing versions. Runtime version checks fail closed. No system libraries are installed.

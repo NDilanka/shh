@@ -1,1 +1,1 @@
-Package { name: "decisions", ffi: Ffi { symbols: ["render", "advance"] } }
+Package { name: "decisions", ffi: Ffi { symbols: ["render", "advance", "device"] } }

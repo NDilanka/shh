@@ -1,0 +1,111 @@
+namespace judge
+
+priv fn snapshot(slot: str, nonce: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, shh.Unavailable } {
+    if !valid_slot(slot) { fail shh.Unavailable {} }
+    let ticket = optional("jobs/$slot/request.json")
+    if ticket == "" && optional("jobs/$slot/idle-ready") != "" { return "V1!$nonce!!idle!!" }
+    if ticket == "" { return "V1!$nonce!!empty!!" }
+    let requested = std.json.Cursor.new(ticket).str_or("request", "") ?? ""
+    let cancel = optional("jobs/$slot/cancel").trim()
+    let parsed: Option<Job> = try job(slot, ticket)
+    if parsed is .None || optional("jobs/$slot/rejected") == shh.digest(ticket) {
+        if label(requested) && requested == cancel {
+            return "V1!$nonce!!cancelled!!"
+        }
+        let reason = std.enc.hex_str("Unsupported work or permission")
+        return "V1!$nonce!!unsupported!!!$reason"
+    }
+    let j = job(slot, ticket)?
+    let run = optional("${j.directory}/active")
+    if run == "" { return "V1!$nonce!!empty!!" }
+    let q = std.sys.Fs.read_text("$run/question")?
+    let claim = optional("$run/claim")
+    let prior = optional("$run/result")
+    if optional("${j.base}/cancel").trim() == j.name && (claim == "" || prior == "stale" || prior == "unavailable") {
+        return "V1!$nonce!$q!cancelled!!"
+    }
+    if claim == "" {
+        let state = if prior == "" { "pending" } else { prior.clone() }
+        return "V1!$nonce!$q!$state!!"
+    }
+    let f = claim.split("!")
+    let status = if prior == "" { "unknown" } else { prior.clone() }
+    "V1!$nonce!$q!$status!${f[2]}!${f[1]}"
+}
+
+priv fn dashboard(nonce: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, shh.Unavailable } {
+    let primary = ""
+    let extra = ""
+    for n in 1u64..21u64 {
+        let slot = if n < 10 { "0$n" } else { "$n" }
+        let state = snapshot(slot, nonce)?
+        let parts = state.split("!")
+        if parts[3] == "empty" { continue }
+        if primary == "" && parts[2] != "" {
+            primary = state.clone()
+        } else {
+            extra.push("!$slot!${parts[3]}!${parts[2]}")
+        }
+    }
+    if primary == "" { primary = "V1!$nonce!!empty!!" }
+    let first = primary.split("!")
+    if first[2] == "" { return "$primary!!!!queue$extra" }
+    let id = shh.digest(first[2])
+    let run = optional("index/$id")
+    let outcome = optional("$run/outcome")
+    let output: Option<str> = if outcome == "completed" || outcome == "error" { try shh.evidence("$run/output") } else { .None }
+    if output is .Some(files) { return "$primary!$outcome!${std.enc.hex_str(files)}!complete!queue$extra" }
+    "$primary!$outcome!!unavailable!queue$extra"
+}
+
+priv fn answer(text: str, q: str) -> str needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let id = shh.digest(q)
+    let run = optional("index/$id")
+    if run == "" || std.sys.Fs.read_text("$run/question")? != q { return "stale" }
+    let claim = optional("$run/claim")
+    let prior = optional("$run/result")
+    if claim != "" {
+        if claim != text { return if prior == "stale" { "stale" } else { "conflict" } }
+        return if prior == "" { "unknown" } else { prior.clone() }
+    }
+    if prior != "" { return prior.clone() }
+    let data = std.enc.hex_decode_vec(q.split("|")[4])?
+    let fields = std.text.from_utf8_slice(data)?.split("\n")[0].split("\t")
+    let slot = fields[1]
+    let ticket = optional("jobs/$slot/request.json")
+    let candidate: Option<Job> = try job(slot, ticket)
+    if candidate is .Some(j) {
+        if optional("${j.directory}/active") != run { return "stale" }
+        barrier(j, "before-check")?
+        if !same_job(j) || shh.generation(j.directory)? != (std.num.parse_u64(fields[3]) ?? 0) { return "stale" }
+        shh.put("$run/claim", text)?
+        for _ in 0u64..500u64 {
+            let result = optional("$run/result")
+            if result != "" { return result }
+            std.time.sleep(std.time.nanos(20000000))
+        }
+        return "unknown"
+    }
+    "stale"
+}
+
+priv fn respond(body: str) -> str needs { std.sys.Fs, std.sys.Clock, crypto.Crypto }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, shh.Unavailable, crypto.Error } {
+    let text = shh.authenticate(body)?
+    if text == "taken" { return shh.sign(text)? }
+    let f = text.split("!")
+    if f.len() != 4 { fail shh.Unavailable {} }
+    if f[0] == "P1" { return shh.sign(dashboard(f[3])?)? }
+    if f[0] == "S1" && f[3] == "all" { return shh.sign(dashboard(f[2])?)? }
+    if f[0] == "S1" { return shh.sign(snapshot(f[3], f[2])?)? }
+    if f[0] != "A1" || (f[2] != "approve" && f[2] != "deny") { fail shh.Unavailable {} }
+    let status = answer(text, f[3])?
+    shh.sign("R1!$status!${f[3]}!$text")?
+}
+
+priv layer Control: shh.Api needs { std.sys.Fs, std.sys.Clock, crypto.Crypto } {
+    fn request(body: str) -> str { respond(body) ?? "" }
+}

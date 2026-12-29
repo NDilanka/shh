@@ -1,0 +1,170 @@
+const enc = new TextEncoder();
+const dec = new TextDecoder('utf-8', {fatal:true});
+const hex = data => Array.from(new Uint8Array(data), b => b.toString(16).padStart(2, '0')).join('');
+
+function bytes(text, size) {
+  if (!text || text.length !== size*2 || !/^[0-9a-f]+$/.test(text)) throw Error('Invalid signature data');
+  return Uint8Array.from(text.match(/../g), v => parseInt(v, 16));
+}
+
+async function vault() {
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open('shh-device', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('vault');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return value => new Promise((resolve, reject) => {
+    const tx = db.transaction('vault', value ? 'readwrite' : 'readonly', {durability:'strict'});
+    const store = tx.objectStore('vault');
+    const req = value ? store.put(value, 0) : store.get(0);
+    tx.oncomplete = () => resolve(req.result);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+async function sign(row, text) {
+  const sig = await crypto.subtle.sign('Ed25519', row.secret, enc.encode(text));
+  return text + '~' + hex(sig);
+}
+
+async function verify(pin, proof) {
+  const [text, sig, ...extra] = proof.split('~');
+  const pk = await crypto.subtle.importKey('raw', bytes(pin, 32), 'Ed25519', false, ['verify']);
+  if (extra.length || !await crypto.subtle.verify('Ed25519', pk, bytes(sig, 64), enc.encode(text)))
+    throw Error('Bad host proof');
+  return text;
+}
+
+async function post(body) {
+  const response = await fetch('/api', {
+    method:'POST', headers:{'X-SHH':'1'}, body, redirect:'error', referrerPolicy:'no-referrer',
+    signal:AbortSignal.timeout(35000),
+  });
+  if (!response.ok) throw Error('Not accepted');
+  return response.text();
+}
+
+export async function connect(api, mount) {
+  const fragment = location.hash.slice(1);
+  history.replaceState(null, '', location.pathname);
+  const transfer = await vault();
+  const capacity = 2*1024*1024;
+  const input = api.blood_alloc(capacity, 16);
+  const output = api.blood_alloc(capacity, 16);
+  let row, selected = '', view = 'home', pairing = fragment;
+  function lastReply() {
+    if (!row.verifiedAt) return 'No reply yet';
+    const when = new Date(row.verifiedAt);
+    const time = when.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false});
+    const stamp = when.toDateString() === new Date().toDateString() ? time : when.toLocaleDateString();
+    return `Reply ${stamp}`;
+  }
+  function step(event, nonce, reply) {
+    const data = enc.encode([event, lastReply(), row.key, row.snapshot,
+      row.queued?.body, row.receipt, nonce, reply, selected].join('\n'));
+    if (data.length > capacity) throw Error('Input too long');
+    new Uint8Array(api.memory.buffer, input, data.length).set(data);
+    const n = api.device(input, data.length, output, capacity);
+    if (!n || n > capacity) throw Error('Unverified request');
+    return dec.decode(new Uint8Array(api.memory.buffer, output, n));
+  }
+
+  function draw() {
+    mount.innerHTML = step(row.queued ? 'last' : view);
+    const heading = mount.querySelector('h1');
+    heading.tabIndex = -1;
+    document.title = heading.textContent + ' · SHH';
+    heading.focus({preventScroll:true});
+  }
+  async function save(change) {
+    const value = {...row, ...change};
+    await transfer(value);
+    row = value;
+  }
+  async function refresh() {
+    const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const text = pairing ? `P1!${row.key}!${pairing}!${nonce}` : `S1!${row.key}!${nonce}!all`;
+    const signedSnapshot = await post(await sign(row, text));
+    const snapshot = await verify(row.pin, signedSnapshot);
+    if (step('snapshot', nonce, snapshot) !== 'ok') throw Error('Invalid snapshot');
+    await save({snapshot, signedSnapshot, verifiedAt:Date.now()});
+    pairing = '';
+  }
+  async function dispatch(action) {
+    const reviewed = selected;
+    return navigator.locks.request('shh-device', async () => {
+      row = await transfer();
+      if (!row) {
+        const [pin, invite] = pairing.split('.');
+        if (!invite) throw Error('Pairing required');
+        const pair = await crypto.subtle.generateKey('Ed25519', false, ['sign','verify']);
+        const key = hex(await crypto.subtle.exportKey('raw', pair.publicKey));
+        row = {key, secret:pair.privateKey, pin};
+        pairing = invite;
+        await refresh();
+        navigator.storage.persist().catch(()=>{});
+      } else {
+        pairing = '';
+        row.snapshot = await verify(row.pin, row.signedSnapshot);
+        if (row.proof) row.receipt = await verify(row.pin, row.proof);
+      }
+      if (action === 'approve' || action === 'deny') {
+        // A second tab may have replaced the request while this tab was reading.
+        if (!reviewed || reviewed !== selected || row.queued) return draw();
+        const body = step(action);
+        await save({queued:{body, signed:await sign(row, body)}});
+      }
+      draw();
+      // A tailnet or loopback host can be reachable even when Chrome reports offline.
+      if (row.queued) {
+        const proof = await post(row.queued.signed);
+        const receipt = await verify(row.pin, proof);
+        if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');
+        const receipts = [...(row.receipts || []), {proof,answer:row.queued.signed}];
+        await save({proof,receipt,receipts,queued:null,verifiedAt:Date.now()});
+        view = 'last';
+        selected = '';
+        window.scrollTo(0,0);
+      }
+      if (view !== 'question' && (action !== 'pair' || !fragment)) await refresh();
+      draw();
+    });
+  }
+  function failed() {
+    if (row?.snapshot) draw();
+    else mount.textContent = 'Could not verify this device. Open a current pairing link from your computer.';
+  }
+  function home() {
+    selected = '';
+    view = 'home';
+    history.replaceState(null, '', location.pathname);
+    dispatch('refresh').catch(failed);
+  }
+  mount.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    const action = button?.dataset.action;
+    if (!action) return;
+    if (action === 'home') {
+      if (history.state?.detail) history.back();
+      else home();
+      return;
+    }
+    if (action === 'question' || action === 'last') {
+      selected = button.dataset.request || '';
+      view = action;
+      history.pushState({detail:true}, '', '#request');
+      window.scrollTo(0,0);
+      draw();
+    } else dispatch(action).catch(failed);
+  });
+  window.addEventListener('popstate', home);
+  for (const event of ['online','offline','focus'])
+    window.addEventListener(event, () => dispatch('refresh').catch(failed));
+  setInterval(() => {
+    if (row?.queued) dispatch('retry').catch(failed);
+  }, 4000);
+  await navigator.serviceWorker.register('/worker.js');
+  await navigator.serviceWorker.ready;
+  await dispatch('pair').catch(failed);
+}

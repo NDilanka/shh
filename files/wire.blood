@@ -1,0 +1,142 @@
+namespace files
+
+@derive(Copy)
+pub enum Error {
+    Invalid,
+    Limit,
+    Disconnected,
+    Changed,
+    Mismatch,
+    Unsafe,
+    Busy,
+    Hash,
+    Denied,
+}
+
+pub extern service Native {
+    fn digest(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
+    fn readlink(dir: i32, name: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
+    fn symlink(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn times(dir: i32, name: std.ffi.CStr, values: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn marker(fd: i32, key: std.ffi.CStr, mut data: [u8]) -> i64 fails { std.os.Errno } = "fgetxattr"
+    fn mark(fd: i32, key: std.ffi.CStr, data: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr"
+    fn clear(fd: i32, key: std.ffi.CStr) -> i32 fails { std.os.Errno } = "fremovexattr"
+    fn owner() -> u32 = "geteuid"
+}
+
+priv const BLOCK: u64 = 262144
+priv const WINDOW: u64 = 64
+priv const SMALL: u64 = 65536
+priv const GROUP: u64 = 256
+priv const REGULAR: u8 = 1
+priv const DIRECTORY: u8 = 2
+priv const LINK: u8 = 3
+priv const BATCH: u8 = 4
+priv const COMMIT: u8 = 5
+priv const DONE: u8 = 6
+priv const CHANGED: u8 = 7
+
+priv fn buffer(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.resize(n, 0)
+    b
+}
+
+priv fn digest(data: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let sum = buffer(32)
+    if Native.digest(data, mut sum.slice_mut(0, 32)) == 0 { fail .Hash }
+    sum
+}
+
+priv fn take(mut s: link.Stream, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let need = n - b.len()
+        if s.read(mut b, need)? == 0 { fail .Disconnected }
+    }
+    b
+}
+
+priv fn byte(mut s: link.Stream) -> u8 needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    take(mut s, 1)?.byte(0)
+}
+
+priv fn expect(mut s: link.Stream, tag: u8) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let got = byte(mut s)?
+    if got == CHANGED { fail .Changed }
+    if got != tag { fail .Invalid }
+}
+
+@derive(Copy)
+priv struct Limits {
+    priv count: u64 = 0,
+    priv total: u64 = 0,
+}
+
+priv fn charge(mut limits: Limits, size: u64, depth: u64) fails { Error } {
+    if depth > 64 || limits.count >= 1000000 || size > 1099511627776 || limits.total + size > 4398046511104 {
+        fail .Limit
+    }
+    limits.count += 1
+    limits.total += size
+}
+
+priv struct Entry {
+    priv name: std.bytes.Bytes,
+    priv size: u64,
+    priv mode: u32,
+    priv times: std.os.FileTimes,
+}
+
+priv fn leaf(name: [u8]) fails { Error } {
+    if name.len() > 255 { fail .Limit }
+    std.os.validate_single_leaf_bytes_in(false, name) catch { std.os.Errno { .. } => fail Error.Unsafe }
+}
+
+priv fn encode(mut b: std.bytes.Bytes, e: Entry) {
+    b.push_u16_le(e.name.len().to_u16())
+    b.push_u64_le(e.size)
+    b.push_u32_le(e.mode)
+    b.push_u64_le(e.times.access.sec.to_u64())
+    b.push_u32_le(e.times.access.nsec.to_u32())
+    b.push_u64_le(e.times.modified.sec.to_u64())
+    b.push_u32_le(e.times.modified.nsec.to_u32())
+    b.push_bytes(e.name)
+}
+
+priv fn timestamp(b: [u8], offset: u64) -> std.os.Timespec fails { Error } {
+    let nsec = std.bytes.load_u32_le(b, offset + 8)
+    if nsec >= 1000000000 { fail .Invalid }
+    std.os.Timespec { sec: std.bytes.load_u64_le(b, offset).to_i64(), nsec: nsec.to_i64() }
+}
+
+priv fn header(mut s: link.Stream, mut limits: Limits, depth: u64) -> Entry needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let b = take(mut s, 38)?
+    let len = std.bytes.load_u16_le(b, 0).to_u64()
+    if len > 255 { fail .Limit }
+    let size = std.bytes.load_u64_le(b, 2)
+    charge(mut limits, size, depth)?
+    let mode = std.bytes.load_u32_le(b, 10)
+    if mode > 511 { fail .Invalid }
+    let times = std.os.FileTimes { access: timestamp(b, 14)?, modified: timestamp(b, 26)? }
+    let name = take(mut s, len)?
+    leaf(name)?
+    Entry { name, size, mode, times }
+}
+
+test "leaf names exclude separators and dot components but not raw Linux bytes" {
+    assert (try leaf(b"/etc")).is_err()
+    assert (try leaf(b"..")).is_err()
+    assert (try leaf(b"a/b")).is_err()
+    assert (try leaf([0])).is_err()
+    leaf([255, 92, 10])?
+}
+
+test "hashes use the standard SHA-256 digest" {
+    provide { Native } {
+        let actual = digest(b"abc")?
+        let text = ""
+        std.enc.push_hex(mut text, actual, 32)
+        assert text == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
