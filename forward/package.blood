@@ -1,12 +1,13 @@
 Package {
     name: "forward"
     src: "."
-    caps: [.Net, .Process]
+    caps: [.Net, .Process, .Env, .Stdio]
+    test_caps: [.Fs, .Scheduler]
     deps: [Dep { name: "link", caps: [.Net] }]
     ffi: Ffi {
-        symbols: ["shh_forward_*", "close", "kill", "waitpid", "poll", "read", "write"]
+        symbols: ["shh_forward_*", "close", "kill", "waitpid", "poll", "read", "write", "shutdown", "geteuid", "flock", "fsync"]
         linux: Link {
-            c_sources: ["posix.c"]
+            c_sources: ["posix.c", "socket.c", "store.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
     }

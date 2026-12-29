@@ -1,27 +1,58 @@
-# Command streams
+# Commands, forwarding and jumps
 
 **Experiment, not reviewed for security. Test fixtures only.** Linux/glibc,
 Blood 0.0.26. From the repository root:
 
 ```sh
+make -j2 -f link/handshake/native.mk
 blood pkg fetch
 blood test --engine native forward/
+blood test --engine native link/trial/
 blood check forward/
 blood lint forward/
 blood build forward.local.main -o ./exec-local
+blood build forward.local.ssh.main -o ./tool-local
+blood build forward.encrypted.main -o ./exec-wire
+blood build forward.encrypted.ssh.main -o ./tool-wire
+blood build jump_lab.main -o ./jump-lab
 ./exec-local argv printf '<%s>\n' 'a b' '' '$(not expanded)'
 ./exec-local shell 'printf out; printf err >&2; exit 42'
 ```
 
 `forward/local` is a separate executable package, not part of the `forward`
 dependency. A normal consumer declares `Dep { name: "forward", caps:
-[.Net, .Process], allow_ffi: true }` plus `Dep { name: "link", caps: [.Net] }`.
+[.Net, .Process, .Env, .Stdio], allow_ffi: true }` plus `Dep { name: "link", caps: [.Net] }`.
 No extra workspace grants are needed.
 
 `exec-local` runs both sides over a local `link.pair()`. It does not authenticate,
 contact another machine or implement an SSH fallback. The host uses `/bin/sh`
 in this fixture. It runs with the caller's user, working directory and a small
 environment (PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_ALL).
+
+## Reproduce the checks
+
+Use a disposable Linux host with Python 3.13, OpenSSH 10, Git, rsync,
+Ansible Core 2.19, `libnss-wrapper`, OpenSSL, util-linux and iproute2.
+Run as an ordinary user. The last two commands require user namespaces.
+They bring up only the isolated namespace's own loopback.
+
+```sh
+python3 forward/check-exec.py ./exec-local --large
+python3 forward/check-results.py ./exec-local
+python3 forward/check-tools.py ./tool-local
+python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
+unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
+unshare -Urn sh -c 'ip link set lo up && python3 forward/check-jump.py ./jump-lab ./exec-local'
+```
+
+Repeat the five commands with `./exec-wire` and `./tool-wire` in place of
+`./exec-local` and `./tool-local` to exercise the authenticated QUIC trial
+adapter on loopback. The trial uses disposable keys and a fixed test principal.
+It is not pairing, a production daemon, or an independent security review.
+The private sshd test uses its own synthetic account, host key, known hosts,
+config and port. All other tests need no SSH connection.
+
+## Command API
 
 - Client: `forward.client(mut stream, args, shell, 0, 1, 2)?` opens and finishes
   one stream. Pass `false` for `shh host -- cmd arg ...` including one literal
@@ -42,9 +73,129 @@ environment (PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_ALL).
 
 `exec` params are at most 65000 bytes: mode `0` and one or more NUL-terminated
 arguments (nonempty program), or mode `1` and one NUL-terminated shell string.
+Mode `2` is the same shell call with just `GIT_PROTOCOL=version=2` added.
 Each payload record has a one-byte tag, unsigned big-endian two-byte length
 (0–32768) and that many bytes. Client sends tag 0 stdin, zero length denotes
 logical EOF. Host streams nonempty stdout (1) and stderr (2), then exactly one
 exit (3, one byte), signal (4, one byte), or spawn failure (5, empty). Keep
 the request stream open after logical EOF for cancellation. Host sends FIN
 after the result and drains in-flight stdin through client FIN.
+
+`forward.run(mut state, mut stream)` refuses to repeat an already attempted
+command. `forward.serve_live(mut stream, request, worker, policy)` adds a
+private cancellation socket for an active job. Supply a fresh host-assigned
+worker ID and socket path in a private directory for each job, and an exact
+per-device, per-generation host policy. `forward.revoke(worker, removal)`
+requires an owner/generation match and a same-UID cleanup acknowledgment.
+Unconfirmed cleanup is `.Incomplete`, not success. No durable jobs in this API.
+
+## Tracked commands and result descriptors
+
+`forward.submit(mut stream, id, args, shell, 0, 1, 2)` and
+`forward.status(mut stream, id)` each open a fresh `exec` stream. Submit
+once, then query. `forward.valid_id` requires exactly 32 lowercase hex
+digits. The CLI supplies the ID or generates 128 random bits before dialing.
+Pass the checked host request to `forward.serve_request(mut stream, request,
+account_shell, store)`, or use the `Tracked` policy with `serve_live`.
+`store` must be a dedicated absolute 0700 directory on a local filesystem.
+Keep this directory private: its 0600 records include **exact command
+arguments**, which may be sensitive. Never delete or replace claims while
+IDs can recur. A device with `exec` controls this account, including its
+files; this is not tamper-proof storage.
+
+The host persists an exclusive claim and syncs the directory before launch.
+The key is the verified device, grant generation and ID. Duplicate submissions
+return metadata only. Different command bytes are refused. A query never
+starts work. Missing, incomplete or abandoned claims return `unknown`.
+The process group still ends on a reset. If cleanup observes its actual exit
+or signal that result can be queried; the ledger does not store stdout/stderr.
+`running` means the claim is active, not that any particular side effect has
+occurred. A new caller-generated ID is a **new operation**, not a retry.
+
+`forward.write_result(fd, id, outcome)` writes one JSON line on a descriptor
+>= 3, independent of the remote command's stdout/stderr. `result_json`
+returns the object without a newline. A real exit 255 remains 255 and yields
+`{"id":"…","state":"exit","code":255}`. Other states are `signal` with a
+`signal` number, `refused`, `not_started`, `running` and `unknown`. A client
+that never dispatched must distinguish its own `connection` error before
+`submit`; after a possible dispatch, a lost reply means `unknown`, never
+`not_started`. To exercise the API without credentials:
+
+```sh
+d=$(mktemp -d)
+id=0123456789abcdef0123456789abcdef
+./exec-local submit "$d" "$id" 3 'exit 255' 3>"$d/result"
+./exec-local status "$d" "$id"
+```
+
+Tracked params start with byte 32 (submit) or 33 (query), 32 ASCII ID bytes,
+then the original command bytes on submit only. After acceptance, byte 1
+enters the normal command stream. Byte 2 returns just state and value bytes
+(1 exit, 2 signal, 3 not started, 4 running, 5 unknown, 6 refused).
+
+## Forwarding API
+
+`forward.route(flag, value)` accepts `-L` or `-R` with
+`[127.0.0.1:]listenPort:127.0.0.1:destinationPort`, or `-D` with a listen
+port. `localhost` means IPv4 loopback. A port of zero asks the OS to choose
+a listener. An absolute Unix socket path can replace either endpoint of a
+static route; use private owner-only directories. There is no wildcard bind.
+
+Call `forward.forward_ports(mut stream, route, cancel_fd, on_ready)` on the
+client. The callback receives the actual listening port. A readable cancel
+descriptor stops the worker; `-1` disables it. Always close the stream on
+return. The host calls `forward.serve_forward(mut stream, request, route,
+allowed_ports, cancel_fd)` using an independently configured **exact route**,
+not decoded peer input. Require `forward.local`, `forward.reverse` or
+`forward.dynamic`; a Unix endpoint additionally requires `forward.unix`.
+SOCKS5 supports no-auth CONNECT to 127.0.0.1 or literal `localhost` on a
+listed port only. Bind to a trusted local machine: loopback is not a user ACL.
+
+Params: direction byte (reverse = 1), then listener and destination, each a
+big-endian u16 port, byte path length and path. A reverse listener replies
+with its actual u16 port after acceptance. Payload records use the same header
+as commands; byte one of the body identifies one of 256 sockets. Tags 10–15
+are OPEN (u16 target port), READY, DATA, CREDIT, FIN and CLOSE. One credit per
+direction bounds outstanding data; drain before crediting. CLOSE must cross
+both ways before slot reuse. FIN closes only one writing half.
+
+## Jump API
+
+`forward.jump(mut stream, name, source_port, cancel_fd, on_ready)` accepts
+packets from the inner client's prebound loopback port only. Give the reported
+relay port to `quic.Client.connect_bound`, keep the trusted leaf for the
+**destination**, and check `channel(destination_der)` before sending work.
+The host `serve_jump` requires `jump`, an exact configured name and a host-side
+numeric UDP endpoint. B relays opaque datagrams (tag 16, 1–32768 bytes), not
+keys. The test uses a 1200-byte maximum QUIC payload. B can observe sizes
+and timing and can disrupt the connection.
+
+## Tool compatibility and import
+
+`forward.compatibility(args)` parses a separate SSH-tool invocation. Validate
+the requested user and port against the paired alias, honor the connection
+timeout, and handle `-G` locally **before** calling `forward.tool`. No automatic
+SSH fallback. Supports `-T`, `-n`, `-l`, `-p`, `-G`, Git's explicit protocol
+request and a restricted set of noninteractive `-o` options. All other options
+fail closed. The Ansible test sets `ssh_args = -T`, `pipelining = True`,
+`usetty = False` and `transfer_method = piped` rather than asking for SSH
+control sockets, compression or a PTY. The local test alias is `fixture`.
+
+Call `forward.import_ssh()` **only** on an explicit request. It reads a
+regular `~/.ssh/config` owned by the user (no symlinks or hard links), never
+opens a key or follows an include and never writes settings. It suggests
+literal `Host`, `HostName`, `User`, `Port` (0 means unspecified) and a single
+`ProxyJump` alias. Identity-file directives are not imported. Unsupported
+matching, shell commands, duplicate names or conflicting fields reject the
+whole import. A suggestion supplies no trust or authorization.
+
+### Ansible 2.19.15: raw and shell are different
+
+The two-pass `lineinfile` play changes the file once. `shell` reports exit
+255 as a task failure and writes once with either zero or one SSH retry. In
+contrast, stock `raw` treats a genuine exit 255 as unreachable; it wrote once
+with zero retries and **twice** with one retry. Leave retries off for raw,
+non-idempotent work. The built-in SSH plugin does not consume a typed result
+descriptor or assign a stable request ID. Each extra tool invocation is a
+new operation and cannot be deduplicated as a retransmission. `check-tools.py`
+exercises this limitation; it is not an Ansible plugin.

@@ -6,7 +6,26 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+int shh_forward_config(const char *home, size_t size) {
+    if (!size || home[size - 1]) return -1;
+    int root = open(home, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+    if (root < 0) return -1;
+    int dir = openat(root, ".ssh", O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+    close(root);
+    if (dir < 0) return -1;
+    int fd = openat(dir, "config", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(dir);
+    if (fd < 0) return -1;
+    struct stat s;
+    if (fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_nlink != 1 || s.st_uid != geteuid()) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 // Expose the parent pipe descriptors together for poll(2). IoChild hides them.
 int shh_forward_spawn(const char *args, size_t size, int *input, int *output, int *error) {

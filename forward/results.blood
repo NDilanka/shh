@@ -1,0 +1,140 @@
+namespace forward
+
+@derive(Copy, Eq)
+pub enum Outcome { Exit(u8), Signal(u8), Refused, NotStarted, Running, Unknown }
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..32 {
+        let b = id.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+pub fn result_json(id: str, outcome: Outcome) -> str {
+    let safe = if valid_id(id) { id.clone() } else { "" }
+    let item = match outcome {
+        .Exit(code) => "\"exit\",\"code\":$code",
+        .Signal(number) => "\"signal\",\"signal\":$number",
+        .Refused => "\"refused\"",
+        .NotStarted => "\"not_started\"",
+        .Running => "\"running\"",
+        .Unknown => "\"unknown\"",
+    }
+    "{\"id\":\"$safe\",\"state\":$item}"
+}
+
+priv fn put(fd: i32, data: [u8]) needs { Posix } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = Posix.write(fd, data[at..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail .Io
+            }
+        }
+        if n == 0 { fail .Io }
+        at += n.to_u64()
+    }
+}
+
+pub fn write_result(fd: i32, id: str, outcome: Outcome) needs { Posix, std.sys.Process } fails { Error } {
+    if fd < 3 || !valid_id(id) { fail .InvalidCommand }
+    let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
+    defer guard.restore()
+    put(fd, std.bytes.of_str("${result_json(id, outcome)}\n"))?
+}
+
+priv fn encode(outcome: Outcome) -> Vec<u8> {
+    match outcome {
+        .Exit(code) => [1, code],
+        .Signal(number) => [2, number],
+        .NotStarted => [3, 0],
+        .Running => [4, 0],
+        .Unknown => [5, 0],
+        .Refused => [6, 0],
+    }
+}
+
+priv fn decode(data: [u8]) -> Outcome {
+    if data.len() != 2 { return .Unknown }
+    match data[0] {
+        1 => .Exit(data[1]),
+        2 if data[1] > 0 && data[1] <= 64 => .Signal(data[1]),
+        3 if data[1] == 0 => .NotStarted,
+        4 if data[1] == 0 => .Running,
+        6 if data[1] == 0 => .Refused,
+        _ => .Unknown,
+    }
+}
+
+priv fn record_result(fd: i32, outcome: Outcome) needs { Posix } fails { Error } {
+    if fd < 0 { return }
+    put(fd, encode(outcome))?
+    if Posix.sync(fd) != 0 { fail .Io }
+    let _ = Posix.lock(fd, 8) catch { std.os.Errno { .. } => fail .Io }
+}
+
+priv fn read_record(fd: i32, command: [u8]) -> Outcome needs { Posix } fails { Error } {
+    // The writer holds LOCK_EX until fsync of the result. A dead worker
+    // cannot leave behind a spurious Running result after an unclean shutdown.
+    let live = Posix.lock(fd, 5) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EAGAIN { fail .Io }
+            -1
+        }
+    }
+    let data = Vec.filled<u8>(65006, 0)
+    let end: u64 = 0
+    while end < data.len() {
+        let n = Posix.read(fd, mut data.items.slice_mut(end, 65006)) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail .Io
+            }
+        }
+        if n == 0 { break }
+        end += n.to_u64()
+    }
+    if end < 3 || data[0] != 1 { return .Unknown }
+    let limit = 3 + std.bytes.load_u16_be(data.view_of(), 1).to_u64()
+    if end < limit || !valid(data.view_of()[3..limit]) { return .Unknown }
+    if !command.is_empty() && !command.eq(data.view_of()[3..limit]) { return .Refused }
+    if live == -1 { return .Running }
+    decode(data.view_of()[limit..end])
+}
+
+priv linear struct Record { priv fd: i32 }
+priv enum Claim { Owned(Record), Previous(Outcome) }
+
+priv fn claim(store: str, principal: link.Principal, id: str, command: [u8]) -> Claim
+    needs { Posix } fails { Error } {
+    if !store.starts_with("/") || store.contains("\0") || !simple_name(principal.device)
+        || principal.generation == 0 || !valid_id(id) || !principal.has("exec") { fail .Refused }
+    let name = std.bytes.of_str("${principal.device}.${principal.generation}.$id\0")
+    let dir = Posix.store(std.bytes.of_str("$store\0"))
+    if dir < 0 { fail .Io }
+    defer close_fd(mut dir)
+    // Serialize only publication, not execution. A simultaneous reader can
+    // never observe the gap between creating and fully writing a new claim.
+    let _ = Posix.lock(dir, 2) catch { std.os.Errno { .. } => fail .Io }
+    let prior = Posix.record(dir, name, false)
+    if prior >= 0 {
+        defer close_fd(mut prior)
+        return .Previous(read_record(prior, command)?)
+    }
+    if prior != -2 { fail .Io }
+    if command.is_empty() { return .Previous(.Unknown) }
+    let fd = Posix.record(dir, name, true)
+    if fd < 0 { fail .Io }
+    errdefer close_fd(mut fd)
+    let _ = Posix.lock(fd, 2) catch { std.os.Errno { .. } => fail .Io }
+    let data = std.bytes.Bytes.new()
+    data.push_byte(1)
+    data.push_u16_be(command.len().to_u16())
+    data.push_bytes(command)
+    put(fd, data.view_of())?
+    if Posix.sync(fd) != 0 || Posix.sync(dir) != 0 { fail .Io }
+    .Owned(Record { fd })
+}
