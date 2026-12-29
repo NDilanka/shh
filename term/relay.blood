@@ -58,19 +58,20 @@ priv fn push(mut stream: link.Stream, mut data: std.bytes.Bytes) needs { std.sys
 
 // Closing the local socket before the reverse FIN reaches the QUIC pump
 // would turn even a successfully delivered exit status into a reset.
-priv fn finish(mut stream: link.Stream, drain: bool) needs { Sys, std.sys.Net } fails { std.sys.IoError } {
+priv fn finish(mut stream: link.Stream, drain: bool, wait: |std.os.BorrowedFd, u32| -> i32)
+    needs { std.sys.Net } fails { std.sys.IoError } {
     while true {
         let sent = try stream.finish()
         if sent.is_ok() { break }
         if !(sent is .Err(std.sys.IoError { kind: .WouldBlock, .. })) ||
-            Sys.poll([stream.borrow().raw_fd()], 2, 10000) != 2 {
+            wait(stream.borrow(), 2) != 2 {
             fail std.sys.io(.BrokenPipe, "terminal finish")
         }
     }
     if !drain { return }
     let tail = std.bytes.Bytes.new()
     while tail.len() <= 2 * WINDOW {
-        if Sys.poll([stream.borrow().raw_fd()], 1, 10000) != 1 { break }
+        if wait(stream.borrow(), 1) != 1 { break }
         if !pull(mut stream, mut tail)? { return }
     }
     fail std.sys.io(.UnexpectedEof, "terminal missing reverse FIN")
@@ -89,13 +90,13 @@ priv fn relay(mut stream: link.Stream, fd: i32, opener: [u8]) needs { Sys, std.s
         if !eof && downstream.len() < CHUNK { interests |= 4 }
         if !eof && !upstream.is_empty() { interests |= 8 }
         if eof && !stream.pending() && downstream.is_empty() {
-            finish(mut stream, true)?
+            finish(mut stream, true, { fd, events => Sys.poll([fd.raw_fd()], events, 10000) })?
             return
         }
         let poll = Sys.poll([stream.borrow().raw_fd(), if eof { -1 } else { fd }], interests, -1)
         if poll < 0 { fail std.sys.io(.BrokenPipe, "terminal poll") }
         if (poll & 1) != 0 && !pull(mut stream, mut upstream)? {
-            finish(mut stream, false)?
+            finish(mut stream, false, { fd, events => Sys.poll([fd.raw_fd()], events, 10000) })?
             return
         }
         if (poll & 2) != 0 { push(mut stream, mut downstream)? }

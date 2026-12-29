@@ -1,0 +1,11 @@
+Package {
+    name: "termprobe"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "term", caps: [.Net, .Env, .Stdio, .Random, .Process, .Fs, .Scheduler, .Clock], allow_ffi: true },
+        Dep { name: "link", caps: [.Net] },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
+        Dep { name: "winstream", caps: [.Net], allow_ffi: true },
+    ]
+}

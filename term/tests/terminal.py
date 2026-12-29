@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import socket
 import statistics
 import struct
@@ -102,6 +103,37 @@ def worker(exe, days="7"):
 def finish(t):
     t.send(b"exit 17\r")
     assert t.proc.wait(timeout=5) == 17
+
+
+def restoration(exe, local):
+    with worker(local) as folder:
+        with contextlib.closing(Terminal([exe, "view", folder])) as viewer:
+            viewer.until(b"test>")
+            assert termios.tcgetattr(viewer.slave)[3] & termios.ICANON == 0
+            viewer.send(b"\x03")
+            assert viewer.proc.wait(timeout=5) == 0
+        for action in ("term", "interrupt", "drop"):
+            with contextlib.closing(Terminal([exe, "attach", folder])) as t:
+                t.until(b"test>")
+                assert termios.tcgetattr(t.slave)[3] & (termios.ICANON | termios.ECHO) == 0
+                if action == "term":
+                    t.proc.terminate()
+                    assert t.proc.wait(timeout=4) == -signal.SIGTERM
+                elif action == "interrupt":
+                    t.send(b"sh -c 'echo ready''-to-interrupt; exec sleep 60'\r")
+                    t.until(b"ready-to-interrupt\r\n")
+                    t.send(b"\x03")
+                    t.prompt()
+                    t.send(b"echo 'after''-interrupt'\r")
+                    t.until(b"after-interrupt")
+                    # The local tty must stay raw until this attachment ends.
+                    assert termios.tcgetattr(t.slave)[3] & termios.ICANON == 0
+                    t.proc.kill()
+                    t.proc.wait(timeout=4)
+                else:
+                    sp.run([local, "remove", folder, "fixture"], check=True, timeout=5)
+                    assert t.proc.wait(timeout=4) == 255
+    print("ok: tty restored after viewer Ctrl-C, SIGTERM, writer Ctrl-C then detach, connection loss")
 
 
 def typing(t, folder):
@@ -420,6 +452,7 @@ if __name__ == "__main__":
     local = args.fixture.resolve(strict=True)
     binary = args.encrypted.resolve(strict=True) if args.encrypted else local
     apps(binary, local)
+    restoration(binary, local)
     lifecycle(binary, local)
     editor(binary, local)
     counter(binary, local)
