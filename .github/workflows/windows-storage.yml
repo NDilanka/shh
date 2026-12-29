@@ -1,0 +1,40 @@
+name: Windows protected client storage
+
+on:
+  push:
+    branches: [droid/windows-storage]
+    paths: ['win/store/**', '.github/workflows/windows-storage.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  store:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify the provider with disposable records
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\store-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\store-cache"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $out = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          blood pkg fetch
+          blood build storeprobe.main -o "$out\storeprobe.exe"
+          blood check win/store/
+          blood lint win/store/
+          python win/store/check.py "$out\storeprobe.exe"

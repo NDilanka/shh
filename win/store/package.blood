@@ -1,0 +1,13 @@
+Package {
+    name: "winstore"
+    caps: [.Net, .Clock, .Fs]
+    deps: [Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["shh_local_app_data", "shh_dpapi", "shh_store_open", "shh_store_read", "shh_store_commit", "CloseHandle"]
+        windows: Link {
+            c_sources: ["native.c"]
+            c_flags: ["-std=c11", "-O2"]
+            libs: ["crypt32", "advapi32", "shell32", "ole32", "uuid"]
+        }
+    }
+}

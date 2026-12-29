@@ -1,5 +1,7 @@
 Workspace {
     members: [
+        "win/store",
+        "win/store/probe",
         "app",
         "forward",
         "files",

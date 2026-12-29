@@ -1,0 +1,23 @@
+namespace storeprobe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, winstore.Native, winstore.WindowsStore } {
+        let args = std.os.args()
+        if args.len() != 3 { return 64 }
+        if args[0] == "root" {
+            let root = winstore.default_root() ?? return 1
+            return if args[1] == root { 0 } else { 1 }
+        }
+        let input = std.sys.Stdio.read_all_bytes(16385) ?? return 65
+        if args[0] == "reserve" {
+            handshake.ClientStore.reserve(args[1], args[2], input) catch {
+                handshake.Error.Refused => return 1,
+                handshake.Error.Identity | handshake.Error.Protocol | handshake.Error.Unknown => return 2,
+            }
+            return 0
+        }
+        if args[0] != "read" { return 64 }
+        let record = handshake.ClientStore.read(args[1], args[2]) ?? return 1
+        if record.view_of().eq(input.view_of()) { 0 } else { 3 }
+    }
+}
