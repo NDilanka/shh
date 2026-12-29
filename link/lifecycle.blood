@@ -1,0 +1,67 @@
+namespace link
+
+/// The caller retains the feature's client object. A new connection does not
+/// imply a new operation: only a feature can name a safe continuation.
+pub enum Continuation {
+    Resume { kind: str, params: Vec<u8> }
+    Unknown
+    Done { status: u8 }
+}
+
+pub struct Worker {
+    pub id: str
+    pub kind: str
+    pub owner: str
+    pub generation: u64
+    pub socket: str
+}
+
+@derive(Copy)
+pub enum Share {
+    None
+    Read
+    Write
+}
+
+/// Host lookup for this principal and generation, not fields in peer params.
+pub struct Access {
+    pub worker: Worker
+    pub share: Share
+    pub grantee: str
+    pub generation: u64
+}
+
+pub fn Access.owns(a: Access, p: Principal) -> bool {
+    !p.device.is_empty() && p.generation > 0 && a.worker.owner == p.device && a.worker.generation == p.generation
+}
+
+pub fn Access.can_read(a: Access, p: Principal) -> bool {
+    if p.device.is_empty() || p.generation == 0 || !p.has("attach.read") { return false }
+    a.owns(p) || (p.device == a.grantee && p.generation == a.generation && a.share is .Read | .Write)
+}
+
+pub fn Access.can_write(a: Access, p: Principal) -> bool {
+    a.can_read(p) && p.has("terminal") && p.has("attach.write") && (a.owns(p) || a.share is .Write)
+}
+
+/// Stop owned work, otherwise detach this device only. Acknowledgment must
+/// follow cleanup; dropping the connection is not an acknowledgment.
+pub struct Revocation {
+    pub device: str
+    pub generation: u64
+}
+
+@derive(Copy)
+pub enum Cleanup {
+    Stopped
+    Detached
+    Incomplete
+}
+
+pub fn Revocation.owns(r: Revocation, worker: Worker) -> bool {
+    worker.owner == r.device && worker.generation == r.generation
+}
+
+pub fn Revocation.confirmed(r: Revocation, worker: Worker, result: Cleanup) -> bool {
+    if r.owns(worker) { result is .Stopped } else { result is .Detached }
+}
