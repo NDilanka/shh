@@ -1,0 +1,55 @@
+namespace remote
+
+test "host aliases are explicit, not options, paths, or shell strings" {
+    assert parse(["dev-box.1"]) is .Some(Command { action: .Terminal, .. })
+    for bad in ["-V", ".", "../x", "a@b", "a:b", "a b", "a\x1b[31m", "a\nb"] {
+        assert parse([bad.clone()]).is_none()
+    }
+    assert parse(["pair", "lab", "secret"]).is_none()
+    assert parse(["pair", "cp"]).is_none()
+    assert parse(["-o", "fallback", "lab"]).is_none()
+    assert parse(["lab", "--"]).is_none()
+    assert parse(["lab", "echo", "a b"]).is_none()
+    assert parse(["lab", "--unknown"]).is_none()
+}
+
+test "literal argv, shell string and command receipts are separate" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let cmd = parse(["--result-fd", "3", "--request", id.clone(), "box", "--", "printf", "a b", ""])
+    assert cmd is .Some(Command { action: .Exec { argv, shell: false, fd: 3, .. }, .. })
+        && argv.len() == 3 && argv[1] == "a b" && argv[2].is_empty()
+    assert parse(["box", "echo x"]) is .Some(Command { action: .Exec { shell: true, .. }, .. })
+    assert parse(["status", "box", id.clone()]) is .Some(Command { action: .Status(_), .. })
+    assert parse(["status", "box", "no"]).is_none()
+    assert parse(["--request", id.clone(), "box"]).is_none()
+    for fd in ["-1", "0", "1", "2", "2147483648", "invalid"] {
+        assert parse(["--result-fd", fd.clone(), "box", "true"]).is_none()
+    }
+}
+
+test "exactly one copy endpoint is remote" {
+    assert parse(["cp", "./a:b", "box:"]) is .Some(Command { host, .. }) && host == "box"
+    assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"
+    assert parse(["cp", "a", "b"]).is_none()
+    assert parse(["cp", "a:b", "b:c"]).is_none()
+}
+
+test "no grant and no handler both refuse before any work" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        for right in ["exec", "terminal"] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            client.open("exec", b"fixture")?
+            let p = link.Principal { device: "test", generation: 1, rights: [right.clone()] }
+            let check = try dispatch(mut host, p)
+            if right == "exec" {
+                assert check.is_ok()
+                assert client.reply()? is .Refuse { code: 501, .. }
+            } else {
+                assert check.is_err()
+                assert client.reply()? is .Refuse { code: 403, .. }
+            }
+        }
+    }
+}

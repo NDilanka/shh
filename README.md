@@ -2,6 +2,8 @@
 
 **Experimental. Not reviewed for security. Do not use on real machines.**
 
+The [Linux command preview](cli/README.md) builds `shh` and `shhd` in a local directory. It can parse requests and explain refusals, not log in yet. No SSH fallback or changes to your installed commands.
+
 **SSH, rearranged. Your agents stay quiet until they need you.**
 
 You approve a staging deployment. Before your answer arrives, the target changes to production. SHH should refuse the answer, show the difference, and ask again.

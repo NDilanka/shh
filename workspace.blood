@@ -1,6 +1,7 @@
 Workspace {
     members: [
         "app",
+        "cli",
         "forward",
         "files",
         "files/local",

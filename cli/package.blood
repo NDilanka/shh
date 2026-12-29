@@ -1,0 +1,7 @@
+Package {
+    name: "remote"
+    version: "0.1.0"
+    ffi: Ffi {}
+    caps: [.Env, .Net, .Stdio, .Process, .Random]
+    deps: [Dep { name: "link", caps: [.Net] }]
+}
