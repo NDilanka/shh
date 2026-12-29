@@ -1,0 +1,79 @@
+namespace windows_copy_trial
+
+priv const VERSION: [u8; 32] = [1u8; 32]
+priv const GRANT: [u8; 32] = [2u8; 32]
+priv const PAYLOAD: [u8] = b"first\x00last\xff"
+
+priv fn wait() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("ready\n")?
+    let _ = std.sys.Stdio.read_all_bytes(1)?
+}
+
+priv fn exercise(args: Vec<str>) -> u8
+    needs { std.os.Libc, std.sys.Stdio, winfiles.Native }
+    fails { winfiles.Error, std.os.Errno, std.sys.IoError } {
+    let op = args[0]
+    let direction: winfiles.LocalDirection = if op == "source" { .Send } else { .Receive }
+    let path = winfiles.resolve(args[1], direction, args[2])?
+    defer winfiles.close_path(move path)
+    let name = args[3]
+    if op == "source" {
+        let source = winfiles.open_source(path)?
+        defer winfiles.close_source(move source)
+        let block = [0u8; 5]
+        if source.file.pread(mut block, 0)? != 5 { return 68 }
+        wait()?
+        winfiles.verify_source(path, source)?
+        return 0
+    }
+    winfiles.preflight(path, name)?
+    if op == "path" { return 0 }
+    if op == "pin" { wait()?; return 0 }
+    let grant = if op == "different-grant" { [7u8; 32] } else { GRANT }
+    let version = if op == "different-source" { [3u8; 32] } else { VERSION }
+    let size = PAYLOAD.len()
+    let time = std.os.Timespec { sec: 1700000000, nsec: 123456700 }
+    let metadata = winfiles.LocalMetadata { size,
+        mode: if op == "bad-mode" { 0o644 } else { 0o600 },
+        times: std.os.FileTimes { access: time, modified: time } }
+    winfiles.validate_metadata(metadata, size)?
+    let stage = winfiles.acquire(path, name, size, version, grant)?
+    defer winfiles.close_stage(move stage)
+    if op == "stage" { return 0 }
+    if stage.prefix != 0 {
+        let read = std.bytes.Bytes.zeroed(stage.prefix)
+        let n = stage.file.pread(mut read.slice_mut(0, stage.prefix), 0)?
+        if n != stage.prefix || !read.view_of().eq(PAYLOAD[0..n]) { return 69 }
+    }
+    if op == "hold" {
+        if stage.file.pwrite(PAYLOAD[0..6], 0)? != 6 { return 68 }
+        std.os.sync(stage.file)?
+        wait()?
+        return 0
+    }
+    if op == "publish-hold" { wait()? }
+    let n = stage.file.pwrite(PAYLOAD[stage.prefix..], stage.prefix)?
+    if n != size - stage.prefix { return 68 }
+    match winfiles.publish(path, stage, metadata)? {
+        .Installed => 0,
+        .Unknown => 29,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.os.Libc, winfiles.Native } {
+        let args = std.os.args()
+        if args.len() != 4 { return 64 }
+        exercise(args) catch {
+            e: winfiles.Error => {
+                std.sys.Stdio.eprintln(winfiles.message(e))
+                match e {
+                    .Name => 20, .CaseAlias => 21, .Unsupported => 22, .Unsafe => 23,
+                    .Busy => 24, .Changed => 25, .Denied => 26, .InUse => 27, .Unknown => 29,
+                }
+            },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("OS error $code"); 65 },
+            std.sys.IoError { .. } => 66,
+        }
+    }
+}

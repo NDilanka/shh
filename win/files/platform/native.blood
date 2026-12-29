@@ -1,0 +1,131 @@
+namespace winfiles
+
+priv const INVALID: u64 = std.u64.MAX
+priv const DIRECTORY: u32 = 0x10
+priv const REPARSE: u32 = 0x400
+priv const OPEN_REPARSE: u32 = 0x00200000
+priv const BACKUP: u32 = 0x02000000
+priv const SHARE_READ_WRITE: u32 = 3
+priv const SHARE_ALL: u32 = 7
+priv const ATTRIBUTES: u32 = 0x80
+priv const GENERIC_READ: u32 = 0x80000000
+
+@repr(C)
+@derive(Copy)
+priv struct Security {
+    priv length: u32
+    priv pad: u32
+    priv descriptor: u64
+    priv inherit: i32
+    priv padding: u32
+}
+
+@repr(C)
+priv struct Rename {
+    priv flags: u32
+    priv padding: u32 = 0
+    priv parent: u64
+    priv length: u32
+    priv leaf: [u16; 255] = [0; 255]
+}
+
+pub extern service Native {
+    @target(os: "windows")
+    priv fn open(@ptr path: [u16], access: u32, sharing: u32, security: Option<Security>,
+        disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    @target(os: "windows")
+    priv fn close(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows")
+    priv fn error() -> u32 = "GetLastError"
+    @target(os: "windows")
+    priv fn reopen(handle: u64, access: u32, sharing: u32, flags: u32) -> u64 = "ReOpenFile"
+    @target(os: "windows")
+    priv fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    @target(os: "windows")
+    priv fn info(handle: u64, kind: u32, @ptr mut out: [u64], len: u32) -> i32 = "GetFileInformationByHandleEx"
+    @target(os: "windows")
+    priv fn final_path(handle: u64, @ptr mut out: [u16], cap: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    @target(os: "windows")
+    priv fn child(parent: u64, @ptr leaf: [u16], units: u32, directory: u32, create: u32, mut handle: u64) -> u32 = "shh_copy_child"
+    @target(os: "windows")
+    priv fn owner(handle: u64) -> u32 = "shh_copy_owner"
+    @target(os: "windows")
+    priv fn ntfs(handle: u64) -> u32 = "shh_copy_ntfs"
+    @target(os: "windows")
+    priv fn rename(handle: u64, @ptr mut reply: [u64], mut frame: Rename, len: u32, kind: u32) -> u32 = "NtSetInformationFile"
+    @target(os: "windows")
+    priv fn set_ea(handle: u64, @ptr mut reply: [u64], @ptr data: [u8], len: u32) -> u32 = "NtSetEaFile"
+    @target(os: "windows")
+    priv fn get_ea(handle: u64, @ptr mut reply: [u64], @ptr mut out: [u8], len: u32,
+        single: u8, @ptr key: [u8], key_len: u32, index: u64, restart: u8) -> u32 = "NtQueryEaFile"
+    @target(os: "windows")
+    priv fn hash_open(mut handle: u64, @ptr algorithm: [u16], provider: u64, flags: u32) -> u32 = "BCryptOpenAlgorithmProvider"
+    @target(os: "windows")
+    priv fn hash_close(handle: u64, flags: u32) -> u32 = "BCryptCloseAlgorithmProvider"
+    @target(os: "windows")
+    priv fn hash(handle: u64, key: u64, key_len: u32, @ptr input: [u8], size: u32,
+        @ptr mut output: [u8], cap: u32) -> u32 = "BCryptHash"
+}
+
+priv fn sha256(input: [u8]) -> [u8; 32] needs { Native } fails { Error } {
+    let alg = std.sys.utf8_to_utf16_nul("SHA256")
+    let handle = 0u64
+    if Native.hash_open(mut handle, alg, 0, 0) != 0 { fail .Denied }
+    defer { let _ = Native.hash_close(handle, 0) }
+    let out = [0u8; 32]
+    if Native.hash(handle, 0, 0, input, input.len().to_u32(), mut out, 32) != 0 { fail .Denied }
+    out
+}
+
+priv fn file_id(handle: u64) -> [u64; 3] needs { Native } fails { Error } {
+    let ids = [0u64; 3]
+    if Native.info(handle, 18, mut ids, 24) == 0 || (ids[1] == 0 && ids[2] == 0) { fail .Unsafe }
+    ids
+}
+
+priv fn kind(handle: u64, expected: u32) needs { Native } fails { Error } {
+    let attrs = [0u64; 1]
+    if Native.info(handle, 9, mut attrs, 8) == 0 || attrs[0] & (DIRECTORY | REPARSE).to_u64() != expected.to_u64() {
+        fail .Unsafe
+    }
+}
+
+priv fn exact_name(handle: u64, absolute: str) needs { Native } fails { Error } {
+    let got = Vec.filled<u16>(32768, 0)
+    let n = Native.final_path(handle, mut got.items.slice_mut(0, 32768), 32768, 0).to_u64()
+    if n == 0 || n >= 32768 { fail .Unsafe }
+    let path = std.utf16.utf16_to_utf8_strict(got.view_of()[0..n]) catch { _ => fail Error.Unsafe }
+    if path != "\\\\?\\$absolute" { fail .CaseAlias }
+}
+
+priv fn directory_check(handle: u64, path: str) needs { Native } fails { Error } {
+    kind(handle, DIRECTORY)?
+    exact_name(handle, path)?
+    let mode = [0u64; 1]
+    if Native.info(handle, 23, mut mode, 4) == 0 || mode[0] != 0 { fail .Unsupported }
+}
+
+priv fn pin_root(path: str) -> u64 needs { Native } fails { Error } {
+    let handle = Native.open(std.sys.to_win32_wide_path(path), GENERIC_READ, SHARE_READ_WRITE, .None, 3,
+        BACKUP | OPEN_REPARSE, 0)
+    if handle == INVALID { fail .Denied }
+    errdefer { let _ = Native.close(handle) }
+    directory_check(handle, path)?
+    handle
+}
+
+priv fn named(parent: u64, leaf: str, dir: bool, create: bool) -> (u32, u64) needs { Native } {
+    let units = std.utf16.utf8_to_utf16(leaf)
+    let h = INVALID
+    let result = Native.child(parent, units, units.len().to_u32(), if dir { 1 } else { 0 },
+        if create { 1 } else { 0 }, mut h)
+    (result, h)
+}
+
+priv fn pin_child(parent: u64, leaf: str, path: str) -> u64 needs { Native } fails { Error } {
+    let (rc, h) = named(parent, leaf, true, false)
+    if rc != 0 { fail .Unsafe }
+    errdefer { let _ = Native.close(h) }
+    directory_check(h, path)?
+    h
+}

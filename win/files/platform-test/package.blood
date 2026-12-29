@@ -1,0 +1,6 @@
+Package {
+    name: "windows_copy_trial"
+    caps: [.Env, .Stdio, .Fs]
+    deps: [Dep { name: "winfiles", caps: [], allow_ffi: true }]
+    ffi: Ffi {}
+}

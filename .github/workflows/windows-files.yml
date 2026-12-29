@@ -2,7 +2,7 @@ name: Windows file platform probes
 
 on:
   push:
-    branches: [droid/windows-files]
+    branches: [droid/windows-files, droid/windows-copy-platform]
     paths: ['win/files/**', '.github/workflows/windows-files.yml']
 
 permissions:
@@ -39,3 +39,13 @@ jobs:
           blood lint
           blood build winfileprobe.main -o "$trial\probe.exe"
           python "$env:GITHUB_WORKSPACE\win\files\check.py" "$trial\probe.exe"
+          $platform = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          Copy-Item -Recurse "$env:GITHUB_WORKSPACE\win\files\platform","$env:GITHUB_WORKSPACE\win\files\platform-test" $platform
+          'Workspace { members: ["platform", "platform-test"] }' | Set-Content "$platform\workspace.blood"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\platform-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\platform-cache"
+          Set-Location $platform
+          blood check
+          blood lint
+          blood build windows_copy_trial.main -o "$platform\copy-trial.exe"
+          python "$platform\platform-test\check.py" "$platform\copy-trial.exe"
