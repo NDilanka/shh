@@ -3,6 +3,7 @@ Workspace {
         "app",
         "forward",
         "files",
+        "files/git",
         "files/local",
         "link",
         "link/quic",
