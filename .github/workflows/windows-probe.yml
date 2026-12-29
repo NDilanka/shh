@@ -45,7 +45,25 @@ jobs:
           ref: 5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
           path: blood-src
           persist-credentials: false
+          sparse-checkout: |
+            pkg/terminal
+            pkg/ansi
+            pkg/ui/tokens
+            pkg/quic
+            pkg/tls
+            pkg/verify
+      - name: Prepare the probe workspace
+        run: |
+          Copy-Item win/probes/workspace.blood blood-src/workspace.blood
+          Copy-Item win/console_tests.blood blood-src/pkg/terminal/shh_console_tests.blood
+      - name: Exercise raw input, Ctrl-C, resize, VT colour and cleanup in a Win32 console
+        working-directory: blood-src
+        run: |
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\console-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\console-cache"
+          blood test pkg/terminal/shh_console_tests.blood
       - name: Build ngtcp2 against the runner's OpenSSL
+        if: ${{ !cancelled() }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           openssl version
@@ -60,6 +78,7 @@ jobs:
           cmake --install build --config Release --prefix "$env:RUNNER_TEMP\native"
           Get-ChildItem "$env:RUNNER_TEMP\native\bin"
       - name: Check stock Blood QUIC handshake and stream exchange
+        if: ${{ !cancelled() }}
         working-directory: blood-src
         run: |
           $env:BLOOD_DB = "$env:RUNNER_TEMP\quic-db"
