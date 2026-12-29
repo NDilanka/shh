@@ -22,6 +22,12 @@ priv fn stream(move fd: std.os.Fd) -> Stream {
     }
 }
 
+/// A connected pair for local tests. Neither end authenticates a user.
+pub fn pair() -> (Stream, Stream) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    (stream(move a), stream(move b))
+}
+
 /// Release the stream. Closing without finish resets the writing side.
 pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
     let Stream { fd, .. } = move s

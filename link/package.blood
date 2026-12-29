@@ -2,6 +2,5 @@ Package {
     name: "link"
     version: "0.1.0"
     caps: [.Net]
-    ffi: Ffi { symbols: ["getpeername"] }
     deps: [Dep { name: "cbor", source: .Blood }]
 }

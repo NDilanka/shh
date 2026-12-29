@@ -9,9 +9,9 @@ blood check link/
 blood lint link/
 ```
 
-Add your folder to `members` in `workspace.blood` and `Dep { name: "link", caps: [.Net] }` to your package. Run `blood pkg lock` from the root after dependency changes. Copy the first test in `open_tests.blood` and qualify `link.pair()` and `link.Principal` outside this namespace.
+Add your folder to `members` in `workspace.blood` and `Dep { name: "link", caps: [.Net] }` to your package. Run `blood pkg lock` from the root after dependency changes. See the first test in `testpairs/open_tests.blood`.
 
-`pair()` is only available to tests. Linux tests can keep `provide { std.sys.Unix.Live, std.sys.Net.Live }`. For cross-platform tests add `allow_ffi: true` to the `link` dependency and provide `link.PeerName, link.TestPairs` alongside those two layers. On Windows this briefly listens on `127.0.0.1:0`, checks both peer addresses and ports with Winsock, and closes the listener before returning. On Linux it delegates to the original Unix socket pair.
+Linux fixtures use `provide { std.sys.Unix.Live, std.sys.Net.Live }` as before. Only the `testpairs` test package can supply the Windows adapter. It briefly listens on `127.0.0.1:0`, checks both peer addresses and ports with Winsock, and closes the listener before returning. On Linux the tests delegate to the original Unix socket pair. No production package needs an FFI grant for this.
 
 `pair()` creates two blocking, linear `link.Stream` handles. Each owner must `defer stream.close()`. Client: `open(kind, params)` with feature-defined bytes, then `reply()`. Host: `request(principal)` with the **current host-side** device ID, generation (starts at 1) and rights. Only dispatch on success. A handler takes `mut stream: link.Stream, request: link.Request`, validates parameters and resource scope against `request.principal`, then calls `accept()` or `refuse(code, message)` before payload or side effects. Never take identity from `params`. Recheck current grants before effects. Refusal messages should be short, fixed text, not peer input.
 
