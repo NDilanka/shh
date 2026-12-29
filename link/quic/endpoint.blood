@@ -138,19 +138,14 @@ pub linear struct Client {
 
 /// Connects to a QUIC v1 server at `remote` and completes the TLS 1.3 + QUIC handshake.
 priv fn Client.open_unconnected(
+    move sock: std.os.Fd,
     remote: std.sys.SocketAddr,
     cfg: ClientConfig,
     now: u64,
 ) -> Client needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
-    validate_transport_config(cfg.transport)?
-    let bind_addr = match remote {
-        .V4 { .. } if remote.with_port(0) == std.sys.SocketAddr.localhost(0) => std.sys.SocketAddr.localhost(0),
-        .V6 { .. } if remote.with_port(0) == std.sys.SocketAddr.localhost_v6(0) => std.sys.SocketAddr.localhost_v6(0),
-        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
-        .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
-    }
-    let sock = std.sys.bind_udp(bind_addr) catch { e => fail io_err(e) }
     errdefer std.sys.Net.close_quiet(move sock)
+    validate_transport_config(cfg.transport)?
+    let bind_addr = cfg.local
 
     std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
     tune_udp_socket(sock)
@@ -201,8 +196,18 @@ pub fn Client.connect(
     remote: std.sys.SocketAddr,
     config: ClientConfig,
 ) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let sock = std.sys.bind_udp(config.local) catch { e => fail io_err(e) }
+    Client.connect_bound(move sock, remote, config)?
+}
+
+/// Keep an ephemeral source port reserved while a relay sets up its return route.
+pub fn Client.connect_bound(
+    move sock: std.os.Fd,
+    remote: std.sys.SocketAddr,
+    config: ClientConfig,
+) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let now = std.sys.Clock.now()
-    let client = Client.open_unconnected(remote, config, now)?
+    let client = Client.open_unconnected(move sock, remote, config, now)?
     errdefer client.destroy()
 
     let deadline = handshake_deadline_ns(now, config.transport.handshake_timeout_ms)
@@ -902,6 +907,11 @@ priv fn Server.slot_for(s: Server, conn_id: u64) -> u64 fails { Error } {
         return slot
     }
     fail Error.InvalidState { detail: "unknown server connection id ($conn_id)" }
+}
+
+pub fn Server.channel(s: Server, id: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let slot = s.slot_for(id)?
+    s.peers[slot].conn.channel(b"")?
 }
 
 /// Flushes pending outgoing packets across all active server connections.

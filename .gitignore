@@ -1,4 +1,6 @@
 /build/
+/link/quic/.native/
+/cli/.native/
 /state/
 /public/decisions.wasm
 /.blood/

@@ -3,6 +3,8 @@
 One shared package for every platform. Source: [Blood v0.0.26, pkg/quic](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/quic), MIT (see LICENSE). Only the runtime files are included, not upstream tests, fixtures or build outputs.
 
 Changes from upstream:
+- `types.blood`, `endpoint.blood`: explicit client bind address, loopback by default. `Client.connect_bound` consumes a pre-bound UDP socket, keeping the source port reserved during relay setup.
+- `quic_shim.c`, `ffi.blood`, `channel.blood`: allow QUIC path validation, require X25519MLKEM768, disable early data, check the exact leaf and expose only a checked RFC 9266 channel binding.
 - `package.blood`: resolve `tls` from Blood v0.0.26 rather than a sibling source tree. Only the reference-name parser is used. TLS and packet protection are provided by OpenSSL and ngtcp2.
 
-Native dependencies tested for compilation on Linux: OpenSSL 3.5.7 and ngtcp2 1.24.0 with its OpenSSL backend. ngtcp2 1.22 lacks required APIs. The binding is trusted native code, not audited. This is not a security clearance for SHH.
+The [Linux build](../../cli/README.md) pins [OpenSSL 3.5.10 LTS](https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz.sha256) and [ngtcp2 1.27.1](https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/checksums.txt) with its OpenSSL backend. See `SHA256SUMS`. The ngtcp2 releases since 1.24 include [validation and memory fixes](https://github.com/ngtcp2/ngtcp2/releases/tag/v1.26.0), [migration fixes](https://github.com/ngtcp2/ngtcp2/releases/tag/v1.27.0) and [a path validation correction](https://github.com/ngtcp2/ngtcp2/releases/tag/v1.27.1). The binding is trusted native code, not audited. This is not a security clearance for SHH.

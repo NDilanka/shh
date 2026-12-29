@@ -38,6 +38,7 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <ngtcp2/version.h>
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
@@ -1494,7 +1495,7 @@ static int bq_apply_settings_and_params(
         params->max_datagram_frame_size = cfg->max_datagram_frame_size;
     }
     if (is_server) {
-        params->disable_active_migration = 1;
+        params->disable_active_migration = 0;
         if (RAND_bytes(params->stateless_reset_token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
             params->stateless_reset_token_present = 0;
             return -1;
@@ -1680,7 +1681,9 @@ void *blood_quic_conn_client_new(
         }
     }
 
-    if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0) {
+    if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0 ||
+        SSL_set1_groups_list(c->ssl, "X25519MLKEM768") != 1 ||
+        SSL_set_max_early_data(c->ssl, 0) != 1) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "ngtcp2_crypto_ossl_configure_client_session failed");
         blood_quic_conn_free(c);
         return NULL;
@@ -1803,7 +1806,9 @@ void *blood_quic_conn_server_new(
     SSL_set_app_data(c->ssl, &c->conn_ref);
     SSL_set_accept_state(c->ssl);
 
-    if (ngtcp2_crypto_ossl_configure_server_session(c->ssl) != 0) {
+    if (ngtcp2_crypto_ossl_configure_server_session(c->ssl) != 0 ||
+        SSL_set1_groups_list(c->ssl, "X25519MLKEM768") != 1 ||
+        SSL_set_max_early_data(c->ssl, 0) != 1) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "ngtcp2_crypto_ossl_configure_server_session failed");
         blood_quic_conn_free(c);
         return NULL;
@@ -2373,6 +2378,33 @@ int32_t blood_quic_conn_alpn(void *ptr, uint8_t *out, size_t out_cap) {
     if (alpn_len > out_cap) return BQ_ERR_BUF_TOO_SMALL;
     if (out) memcpy(out, alpn, alpn_len);
     return (int32_t)alpn_len;
+}
+
+int32_t blood_quic_shh_channel(void *ptr, const uint8_t *leaf, size_t leaf_len,
+                               uint8_t *out, size_t out_cap) {
+    static const char label[] = "EXPORTER-Channel-Binding";
+    if (ngtcp2_version(0)->version_num != 0x011b01 ||
+        OPENSSL_version_major() != 3 || OPENSSL_version_minor() != 5 ||
+        OPENSSL_version_patch() != 10) return 0;
+    bq_conn *c = ptr;
+    if (!c || !c->conn || !c->ssl || !out || out_cap != 32 ||
+        !ngtcp2_conn_get_handshake_completed2(c->conn)) return 0;
+    SSL *ssl = c->ssl;
+    const char *group = SSL_get0_group_name(ssl);
+    if (!SSL_is_init_finished(ssl) || SSL_version(ssl) != TLS1_3_VERSION ||
+        SSL_session_reused(ssl) || SSL_get_early_data_status(ssl) != SSL_EARLY_DATA_NOT_SENT ||
+        !group || strcmp(group, "X25519MLKEM768") != 0) return 0;
+    if (!SSL_is_server(ssl)) {
+        if (!(SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER) || SSL_get_verify_result(ssl) != X509_V_OK)
+            return 0;
+        X509 *peer = SSL_get0_peer_certificate(ssl);
+        unsigned char *der = NULL;
+        int n = peer ? i2d_X509(peer, &der) : -1;
+        int ok = n > 0 && (size_t)n == leaf_len && leaf && memcmp(der, leaf, leaf_len) == 0;
+        OPENSSL_free(der);
+        if (!ok) return 0;
+    }
+    return SSL_export_keying_material(ssl, out, out_cap, label, sizeof(label) - 1, NULL, 0, 1);
 }
 
 size_t blood_quic_conn_close_reason(void *ptr, uint8_t *out, size_t out_cap) {

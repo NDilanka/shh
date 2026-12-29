@@ -1,0 +1,89 @@
+namespace shh
+
+test "live pinned QUIC: hybrid TLS, Ed25519 proof, wrong leaf and proof replay" {
+    provide { OpenSSL, quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let machine = random_key()?
+        let der = leaf(machine)?
+        let other = leaf(random_key()?)?
+        let device = random_key()?
+        let key = public_key(device)?
+        let server_config = quic.ServerConfig {
+            cert_pem: pem(false, der)?, key_pem: pem(true, machine)?, alpn: ["shh/1"],
+        }
+        let client_config = quic.ClientConfig {
+            server_name: "shhd.invalid", ca_pem: .Some(pem(false, der)?), alpn: ["shh/1"],
+            transport: quic.TransportConfig { handshake_timeout_ms: 2000 },
+        }
+        let ready = std.sync.Channel.new<u64>(1)
+        defer ready.release()
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let task = fork {
+                match move (try quic.Server.bind(std.sys.SocketAddr.localhost(0), server_config)) {
+                    .Err(_) => { let _ = ready.send(0); 0u64 }
+                    .Ok(server) => {
+                        defer server.close()
+                        let _ = ready.send(server.local_addr().port().to_u64())
+                        let seen: u64 = 0
+                        let deadline = std.sys.Clock.now() + 10_000_000_000
+                        while done.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
+                            let _ = try server.drive_once(5)
+                            while server.next_event() is .Some(ev) {
+                                if ev is .StreamReadable { conn_id, stream_id, .. } {
+                                    let data = std.bytes.Bytes.new()
+                                    if (try server.stream_read(conn_id, stream_id, mut data, 128)) is .Ok(r) && r.fin {
+                                        if (try server.channel(conn_id)) is .Ok(binding) {
+                                            let ok = verified(false, der, key, binding, data) ?? false
+                                            let answer: str = if ok { "accepted" } else { "refused" }
+                                            let _ = try server.stream_write(conn_id, stream_id, answer, true)
+                                            if ok { seen += 1 }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = try server.flush_all()
+                        }
+                        seen
+                    }
+                }
+            }
+            errdefer { done.store(1, .Release); let _ = task.join_ok() }
+            let port = ready.recv()?
+            assert port != 0
+            let addr = std.sys.SocketAddr.localhost(port.to_u16())
+            let a = quic.Client.connect(addr, client_config)?
+            defer a.close(0, "done")
+            assert (try a.channel(other)).is_err()
+            let binding = a.channel(der)?
+            let proof = prove(false, der, device, binding)?
+            assert !verified(true, der, key, binding, proof)?
+            let first = a.open_bidi_stream()?
+            a.stream_write_all(first, proof, true)?
+            let reply = std.bytes.Bytes.new()
+            let _ = a.stream_read_to_end(first, mut reply, 64, 2500)?
+            assert reply.view_of().eq(b"accepted")
+
+            let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            let source = std.sys.Net.local_port(socket) catch {
+                e => { std.sys.Net.close_quiet(move socket); fail e }
+            }
+            client_config.transport.max_udp_payload_size = 1200
+            let b = quic.Client.connect_bound(move socket, addr, client_config)?
+            defer b.close(0, "done")
+            assert source == b.local_addr().port()
+            assert !b.channel(der)?.view_of().eq(binding)
+            let second = b.open_bidi_stream()?
+            b.stream_write_all(second, proof, true)?
+            reply.clear()
+            let _ = b.stream_read_to_end(second, mut reply, 64, 2500)?
+            assert reply.view_of().eq(b"refused")
+            client_config.ca_pem = .Some(pem(false, other)?)
+            match move (try quic.Client.connect(addr, client_config)) {
+                .Ok(bad) => { bad.destroy(); assert false }
+                .Err(e) => assert e is .TlsError { .. }
+            }
+            done.store(1, .Release)
+            assert task.join_ok() == 1
+        }
+    }
+}
