@@ -36,7 +36,7 @@ environment (PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_ALL).
 
 Use a disposable Linux host with Python 3.13, OpenSSH 10, Git, rsync,
 Ansible Core 2.19, `libnss-wrapper`, OpenSSL, util-linux and iproute2.
-Run as an ordinary user. The last two commands require user namespaces.
+Run as an ordinary user. The `unshare` commands require user namespaces.
 They bring up only the isolated namespace's own loopback.
 
 ```sh
@@ -44,12 +44,13 @@ python3 forward/check-exec.py ./exec-local --large
 python3 forward/check-results.py ./exec-local
 python3 forward/check-tools.py ./tool-local
 python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
+unshare --map-current-user --net --keep-caps sh -c 'ip link set lo up && python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so --proxy-jump'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-recovery.py ./exec-local'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-jump.py ./jump-lab ./exec-local'
 ```
 
-Repeat the six commands with `./exec-wire` and `./tool-wire` in place of
+Repeat the seven commands with `./exec-wire` and `./tool-wire` in place of
 `./exec-local` and `./tool-local` to exercise the authenticated QUIC trial
 adapter on loopback. The trial uses disposable keys and a fixed test principal.
 It is not pairing, a production daemon, or an independent security review.
@@ -220,6 +221,28 @@ The host `serve_jump` requires `jump`, an exact configured name and a host-side
 numeric UDP endpoint. B relays opaque datagrams (tag 16, 1–32768 bytes), not
 keys. The test uses a 1200-byte maximum QUIC payload. B can observe sizes
 and timing and can disrupt the connection.
+
+To keep an inner QUIC connection through replacement of the outer stream,
+hold `forward.Jump.start(name, source_port)` for the client and
+`forward.JumpHost.bind(request, name, target)` on the middle host. Defer
+`close()` on each. Keep the same inner socket and C's original pin. Only
+after a fresh authenticated outer connection and a successful `opener()`
+exchange, call `forward.run_jump(state, mut stream, cancel_fd, on_ready)`.
+The host calls `relay.serve(mut stream, request, name, target, cancel_fd)`
+with a fresh grant and host-chosen mapping each time. It checks the device,
+generation, grant, label and exact numeric endpoint. Discard both handles on
+revocation, expiry, cancellation, refusal or inner connection loss.
+
+The jump test asks C for two different markers on different streams of the
+same pinned connection, once before and once after an abrupt outer reset.
+It checks the original TLS exporter again and refuses a changed C. A separate
+test rejects a changed outer grant generation. This does not bypass C's
+idle timeout, recover a dead middle host, or prove an advantage in speed.
+The optional private OpenSSH control terminates only its own `ssh -J`
+relay subprocess. The original C connection exited 255 and a new connection
+was needed to deliver the second response. This is a functional contrast
+between a replaced UDP carrier and a broken TCP relay, not an identical
+outage or a comparison with an expert session manager.
 
 ## Tool compatibility and import
 

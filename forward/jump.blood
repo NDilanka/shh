@@ -2,38 +2,114 @@ namespace forward
 
 priv const DATAGRAM: u8 = 16
 
+priv fn permitted(req: link.Request, name: str) -> bool {
+    req.kind == "jump" && req.principal.has("jump") && !name.is_empty()
+        && req.params.view_of().eq(std.bytes.of_str(name).view_of())
+}
+
+/// Keep the same source tuple at C across an authenticated replacement
+/// of the outer stream. Neither endpoint stores any inner traffic keys.
+pub linear struct JumpHost {
+    priv socket: std.os.Fd
+    priv name: str
+    priv target: std.sys.SocketAddr
+    priv device: str
+    priv generation: u64
+}
+
+pub fn JumpHost.bind(req: link.Request, name: str, target: std.sys.SocketAddr) -> JumpHost
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if !permitted(req, name) { fail .Refused }
+    let socket = std.sys.dial_udp(target)?
+    JumpHost { socket: move socket, name: name.clone(), target, device: req.principal.device.clone(),
+        generation: req.principal.generation }
+}
+
+pub fn JumpHost.close(move relay: JumpHost) needs { std.sys.Net } {
+    let JumpHost { socket, .. } = move relay
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn JumpHost.serve(relay: JumpHost, mut stream: link.Stream, req: link.Request, name: str,
+    target: std.sys.SocketAddr, cancel: i32) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    if !permitted(req, name) || name != relay.name || target != relay.target
+        || req.principal.device != relay.device || req.principal.generation != relay.generation {
+        stream.refuse(403, "jump not permitted")?
+        fail .Refused
+    }
+    stream.accept()?
+    datagrams(mut stream, relay.socket, relay.target, cancel)?
+}
+
 /// The middle host selects a single UDP endpoint from its per-device policy.
 /// The name is opaque: it never supplies a network address to the relay.
 pub fn serve_jump(mut stream: link.Stream, req: link.Request, name: str, target: std.sys.SocketAddr, cancel: i32)
     needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
-    if req.kind != "jump" || !req.principal.has("jump") || name.is_empty()
-        || !req.params.view_of().eq(std.bytes.of_str(name).view_of()) {
-        stream.refuse(403, "jump not permitted")?
-        fail .Refused
-    }
-    let udp = std.sys.dial_udp(target) catch {
+    let relay = JumpHost.bind(req, name, target) catch {
+        Error.Refused => {
+            stream.refuse(403, "jump not permitted")?
+            fail .Refused
+        }
         std.sys.IoError { .. } => {
             stream.refuse(502, "jump endpoint unavailable")?
             fail .Io
         }
+        _ => ?
     }
-    defer std.sys.Net.close_quiet(move udp)
-    stream.accept()?
-    datagrams(mut stream, udp, target, cancel)?
+    defer relay.close()
+    relay.serve(mut stream, req, name, target, cancel)?
+}
+
+pub linear struct Jump {
+    priv socket: std.os.Fd
+    priv target: std.sys.SocketAddr
+    priv name: str
+}
+
+pub fn Jump.start(name: str, source: u16) -> Jump needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if name.is_empty() || source == 0 { fail .InvalidCommand }
+    let target = std.sys.SocketAddr.localhost(source)
+    let socket = std.sys.dial_udp(target)?
+    Jump { socket: move socket, target, name: name.clone() }
+}
+
+pub fn Jump.close(move j: Jump) needs { std.sys.Net } {
+    let Jump { socket, .. } = move j
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn Jump.opener(j: Jump) -> (str, Vec<u8>) { ("jump", std.bytes.of_str(j.name)) }
+
+priv fn attach_jump(j: Jump, mut stream: link.Stream, cancel: i32, ready: u16 -> ())
+    needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    ready(std.sys.Net.local_port(j.socket)?)
+    datagrams(mut stream, j.socket, j.target, cancel)?
+}
+
+/// Only re-open the outer stream. The original C connection must remain
+/// independently authenticated, including on the far side of the interruption.
+pub fn run_jump(j: Jump, mut stream: link.Stream, cancel: i32, ready: u16 -> ()) -> link.Continuation
+    needs { Posix, std.sys.Net } {
+    attach_jump(j, mut stream, cancel, ready) catch {
+        Error.Unknown => {
+            let (kind, params) = j.opener()
+            return .Resume { kind: move kind, params: move params }
+        }
+        std.sys.IoError { .. } | Error.Protocol | Error.Io | Error.InvalidCommand | Error.Spawn | Error.Refused => return .Unknown,
+    }
+    .Done { status: 0 }
 }
 
 /// Run on a worker beside an independently authenticated inner QUIC client.
 /// Its socket must already be bound to the given loopback source port.
 pub fn jump(mut stream: link.Stream, name: str, source: u16, cancel: i32, ready: u16 -> ())
     needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
-    if name.is_empty() || source == 0 { fail .InvalidCommand }
-    stream.open("jump", std.bytes.of_str(name))?
+    let j = Jump.start(name, source)?
+    defer j.close()
+    let (kind, params) = j.opener()
+    stream.open(kind, params)?
     if stream.reply()? is .Refuse { .. } { fail .Refused }
-    let target = std.sys.SocketAddr.localhost(source)
-    let udp = std.sys.dial_udp(target)?
-    defer std.sys.Net.close_quiet(move udp)
-    ready(std.sys.Net.local_port(udp)?)
-    datagrams(mut stream, udp, target, cancel)?
+    attach_jump(j, mut stream, cancel, ready)?
 }
 
 priv fn datagrams(mut stream: link.Stream, udp: std.os.Fd, target: std.sys.SocketAddr, cancel: i32)
