@@ -197,3 +197,29 @@ details code { font-size:12px }
 .file code.removed,code.removed { border-color:var(--highlight); color:var(--highlight); background:var(--tint) }
 .file code.added,code.added { border-color:var(--accent); color:var(--accent); background:var(--green-bg) }
 code.added,code.removed { white-space:pre-wrap; padding:6px 10px }
+
+.review .back { margin-bottom:5px }
+.review h1 { font-size:23px; margin:13px 0 }
+.review label { margin-bottom:5px }
+.review .details { margin-top:12px; padding:14px }
+.review .inputs { margin-top:0 }
+.review h2 { font-size:16px }
+.review details { margin:5px 0 }
+.review summary { color:var(--accent); font-weight:550; padding:11px 0 }
+.review .permit p { margin:0 }
+.review .permit { padding-top:12px }
+.review .review-hint { font-size:14px; margin-top:12px }
+.review button:disabled { opacity:.55; cursor:not-allowed }
+.picks { margin:8px 0; max-height:26svh; overflow:auto }
+.pick { width:100%; min-height:44px; padding:6px 9px; gap:7px; border-radius:8px; font:13px monospace }
+.pick[aria-pressed=true] { background:var(--code); box-shadow:inset 3px 0 var(--accent) }
+.pick span:first-child { margin-right:auto; overflow-wrap:anywhere; white-space:pre-wrap; text-align:left }
+.pick small { color:var(--highlight); flex:none }
+.pick span:last-child { white-space:nowrap; color:var(--subtle) }
+.pick b:first-child { color:var(--accent) }
+.pick b:last-child { color:var(--highlight) }
+.pick.seen:not([aria-pressed=true])::after { content:'✓'; color:var(--accent) }
+.hunk { background:var(--code); border-radius:8px; overflow:hidden; font-size:13px }
+.hunk code,.hunk small { padding:3px 9px }
+.hunk code:not([class]),.hunk small { color:var(--subtle) }
+.review pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px }

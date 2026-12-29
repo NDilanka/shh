@@ -76,8 +76,25 @@ export async function connect(api, mount) {
     return dec.decode(new Uint8Array(api.memory.buffer, output, n));
   }
 
+  let active = 0;
+  const opened = new Set();
+  function showFile(index) {
+    const files = mount.querySelectorAll('.pick');
+    if (files.length) opened.add(index);
+    files.forEach((item, i) => {
+      item.setAttribute('aria-pressed', i === index);
+      item.classList.toggle('seen', opened.has(i));
+      document.getElementById(item.getAttribute('aria-controls')).hidden = i !== index;
+    });
+    const button = mount.querySelector('[data-action=recognize]');
+    if (button) {
+      button.disabled = opened.size !== files.length;
+      mount.querySelector('.review-hint').hidden = !button.disabled;
+    }
+  }
   function draw() {
     mount.innerHTML = step(row.queued ? 'last' : view);
+    if (view === 'question') showFile(active);
     const heading = mount.querySelector('h1');
     heading.tabIndex = -1;
     document.title = heading.textContent + ' · SHH';
@@ -167,6 +184,11 @@ export async function connect(api, mount) {
   }
   mount.addEventListener('click', event => {
     const button = event.target.closest('button');
+    if (button?.matches('.pick')) {
+      active = Array.from(mount.querySelectorAll('.pick')).indexOf(button);
+      showFile(active);
+      return;
+    }
     const action = button?.dataset.action;
     if (!action) return;
     if (action === 'home') {
@@ -174,12 +196,14 @@ export async function connect(api, mount) {
       else home();
       return;
     }
-    if (action === 'recognize' && view === 'question' && selected) {
+    if (action === 'recognize' && !button.disabled && view === 'question' && selected) {
       recognized = selected;
       draw();
       return;
     }
     if (action === 'question' || action === 'last') {
+      opened.clear();
+      active = 0;
       recognized = '';
       selected = button.dataset.request || '';
       view = action;

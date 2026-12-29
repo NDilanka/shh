@@ -24,11 +24,20 @@ export async function setup(kind){
     kind==='invisible'?'printf "\\033" > hidden':kind==='long'?'printf "%200s" hello > wide':real;
   const close=await model(job,[command,real]);
   const source=join(job,'work');
+  if(kind==='multi'){
+    write(source,'config.ini','[worker]\nqueue = tests\nworkers = 2\nretry = off\n');
+    write(source,'obsolete.txt','Old steps\n');
+  }
+  if(kind==='complex')write(source,'notes.txt','old\n'.repeat(520));
   write(source,'step.py',`import socket,os,time
 from pathlib import Path
 s=socket.create_connection(('127.0.0.1',${listener.address().port}))
 ${kind==='oversize'?"if 'step' in Path('notes.txt').read_text(): open('full','wb').truncate(1073741825)":''}
-with Path('notes.txt').open('a') as f: f.write('step\\n')
+${kind==='multi'?`Path('config.ini').write_text('[worker]\\nqueue = tests\\nworkers = 4\\nretry = off\\n')
+Path('notes.txt').chmod(0o700)
+Path('obsolete.txt').unlink(missing_ok=True)`:''}
+${kind==='complex'?"Path('notes.txt').write_text('new\\n' * 520)":''}
+${kind==='unchanged'?'':"with Path('notes.txt').open('a') as f: f.write('step\\n')"}
 if not os.fork():
     for fd in [0,1,2]: os.close(fd)
     time.sleep(20)

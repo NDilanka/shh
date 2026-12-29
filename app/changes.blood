@@ -76,8 +76,9 @@ priv fn difference(signed: str, fields: Vec<str>, queue: Vec<Item>) -> str fails
     let notice = if !found { "<p>The latest files were unavailable. Check the full request you signed.</p>" }
         else if comparison == "" && extra == "" { "<p>The request changed, even though its visible contents match.</p>" }
         else { "$extra$comparison" }
-    let latest = if found { "<details><summary>All files now</summary>${show_files(files.split("\n"), 0)?}</details>" } else { "" }
-    let earlier = "<details><summary>What you signed</summary>${actual_command(baseline)}${baseline.files}<code>${baseline.provenance}</code></details>"
+    let latest = if found { "<details><summary>All files now</summary>${show_files(files.split("\n"), 0, true)?}</details>" } else { "" }
+    let all = if baseline.baseline == "" { baseline.overview.clone() } else { "" }
+    let earlier = "<details><summary>What you signed</summary>${actual_command(baseline)}$all${baseline.files}<code>${baseline.provenance}</code></details>"
     "$notice$earlier$latest"
 }
 
@@ -125,6 +126,6 @@ priv fn result_changes(q: str, fields: Vec<str>) -> str fails { std.Malformed, I
     if changes == "" { return "<p>No file changes observed.</p>" }
     let more = if fields[8] == "changes" { "<p>Paths and modes only. Open the managed workspace for contents.</p>" }
         else if raw == "" { "<p>The workspace is now empty.</p>" }
-        else { "<details><summary>All resulting files</summary>${show_files(raw.split("\n"), 0)?}</details>" }
+        else { "<details><summary>All resulting files</summary>${show_files(raw.split("\n"), 0, true)?}</details>" }
     "<p>Check for edits outside your request.</p>$changes$more"
 }

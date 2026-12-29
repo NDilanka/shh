@@ -33,10 +33,21 @@ priv fn version_side(label: str, mode: str, hex: str) -> str fails { std.Malform
     "<label>$label · $mode</label><code>${quoted(hex, true)?}</code>"
 }
 
-priv fn versions(rows: Vec<str>) -> str fails { std.Malformed, Invalid } {
+priv struct Versions {
+    priv full: str = ""
+    priv overview: str = ""
+    priv limited: bool = false
+}
+
+priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
     if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
-    let html = ""
+    let full = ""
+    let tabs = ""
+    let panels = ""
     let bytes = 0u64
+    let lines = 0u64
+    let count = 0u64
+    let limited = false
     for i in 2u64..rows.len()-1 {
         let row = rows[i].split("\t")
         bytes += rows[i].len()+1
@@ -46,10 +57,35 @@ priv fn versions(rows: Vec<str>) -> str fails { std.Malformed, Invalid } {
         let file = quoted(row[3], false)?
         let a = version_side("Before", row[1], row[4])?
         let b = version_side("Now", row[2], row[5])?
-        html.push("<div class='file'><h2>$file</h2>$a$b</div>")
+        full.push("<div class='file'><h2>$file</h2>$a$b</div>")
+        if limited || row[1] == row[2] && row[4] == row[5] { continue }
+        let before = plain(row[4])?
+        let after = plain(row[5])?
+        let diff: Option<Diff> = try hunk(before, after)
+        if diff is .Some(d) {
+            lines += d.lines
+            if lines > 4096 { limited = true; continue }
+            let status = if row[1] == "" { "New · ${row[2]}" }
+                else if row[2] == "" { "Deleted" }
+                else if row[1] != row[2] { "${row[1]} → ${row[2]}" }
+                else { "" }
+            let net = if before == after { "" } else if d.additions == 0 && d.removals == 0 { "Line ending" }
+                else { "<b>+${d.additions}</b> <b>−${d.removals}</b>" }
+            let path = show_hex(row[3])?
+            tabs.push("<button class='pick' aria-controls='edit$count'><span>$path</span><small>$status</small><span>$net</span></button>")
+            let note = if before == after && before == "" && (row[1] == "" || row[2] == "") { "Empty file" }
+                else if before == after { "Permissions changed. Text is unchanged." } else { "" }
+            panels.push("<div class='hunk' id='edit$count' hidden>$note${d.html}</div>")
+            count += 1
+        } else { limited = true }
     }
-    if html == "" { return "<p>No file changes since the selected baseline.</p>" }
-    "<p>All changed files. Quoted text shows line breaks as <strong>\\n</strong>.</p>$html"
+    let overview = if limited { "" } else if count == 0 { "<p>No files changed since your last approval.</p>" }
+        else {
+            let title = if count == 1 { "1 file changed" } else { "$count files changed" }
+            let key = if panels.contains("·") || panels.contains("↵") { "<small>· space &nbsp; ↵ blank line</small>" } else { "" }
+            "<h2>$title</h2><div class='picks'>$tabs</div>$panels$key"
+        }
+    Versions { full, overview, limited }
 }
 
 priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool, confirmed: bool) -> bool fails { std.Malformed, Invalid } {
@@ -60,9 +96,19 @@ priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool, confirmed: b
 }
 
 test "full versions retain newlines, quotes, removed files and empty creations" {
-    let files = versions(["header", "identity", "M\t0600\t\t61\t610a\t", "M\t\t0700\t62\t\t", ""])?
+    let v = versions(["header", "identity", "M\t0600\t\t61\t610a\t", "M\t\t0700\t62\t\t", ""])?
+    let files = v.full
+    assert v.overview.contains("Deleted") && v.overview.contains("Empty file")
     assert files.contains("Before · 0600") && files.contains("Now · file absent")
     assert files.contains("a\\n") && files.contains("Now · 0700") && files.contains("\"\"")
     assert !clear_text("tab\t", true) && !clear_text("break\nline", false)
     assert !clear_text(std.text.repeat("x", 161), true)
+}
+
+test "mode-only changes and same-byte rewrites never invent changed lines" {
+    let v = versions(["header", "identity", "M\t0600\t0700\t61\t61\t61", ""])?
+    assert v.overview.contains("0600 → 0700") && v.overview.contains("Text is unchanged")
+    let identical = versions(["header", "identity", "M\t0600\t0600\t61\t61\t61", ""])?
+    assert identical.overview.contains("No files changed")
+    assert identical.full.contains("Before")
 }
