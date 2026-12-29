@@ -1,0 +1,1 @@
+Package { name: "plain", src: "src", entry: "plain.main" }

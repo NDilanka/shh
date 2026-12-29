@@ -1,0 +1,67 @@
+name: Windows Blood probe
+
+on:
+  push:
+    branches: [droid/windows-blood-probe]
+    paths: ['win/**', '.github/workflows/windows-probe.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Get the Windows compiler and run a plain executable
+        working-directory: win/plain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          $root = "$env:RUNNER_TEMP\blood"
+          Expand-Archive $zip $root
+          "$root\bin" >> $env:GITHUB_PATH
+          & "$root\bin\blood.exe" --version
+          & "$root\bin\blood.exe" build plain.main -o plain.exe
+          $PSNativeCommandUseErrorActionPreference = $false
+          .\plain.exe
+          if ($LASTEXITCODE -ne 37) { throw "Expected exit 37, got $LASTEXITCODE" }
+          Write-Host 'Plain Blood executable returned 37'
+          exit 0
+      - name: Get the matching package sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: anomalyco/blood
+          ref: 5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+          path: blood-src
+          persist-credentials: false
+      - name: Build ngtcp2 against the runner's OpenSSL
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          openssl version
+          $archive = "$env:RUNNER_TEMP\ngtcp2.tar.xz"
+          Invoke-WebRequest https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/ngtcp2-1.27.1.tar.xz -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'efca0b48921a3228f09d902680779654e3b0f96d8bd171f3d38107936d6067b4') {
+            throw 'Unexpected ngtcp2 archive'
+          }
+          tar -xf $archive
+          cmake -S ngtcp2-1.27.1 -B build -A x64 -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=OFF -DENABLE_OPENSSL=ON -DBUILD_TESTING=OFF
+          cmake --build build --config Release --parallel 2
+          cmake --install build --config Release --prefix "$env:RUNNER_TEMP\native"
+          Get-ChildItem "$env:RUNNER_TEMP\native\bin"
+      - name: Check stock Blood QUIC handshake and stream exchange
+        working-directory: blood-src
+        run: |
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\quic-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\quic-cache"
+          blood test -k 'QUIC v1 handshake verifies' pkg/quic/conn_tests.blood
