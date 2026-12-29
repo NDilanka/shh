@@ -34,3 +34,136 @@ test "no handler for an ungranted or unknown kind" {
         }
     }
 }
+
+priv fn next(mut reader: link.Incoming, mut host: link.Stream, user: link.Principal)
+    -> link.RequestStep needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..1000 {
+        let step = reader.step(mut host, user, i)?
+        if !(step is .Pending) { return move step }
+    }
+    fail std.sys.io(.TimedOut, "test opener")
+}
+
+priv fn framed(data: [u8]) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    wire.push_u32_be(data.len().to_u32())
+    wire.push_bytes(data)
+    move wire
+}
+
+test "nonblocking admission preserves trailing bytes at every header and body split" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
+        let user = link.Principal { device: "a", generation: 3, rights: ["exec"] }
+        let wire = framed(link.opener("exec", b"a\x00b")?)
+        let size = wire.len()
+        wire.push_str("payload")
+        for split in 0..size + 1 {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            let reader = link.Incoming.new(0)
+            host.set_nonblocking(true)?
+            assert reader.step(mut host, user, 0)? is .Pending
+            client.send(wire.view_of()[0..split])?
+            if split < size { assert reader.step(mut host, user, 0)? is .Pending }
+            client.send(wire.view_of()[split..])?
+            let .Ready(r) = next(mut reader, mut host, user)? else { assert false; return }
+            assert r.kind == "exec" && r.principal.generation == 3 && r.principal.device == "a"
+            assert r.params.view_of().eq(b"a\x00b")
+            assert (try reader.step(mut host, user, 1)).is_err()
+            host.set_nonblocking(false)?
+            let body = std.bytes.Bytes.new()
+            while body.len() < 7 { assert host.read(mut body, 7)? > 0 }
+            assert body.view_of().eq(b"payload")
+        }
+    }
+}
+
+test "incremental and blocking openers refuse the same malformed and unauthorized requests" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
+        let user = link.Principal { device: "a", generation: 3, rights: ["exec"] }
+        for code in [400u64, 403u64] {
+            let wire = if code == 400 { framed(b"bad") } else { framed(link.opener("terminal", b"")?) }
+            let (blocking, peer) = link.pair()?
+            defer blocking.close()
+            defer peer.close()
+            blocking.send(wire)?
+            assert (try peer.request(user)).is_err()
+            let .Refuse { code: expected, message: why } = blocking.reply()? else { assert false; return }
+            assert expected == code
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            let reader = link.Incoming.new(0)
+            host.set_nonblocking(true)?
+            for i in 0..wire.len() {
+                client.send(wire.view_of()[i..i + 1])?
+                if i + 1 < wire.len() { assert reader.step(mut host, user, 0)? is .Pending }
+            }
+            let .Refuse { code: actual, message } = next(mut reader, mut host, user)? else { assert false; return }
+            assert actual == expected && message == why
+        }
+    }
+}
+
+test "bad frame sizes, premature FIN and a slow opener fail closed" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
+        let user = link.Principal { device: "a", generation: 3, rights: ["exec"] }
+        for n in [0u32, 65537u32, 4294967295u32, 1u32] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            let reader = link.Incoming.new(0)
+            host.set_nonblocking(true)?
+            let wire = std.bytes.Bytes.new()
+            wire.push_u32_be(n)
+            client.send(wire)?
+            client.finish()?
+            let _ = next(mut reader, mut host, user) catch {
+                std.sys.IoError { kind, .. } => {
+                    if n == 1 { assert kind is .UnexpectedEof } else { assert kind is .Invalid }
+                    continue
+                }
+            }
+            assert false
+        }
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        host.set_nonblocking(true)?
+        let reader = link.Incoming.new(10)
+        client.send(b"\x00")?
+        assert reader.step(mut host, user, 10_000_000_009)? is .Pending
+        let _ = reader.step(mut host, user, 10_000_000_010) catch {
+            std.sys.IoError { kind, .. } => { assert kind is .TimedOut; return }
+        }
+        assert false
+    }
+}
+
+test "maximum size opener is accepted without reading the next frame" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
+        let user = link.Principal { device: "a", generation: 1, rights: ["exec"] }
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        let reader = link.Incoming.new(0)
+        host.set_nonblocking(true)?
+        let params = std.bytes.Bytes.zeroed(65512)
+        let wire = framed(link.opener("exec", params)?)
+        assert wire.len() == 65540
+        client.send(wire.view_of()[0..4])?
+        assert reader.step(mut host, user, 0)? is .Pending
+        for i in 0..16 {
+            let start = 4 + i * 4096
+            client.send(wire.view_of()[start..start + 4096])?
+            if i < 15 { assert reader.step(mut host, user, 0)? is .Pending }
+        }
+        client.finish()?
+        let .Ready(r) = next(mut reader, mut host, user)? else { assert false; return }
+        assert r.params.view_of().eq(params.view_of())
+        host.set_nonblocking(false)?
+        let tail = std.bytes.Bytes.new()
+        assert host.read(mut tail, 1)? == 0
+    }
+}
