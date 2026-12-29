@@ -56,8 +56,14 @@ priv fn dashboard(nonce: str) -> str needs { std.sys.Fs }
     let run = optional("index/$id")
     let outcome = optional("$run/outcome")
     let output: Option<str> = if outcome == "completed" || outcome == "error" { try shh.evidence("$run/output") } else { .None }
+    if first[3] == "unknown" {
+        let known = if std.sys.Fs.exists("$run/accepted")? { "accepted" } else { "issued" }
+        return "$primary!$outcome!!$known!queue$extra"
+    }
+    let why = optional("$run/reason")
+    if why != "" { return "$primary!$outcome!!$why!queue$extra" }
     if output is .Some(files) { return "$primary!$outcome!${std.enc.hex_str(files)}!complete!queue$extra" }
-    "$primary!$outcome!!unavailable!queue$extra"
+    "$primary!$outcome!!summary!queue$extra"
 }
 
 priv fn answer(text: str, q: str) -> str needs { std.sys.Fs, std.sys.Clock }
@@ -81,6 +87,7 @@ priv fn answer(text: str, q: str) -> str needs { std.sys.Fs, std.sys.Clock }
         if optional("${j.directory}/active") != run { return "stale" }
         barrier(j, "before-check")?
         if !same_job(j) || shh.generation(j.directory)? != (std.num.parse_u64(fields[3]) ?? 0) { return "stale" }
+        shh.prepare(run, text)?
         shh.put("$run/claim", text)?
         for _ in 0u64..500u64 {
             let result = optional("$run/result")

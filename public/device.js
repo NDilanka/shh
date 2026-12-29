@@ -48,7 +48,12 @@ async function post(body) {
 export async function connect(api, mount) {
   const fragment = location.hash.slice(1);
   history.replaceState(null, '', location.pathname);
-  const transfer = await vault();
+  function storageFailed() {
+    mount.textContent = 'Device storage is unavailable. Pairing was not sent. Allow site storage and reopen the invitation.';
+  }
+  let transfer;
+  try { transfer = await vault(); }
+  catch { storageFailed(); return; }
   const capacity = 2*1024*1024;
   const input = api.blood_alloc(capacity, 16);
   const output = api.blood_alloc(capacity, 16);
@@ -82,28 +87,41 @@ export async function connect(api, mount) {
     await transfer(value);
     row = value;
   }
-  async function refresh() {
+  async function refresh(invite) {
     const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
-    const text = pairing ? `P1!${row.key}!${pairing}!${nonce}` : `S1!${row.key}!${nonce}!all`;
+    const text = invite ? `P1!${row.key}!${invite}!${nonce}` : `S1!${row.key}!${nonce}!all`;
     const signedSnapshot = await post(await sign(row, text));
     const snapshot = await verify(row.pin, signedSnapshot);
     if (step('snapshot', nonce, snapshot) !== 'ok') throw Error('Invalid snapshot');
-    await save({snapshot, signedSnapshot, verifiedAt:Date.now()});
+    await save({snapshot, signedSnapshot, pending:false, verifiedAt:Date.now()});
     pairing = '';
   }
   async function dispatch(action) {
     const reviewed = selected;
     return navigator.locks.request('shh-device', async () => {
-      row = await transfer();
+      try { row = await transfer(); }
+      catch { storageFailed(); return; }
+      const enrolling = !row || row.pending;
       if (!row) {
         const [pin, invite] = pairing.split('.');
         if (!invite) throw Error('Pairing required');
+        bytes(pin, 32);
+        bytes(invite, 24);
         const pair = await crypto.subtle.generateKey('Ed25519', false, ['sign','verify']);
         const key = hex(await crypto.subtle.exportKey('raw', pair.publicKey));
-        row = {key, secret:pair.privateKey, pin};
-        pairing = invite;
-        await refresh();
+        // Persist before the host can consume the one-time invitation.
+        try {
+          await save({key, secret:pair.privateKey, pin, pending:true});
+        } catch {
+          storageFailed();
+          return;
+        }
+        await refresh(invite);
         navigator.storage.persist().catch(()=>{});
+      } else if (row.pending) {
+        // Even if opened with the old fragment, only ask for status.
+        pairing = '';
+        await refresh();
       } else {
         pairing = '';
         row.snapshot = await verify(row.pin, row.signedSnapshot);
@@ -127,12 +145,14 @@ export async function connect(api, mount) {
         selected = '';
         window.scrollTo(0,0);
       }
-      if (view !== 'question' && (action !== 'pair' || !fragment)) await refresh();
+      if (view !== 'question' && !enrolling) await refresh();
       draw();
     });
   }
   function failed() {
-    if (row?.snapshot) draw();
+    if (row?.pending) {
+      mount.innerHTML = step('pending');
+    } else if (row?.snapshot) draw();
     else mount.textContent = 'Could not verify this device. Open a current pairing link from your computer.';
   }
   function home() {
