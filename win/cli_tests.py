@@ -1,4 +1,5 @@
 """Use only ephemeral fixtures and the executable passed by the test job."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -17,8 +18,7 @@ def invoke(*args, expected=255):
     return p
 
 
-with tempfile.TemporaryDirectory() as work:
-    os.chdir(work)
+with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     assert b"shh pair NAME" in invoke("--help", expected=0).stdout
     assert b"not paired" in invoke("lab").stderr
     assert b"not paired" in invoke("cp", r"C:\fixture.bin", "lab:file").stderr
@@ -27,19 +27,28 @@ with tempfile.TemporaryDirectory() as work:
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr
     assert b"descriptor" in invoke("--result-fd", "2147483647", "lab", "true").stderr
 
-    def redirect(spec):
-        # cmd.exe passes numbered CRT descriptors to the native child.
-        p = subprocess.run(["cmd.exe", "/d", "/c",
-                            f"shh.exe --result-fd 3 lab -- echo test {spec}"],
-                           env={**os.environ, "PATH": str(client.parent)},
-                           input=b"", capture_output=True, timeout=5)
-        assert p.returncode == 255 and not p.stdout, (p.returncode, len(p.stdout))
-        return p
+    def redirect(name, mode):
+        # A CRT-aware launcher must pass the descriptor table, not just a
+        # handle list: Windows has no process-wide POSIX descriptor numbers.
+        with open(name, mode) as output, open("diagnostic", "wb") as error:
+            fd = os.dup(output.fileno())
+            saved = os.dup(2)
+            try:
+                os.dup2(error.fileno(), 2)
+                os.dup2(output.fileno(), fd, inheritable=True)
+                rc = os.spawnv(os.P_WAIT, str(client), ["shh", "--result-fd", str(fd), "lab", "true"])
+                assert rc == 255, rc
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+                os.close(fd)
+        return Path("diagnostic").read_bytes()
 
     Path("input").write_bytes(b"untouched")
-    assert b"descriptor" in redirect("3<input").stderr
+    assert b"descriptor" in redirect("input", "rb")
     assert Path("input").read_bytes() == b"untouched"
-    assert b"not paired" in redirect("3>result.json").stderr
+    message = redirect("result.json", "wb")
+    assert b"not paired" in message, message
     receipt = Path("result.json").read_bytes()
     assert receipt.endswith(b"\n") and receipt.count(b"\n") == 1
     job = json.loads(receipt)
