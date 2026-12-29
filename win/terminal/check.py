@@ -1,7 +1,9 @@
 """A fresh private console per mode; no keyboard, existing console or credentials."""
 import ctypes
 from ctypes import wintypes as w
+import io
 import msvcrt
+import os
 import subprocess
 import sys
 
@@ -25,6 +27,15 @@ class Event(ctypes.Structure):
 
 
 kernel = ctypes.windll.kernel32
+kernel.CreateFileW.restype = w.HANDLE
+
+
+def screen_buffer():
+    # Python's text-console wrapper refuses a readable CONOUT$ handle.
+    h = kernel.CreateFileW("CONOUT$", 0xC0000000, 3, None, 3, 0, None)
+    if h == w.HANDLE(-1).value:
+        raise ctypes.WinError()
+    return io.FileIO(msvcrt.open_osfhandle(h, os.O_RDWR | os.O_BINARY), "r+")
 
 
 def handle(file):
@@ -62,7 +73,7 @@ def inspect_and_resize(screen):
 
 
 def run(exe, mode, expected):
-    with open("CONIN$", "r+b", buffering=0) as source, open("CONOUT$", "r+b", buffering=0) as out:
+    with open("CONIN$", "r+b", buffering=0) as source, screen_buffer() as out:
         def state():
             return flags(source), flags(out), kernel.GetConsoleCP(), kernel.GetConsoleOutputCP()
 
@@ -75,7 +86,7 @@ def run(exe, mode, expected):
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
                 if mode == "normal":
-                    with open("CONOUT$", "r+b", buffering=0) as active:
+                    with screen_buffer() as active:
                         inspect_and_resize(active)
                     keyboard(source, "a\x03\u2713")
                 else:
