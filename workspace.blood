@@ -8,6 +8,7 @@ Workspace {
         "term",
         "link/quic",
         "link/handshake",
+        "link/trial",
         "host",
         "server",
         "judge",
