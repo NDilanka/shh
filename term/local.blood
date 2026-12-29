@@ -3,15 +3,17 @@ namespace term
 priv fn local_host(move stream: link.Stream, a: link.Access) needs { Sys, std.sys.Net } fails { std.sys.IoError } {
     defer stream.close()
     let principal = link.Principal {
-        device: "fixture", generation: 1, rights: ["terminal", "attach.read", "attach.write"],
+        device: if a.share is .None { "fixture" } else { a.grantee.clone() }, generation: 1,
+        rights: if a.share is .Read { ["attach.read"] } else { ["terminal", "attach.read", "attach.write"] },
     }
     let r = stream.request(principal)?
     serve(mut stream, r, .Some(a.clone()))?
 }
 
-priv fn local_client(folder: str, mode: Mode) -> u8 needs { Sys, Tty, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn local_client(folder: str, mode: Mode, guest: bool) -> u8 needs { Sys, Tty, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
-    let access = link.Access { worker, share: .None, grantee: "", generation: 0 }
+    let share: link.Share = if mode == .View { .Read } else if guest { .Write } else { .None }
+    let access = link.Access { worker, share, grantee: if guest { "writer" } else { "viewer" }, generation: 1 }
     let c = Client.start(mode, "default")?
     defer c.close()
     let (kind, body) = c.opener()
@@ -92,10 +94,10 @@ pub fn run_fixture() -> u8 needs { Sys, Tty, std.sys.Fs, std.sys.Stdio, std.sys.
         return if removal.confirmed(worker, revoke(worker, removal)) { 0 } else { 255 }
     }
     let mode: Mode = match args[0] {
-        "attach" => .Attach,
+        "attach" | "take" => .Attach,
         "view" => .View,
         "history" => .History,
         _ => return 255,
     }
-    local_client(folder, mode) ?? 255
+    local_client(folder, mode, args[0] == "take") ?? 255
 }

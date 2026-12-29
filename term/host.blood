@@ -218,7 +218,7 @@ priv fn open_device(mut next: Device, mut writer: Device, mut viewer: Device, mu
     false
 }
 
-priv fn supervise(worker: link.Worker, listener: i32, mut child: pty.Pty, mut ack: i32) -> u8
+priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty.Pty, mut ack: i32) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let .Some(master) = child.wait_handle().as_raw_fd() else { return 255 }
     if Sys.nonblock(master) != 0 || Sys.nonblock(listener) != 0 { return 255 }
@@ -235,13 +235,14 @@ priv fn supervise(worker: link.Worker, listener: i32, mut child: pty.Pty, mut ac
     let events: Vec<vt.Event> = []
     let clock = std.time.Timer.start()
     let last: u64 = 0
+    let accepted: u64 = 0
     while true {
         let now = clock.elapsed_ms()
         s.age = now
         if d.fd >= 0 || viewer.fd >= 0 || history.fd >= 0 { last = now }
         if s.limit > 0 && now - last >= s.limit {
             if s.status.is_some() { return 0 }
-            if s.prompt && idle(s.prompt, Sys.foreground(master) == s.leader.to_i32(), jobs(s.leader)) { return 0 }
+            if shell_idle(s, master, shell) { return 0 }
             last = now
         }
         let pty_fd = if child.is_eof() { -1 } else { master }
@@ -253,8 +254,13 @@ priv fn supervise(worker: link.Worker, listener: i32, mut child: pty.Pty, mut ac
         let timeout: i32 = if child.is_eof() && s.status.is_none() { 10 } else { 10000 }
         if d.pending.is_empty() && d.request.len() >= HEADER &&
             d.request.len() >= HEADER + header(d.request.view_of()).length { timeout = 0 }
-        let poll = Sys.poll([listener, pty_fd, d.fd, next.fd, history.fd, viewer.fd], interests, timeout)
+        if next.fd >= 0 { timeout = std.num.min(timeout, 1000) }
+        let incoming = if next.fd < 0 { listener } else { -1 }
+        let poll = Sys.poll([incoming, pty_fd, d.fd, next.fd, history.fd, viewer.fd], interests, timeout)
         if poll < 0 { return 255 }
+        s.age = clock.elapsed_ms()
+        if next.fd >= 0 && s.age - accepted >= 1000 { detach(mut next) }
+        let old_size = s.screen.size()
         if d.fd >= 0 && !service(mut d, mut s, child, master, poll) { detach(mut d) }
         if viewer.fd >= 0 && !service(mut viewer, mut s, child, master, poll >> 6) { detach(mut viewer) }
         if (poll & 64) != 0 && next.fd >= 0 {
@@ -265,7 +271,11 @@ priv fn supervise(worker: link.Worker, listener: i32, mut child: pty.Pty, mut ac
             }
             if d.fd >= 0 && !service(mut d, mut s, child, master, 0) { detach(mut d) }
         }
-        if (poll & 1) != 0 && next.fd < 0 { next.fd = Sys.accept(listener) }
+        if s.screen.size() != old_size { viewer.redraw = true }
+        if (poll & 1) != 0 && next.fd < 0 {
+            next.fd = Sys.accept(listener)
+            accepted = s.age
+        }
         if history.fd >= 0 {
             let _ = next_output(mut history, mut s)
             if !flush(history.fd, mut history.reply) || (history.finished && history.reply.is_empty()) {
@@ -285,7 +295,7 @@ priv fn supervise(worker: link.Worker, listener: i32, mut child: pty.Pty, mut ac
                 for event in events {
                     if event is .PromptMark(mark) { s.prompt = mark is .CommandStart }
                 }
-                last = now
+                last = s.age
             }
         }
         if child.is_eof() && s.status.is_none() {
@@ -308,7 +318,7 @@ priv fn worker_loop(worker: link.Worker, shell: str, options: pty.SpawnOptions, 
     let child = pty.Pty.spawn(shell, ["-l"], options) catch { std.sys.IoError { .. } => return 255 }
     let ack: i32 = -1
     let result = if ready && (try std.sys.Stdio.write_out("ready")).is_err() { 255u8 } else {
-        supervise(worker, listener, mut child, mut ack)
+        supervise(worker, listener, shell, mut child, mut ack)
     }
     let status = child.kill_and_close()
     if ack >= 0 {

@@ -15,7 +15,7 @@ pub shareable extern service Sys {
 }
 
 pub extern service Tty {
-    priv fn raw() -> i32 = "shh_term_raw";
+    priv fn raw(reset: [u8]) -> i32 = "shh_term_raw";
     priv fn restore() -> i32 = "shh_term_restore";
 }
 

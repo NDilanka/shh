@@ -57,7 +57,7 @@ int32_t shh_term_unix(const uint8_t *path, uint64_t len, int32_t server) {
         if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) ||
             st.st_uid != geteuid() || (st.st_mode & 077)) return -1;
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     if (server) {
         mode_t saved = umask(077);
@@ -126,7 +126,7 @@ uint64_t shh_term_size(int32_t fd) {
 // A guard retains only the tty and a pipe: even SIGKILL closes the write end.
 static int guard_pipe = -1;
 static pid_t guard;
-int32_t shh_term_raw(void) {
+int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
     if (!isatty(0) || !isatty(1) || guard_pipe >= 0) return -1;
     int tty = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     struct termios saved;
@@ -143,6 +143,8 @@ int32_t shh_term_raw(void) {
         close_range(2, ~0U, 0);
         char c;
         while (read(1, &c, 1) < 0 && errno == EINTR) {}
+        ssize_t ignored = write(0, reset, len);
+        (void)ignored;
         tcsetattr(0, TCSANOW, &saved);
         _exit(0);
     }

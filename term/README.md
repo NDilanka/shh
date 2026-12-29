@@ -26,3 +26,18 @@ Install `shh-term-worker` beside `shhd`. Wire `term.Sys` at both roots, `term.Tt
 ## Protocol
 
 After the link opener, `params` is byte `1`, one byte of ID length, ID (empty for create), and one terminal record. Every record is a type byte, a big-endian u64 number, a big-endian u32 body length, and that many bytes. The opener is size (rows shifted left 16 plus columns), resume (same with a 16-byte lease), view or history. Type constants are in `wire.blood`. After acceptance, READY returns the next input byte offset, lease and session ID to a writer. INPUT numbers start at that offset; APPLIED and CONFIRMED carry exclusive offsets. PICTURE, OUTPUT and PAINTED carry exclusive PTY output offsets. GAP identifies the next retained offset. FINISHED carries the exit status. Records may cross stream reads. The local identity prefix and cleanup records are host-only IPC, never opener parameters.
+
+## Repeatable local checks
+
+Run as an ordinary user in a disposable Linux environment after building both binaries. The harnesses use Python 3, not part of the product. Put Bash, vim.tiny, less, htop and tmux on PATH. The optional flood needs space for a 100 MB transcript under `build/`.
+
+```sh
+python3 -B term/tests/terminal.py build/term-local --flood
+python3 -B term/tests/compare.py
+unshare --user --map-current-user --keep-caps --mount --propagation private \
+  --pid --fork --mount-proc python3 -B term/tests/managed.py build/term-local
+```
+
+The first command runs local link pairs. It cuts the worker relay within input and acknowledgment records, holds a reconnect while typing, and checks the resulting file independently of the screen. It also checks applications, real PTY control, detached progress, distinct guest grants, revocation and terminal cleanup. The second runs a temporary loopback OpenSSH server with pinned throwaway keys, not a system service. It needs Debian-style OpenSSH paths and a checkout whose ancestors satisfy StrictModes.
+
+The final command needs unprivileged user namespaces, `runsv` and `sv`. It overlays synthetic account files **only in the private mount namespace**, starts the installed worker via the local launcher and uses an isolated runit service. It checks shell identity and state across a managed stop/start of that launcher, not a stop of the whole cgroup or the real encrypted daemon. None of these commands measures network performance.

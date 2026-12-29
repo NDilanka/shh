@@ -18,14 +18,13 @@ pub struct Client {
 
 pub fn Client.start(mode: Mode, session: str) -> Client needs { Tty } fails { std.sys.IoError } {
     if (mode == .Create && !session.is_empty()) || (mode != .Create && !valid_id(session)) { fail std.sys.io(.Invalid, "terminal session") }
-    let tty = if mode == .History { 1 } else { Tty.raw() }
+    let tty = if mode == .History { 1 } else { Tty.raw(RESET) }
     if tty < 0 { fail std.sys.io(.Invalid, "a local terminal is required") }
     Client { mode, session: session.clone(), tty }
 }
 
 pub fn Client.close(move c: Client) needs { Sys, Tty, std.sys.Stdio } {
     if c.mode != .History {
-        let _ = Sys.write(c.tty, RESET)
         let _ = Tty.restore()
         let _ = Sys.close(c.tty)
     }
@@ -149,7 +148,7 @@ priv fn pump(mut c: Client, mut stream: link.Stream, size: u64) -> Outcome needs
         }
         if writer && p.shown {
             let current = Sys.size(c.tty)
-            if current != p.size && valid_size(current) {
+            if current != p.size && valid_size(current) && p.outgoing.len() < CHUNK {
                 notice(mut p.outgoing, SIZE, current)
                 p.size = current
             }
