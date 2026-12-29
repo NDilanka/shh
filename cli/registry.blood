@@ -7,53 +7,100 @@ priv fn terminal(root: str, id: str, owner: str, generation: u64) -> link.Worker
     }
 }
 
-priv fn registered(root: str, id: str) -> link.Worker needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn registered(root: str, id: str) -> link.Worker needs { std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     if !hex_id(id, 32) { fail std.sys.io(.Invalid, "terminal ID") }
-    let text = std.sys.Fs.read_text("$root/sessions/$id") catch { _ => fail std.sys.io(.Invalid, "registration") }
+    let fd = std.os.open("$root/sessions/$id", std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    let size = std.sys.stat_size(st)
+    if std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) || size < 66 || size > 85 {
+        fail std.sys.io(.Invalid, "registration")
+    }
+    let data = std.bytes.Bytes.zeroed(size.to_u64())
+    if fd.read(mut data.slice_mut(0, size.to_u64()))? != size.to_u64() { fail std.sys.io(.Invalid, "registration") }
+    let text = data.to_str() ?? { fail std.sys.io(.Invalid, "registration") }
     let parts = text.split(":")
     if parts.len() != 2 || !hex_id(parts[0], 64) { fail std.sys.io(.Invalid, "registration") }
     let generation = std.num.parse_u64(parts[1]) ?? 0
-    if generation == 0 { fail std.sys.io(.Invalid, "generation") }
+    if generation == 0 || parts[1] != "$generation" { fail std.sys.io(.Invalid, "generation") }
     terminal(root, id, parts[0], generation)
 }
 
-priv fn create_terminal(root: str, request: link.Request) -> link.Worker
-    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+priv fn verify_registry(root: str, devices: Vec<handshake.Device>)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let lock = registry_lock(root)?
+    defer std.os.close_quiet(move lock)
+    for entry in std.sys.Fs.list("$root/sessions")? {
+        let w = registered(root, entry.name)?
+        let found = for d in devices {
+            if d.id == w.owner && d.generation == w.generation && (!d.revoked || d.pending) &&
+                d.grant.rights.contains("terminal") { break true }
+        } else { false }
+        if !found { fail std.sys.io(.Invalid, "terminal owner") }
+    }
+}
+
+priv fn retire(root: str, w: link.Worker) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    // Keep positive evidence until the registration's deletion is durable.
+    std.sys.Fs.remove("$root/sessions/${w.id}")?
+    std.os.sync_dir("$root/sessions")?
+    term.forget(w)
+}
+
+priv fn create_terminal(root: str, request: link.Request, children: std.sync.Channel<u32>) -> link.Worker
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError, std.os.Errno, handshake.Error } {
+    if !term.valid_params(request) { fail std.sys.io(.Invalid, "terminal parameters") }
+    let lock = registry_lock(root)?
+    defer std.os.close_quiet(move lock)
+    let _ = handshake.current(root, request.principal)?
     let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
     let p = request.principal
     let worker = terminal(root, id, p.device, p.generation)
     if worker.socket.len() >= 108 { fail std.sys.io(.Invalid, "socket path") }
+    // A worker name can never be reused, even after its proof has been forgotten.
+    let used = std.os.open("$root/terminal-ids/$id", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600)?
+    std.os.close_quiet(move used)
+    std.os.sync_dir("$root/terminal-ids")?
     let path = "$root/sessions/$id"
     let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600)?
     defer std.os.close_quiet(move fd)
     std.os.write_all(fd, "${p.device}:${p.generation}")?
     std.os.sync(fd)?
     std.os.sync_dir("$root/sessions")?
-    term.start(worker, request) catch {
-        e => {
+    let pid = term.start(worker, request) catch {
+        std.sys.IoError { kind: .Invalid, path: reason } => {
             std.sys.Fs.remove(path)?
-            fail e
+            std.os.sync_dir("$root/sessions")?
+            fail std.sys.io(.Invalid, reason)
         }
+        e => fail e,
     }
+    let _ = children.send(pid)
     move worker
 }
 
 priv fn summaries(root: str, owner: str, generation: u64) -> str
-    needs { std.sys.Fs, term.Sys } fails { std.sys.IoError } {
+    needs { std.sys.Fs, term.Sys, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let lock = registry_lock(root)?
+    defer std.os.close_quiet(move lock)
     let result: str = ""
     for entry in std.sys.Fs.list("$root/sessions")? {
         let w = registered(root, entry.name)?
         if w.owner != owner || w.generation != generation { continue }
-        let line = term.describe(w) ?? "${w.id}  state unknown"
+        let line = if term.stopped(w) {
+            retire(root, w)?
+            "${w.id}  exited"
+        } else { term.describe(w) ?? "${w.id}  state unknown" }
         result.push("$line\n")
         if result.len() > 65536 { fail std.sys.io(.Invalid, "too many sessions") }
     }
     move result
 }
 
-priv fn serve_terminal(root: str, mut stream: link.Stream, request: link.Request)
+priv fn serve_terminal(root: str, mut stream: link.Stream, request: link.Request, children: std.sync.Channel<u32>)
     needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Random, std.sys.Process, term.Sys }
-    fails { std.sys.IoError, std.os.Errno } {
+    fails { std.sys.IoError, std.os.Errno, handshake.Error } {
     let p = request.principal
     if request.kind == "attach" && request.params.view_of().eq(b"list-v1") {
         let text = summaries(root, p.device, p.generation)?
@@ -65,27 +112,74 @@ priv fn serve_terminal(root: str, mut stream: link.Stream, request: link.Request
         return
     }
     let worker = if request.kind == "terminal" {
-        create_terminal(root, request)?
+        create_terminal(root, request, children)?
     } else {
         let .Some(id) = term.worker_id(request) else { stream.refuse(400, "unknown terminal")?; return }
-        registered(root, id) catch {
-            std.sys.IoError { .. } => { stream.refuse(404, "unknown terminal")?; return }
+        let lock = registry_lock(root)?
+        defer std.os.close_quiet(move lock)
+        let w = registered(root, id) catch {
+            _ => { stream.refuse(404, "unknown terminal")?; return }
         }
+        if w.owner != p.device || w.generation != p.generation || term.stopped(w) {
+            stream.refuse(404, "unknown terminal")?
+            return
+        }
+        let _ = handshake.current(root, p)?
+        move w
     }
     let access = link.Access { worker: move worker, share: .None, grantee: "", generation: 0 }
     term.serve(mut stream, request, .Some(move access))?
 }
 
-priv fn stop_terminals(root: str, removal: link.Revocation) -> bool
-    needs { std.sys.Fs, std.os.Libc, term.Sys } fails { std.sys.IoError, std.os.Errno } {
-    let ok = true
+priv fn pending_workers(root: str, removal: link.Revocation) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let lock = registry_lock(root)?
+    defer std.os.close_quiet(move lock)
+    let ids: Vec<str> = []
+    for entry in std.sys.Fs.list("$root/sessions")? {
+        let w = registered(root, entry.name)?
+        if removal.owns(w) { ids.push(w.id.clone()) }
+    }
+    move ids
+}
+
+priv fn stop_terminals(root: str, removal: link.Revocation) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc, term.Sys } fails { std.sys.IoError, std.os.Errno, handshake.Error } {
+    let lock = registry_lock(root)?
+    defer std.os.close_quiet(move lock)
+    let pending: Vec<str> = []
     for entry in std.sys.Fs.list("$root/sessions")? {
         let worker = registered(root, entry.name)?
         if !removal.owns(worker) { continue }
-        if removal.confirmed(worker, term.revoke(worker, removal)) {
-            std.sys.Fs.remove("$root/sessions/${worker.id}")?
-            std.os.sync_dir("$root/sessions")?
-        } else { ok = false }
+        let result = term.revoke(worker, removal)
+        if removal.confirmed(worker, result) && term.stopped(worker) {
+            retire(root, worker)?
+        } else { pending.push(worker.id.clone()) }
     }
-    ok
+    if pending.is_empty() {
+        // A previous attempt may have unlinked the last record but failed to sync.
+        std.os.sync_dir("$root/sessions")?
+        handshake.completed(root, removal)?
+    }
+    move pending
+}
+
+pub extern service Reaper {
+    fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+}
+
+// Detached workers still need a wait by their parent. These PIDs are never
+// restored on restart, used for signalling or interpreted as cleanup evidence.
+priv fn reap(children: std.sync.Channel<u32>, mut tracked: Set<u32>) needs { Reaper } {
+    while children.try_recv() is .Ok(pid) {
+        if pid > 0 && pid <= 2147483647 { tracked.insert(pid) }
+    }
+    let ids = tracked.items_view().to_vec()
+    for pid in ids {
+        let status: i32 = 0
+        let done = Reaper.waitpid(pid.to_i32(), mut status, 1) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 },
+        }
+        if done != 0 { let _ = tracked.remove(pid) }
+    }
 }

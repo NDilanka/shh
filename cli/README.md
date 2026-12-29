@@ -41,7 +41,15 @@ shhd invite --allow terminal,attach.read,attach.write,exec,file.read,file.write,
 
 Grant only the rights you need. `exec` and `terminal` are not confined to `--root`. For a download-only device use `--allow file.read --root /home/test/share`. Remote paths are relative to the granted root. Prefix local names containing `:` with `./`. A lost copy confirmation does not mean the destination is missing. Compare both ends before taking another action.
 
-A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. `state unknown` means the worker did not answer. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. Unconfirmed cleanup stays pending and may block startup. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
+A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
+
+## Terminal cleanup
+
+`shh list mybox` reports `exited` when a matching durable stop record lets it retire the registration. `state unknown` means the worker did not answer and cleanup is not proved. A missing socket, a process exit, a reboot or an old worker without a receipt cannot establish that the worker and its jobs are gone. A worker ID is never reused. Keep the whole host state together, including the empty files in `terminal-ids`.
+
+On the host, `shhd remove DEVICE_ID` revokes access first. It returns 255 if cleanup cannot be confirmed. Check `shhd devices` for `cleanup pending` and affected terminal IDs. **A process may still be running.** The daemon retries cleanup, including before binding on restart. A valid but unconfirmed registration stays blocked for the removed device and unrelated devices cannot attach to it. Other authorized devices can still do their own work. Corrupt or unreadable registration data prevents startup.
+
+Never delete registrations, locks or receipts to clear a warning. Isolate the disposable environment and verify the remaining work locally. These records track cleanup under a trusted account. They cannot protect against code that already controls that account.
 
 Manual setup budget, not measured: one install per machine, start the host, issue one invitation, copy it, switch devices once, run pair, paste at one hidden prompt, open the terminal, enter a verification command. That is ten actions including the switch and prompt response, seven from running unpaired endpoints. No extra confirmation or configuration edit. A script can feed the invitation on private stdin instead of typing it.
 
@@ -74,6 +82,9 @@ Run as an ordinary user after building. Requires Linux, Python 3.12+, `ip`, `uns
 python3 cli/end_to_end.py --check-isolation
 python3 cli/end_to_end.py --commands-only
 python3 cli/end_to_end.py
+python3 -B cli/check_registry.py
 ```
 
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.
+
+The registry test checks ordinary exits, removal races, worker reaping, corrupted registrations and missing stop records. It also interrupts just the private daemon twice while a live worker is unreachable, checks that a second device can still connect, then restores the worker socket and waits for confirmed removal.
