@@ -58,10 +58,11 @@ jobs:
           # Enrollment refuses root, including inside the runner container.
           work=$(mktemp -d)
           mkdir -p "$work/src/build"
-          git archive HEAD | tar -xf - -C "$work/src"
+          git -c safe.directory="$PWD" archive HEAD | tar -xf - -C "$work/src"
+          cp -R "$RUNNER_TEMP/blood-tools" "$work/toolchain"
           cp -R link/handshake/.native "$work/src/link/handshake/"
           cp -R link/quic/.native "$work/src/link/quic/"
           chown -R nobody:nogroup "$work"
           cd "$work/src"
           setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
-            env HOME="$work" BLOOD_DB="$work/db" BLOOD_CACHE_DIR="$work/cache" bash cli/check.sh
+            env PATH="$work/toolchain:$PATH" HOME="$work" BLOOD_DB="$work/db" BLOOD_CACHE_DIR="$work/cache" bash cli/check.sh
