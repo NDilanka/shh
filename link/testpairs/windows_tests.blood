@@ -1,0 +1,40 @@
+namespace testpairs
+
+priv layer TestPairs: std.sys.Unix needs { std.sys.Unix, std.sys.Net, PeerName } {
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        if std.os.target() == .Windows { loopback_pair()? } else { std.sys.Unix.pair()? }
+    }
+    ..
+}
+
+priv extern service PeerName {
+    @target(os: "windows")
+    fn peer(sock: u64, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 = "getpeername";
+}
+
+priv fn peer_is(fd: std.os.Fd, expected: std.sys.SocketAddr) -> bool needs { PeerName } {
+    let matches = std.os.with_win32_socket(fd.borrow()) { sock =>
+        let addr = std.os.sockaddr_in(0, 0)
+        let len = std.os.SockLen { len: 128 }
+        PeerName.peer(sock, mut addr, mut len) == 0
+            && (try std.os.sockaddr_decode(addr, len.len)) is .Ok(peer) && peer == expected
+    }
+    matches == .Some(true)
+}
+
+priv fn loopback_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, PeerName } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false, backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let server = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let a = std.sys.Net.connect(server, .None)?
+    errdefer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move b)
+
+    // A racing local connection could have been accepted instead of ours.
+    let client = std.sys.SocketAddr.localhost(std.sys.Net.local_port(a)?)
+    if std.sys.Net.local_port(b)? != server.port() || !peer_is(a, server) || !peer_is(b, client) {
+        fail std.sys.io(.Invalid, "loopback pair mismatch")
+    }
+    (move a, move b)
+}
