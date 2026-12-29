@@ -4,5 +4,6 @@ Workspace {
         "forward",
         "link",
         "link/quic",
+        "cli",
     ]
 }

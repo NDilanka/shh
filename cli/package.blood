@@ -1,0 +1,18 @@
+Package {
+    name: "shh"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "link", caps: [.Net] },
+        Dep { name: "quic", caps: [.Net, .Clock, .Fs], allow_ffi: true },
+        Dep { name: "cbor", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["shh_secret", "shh_public", "shh_sign", "shh_verify", "shh_digest", "shh_leaf", "shh_pem"]
+        linux: Link {
+            c_sources: ["identity.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I.native/include"]
+            libs: ["crypto"]
+            ld_flags: ["-L.native/lib"]
+        }
+    }
+}
