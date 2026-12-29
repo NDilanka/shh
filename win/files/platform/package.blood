@@ -1,6 +1,5 @@
 Package {
     name: "winfiles"
-    caps: [.Clock]
     ffi: Ffi {
         symbols: ["CreateFileW", "CloseHandle", "GetLastError", "ReOpenFile", "GetDriveTypeW",
             "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "NtSetInformationFile",

@@ -52,12 +52,19 @@ priv fn exercise(args: Vec<str>) -> u8
         return 0
     }
     if op == "publish-hold" { wait()? }
-    let n = stage.file.pwrite(PAYLOAD[stage.prefix..], stage.prefix)?
-    if n != size - stage.prefix { return 68 }
+    if stage.prefix < size {
+        let n = stage.file.pwrite(PAYLOAD[stage.prefix..], stage.prefix)?
+        if n != size - stage.prefix { return 68 }
+    }
     match winfiles.publish(path, stage, metadata)? {
         .Installed => 0,
         .Unknown => 29,
     }
+}
+
+priv fn report(error: winfiles.Error, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(winfiles.message(error))
+    status
 }
 
 pub fn main() -> u8 {
@@ -65,13 +72,15 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() != 4 { return 64 }
         exercise(args) catch {
-            e: winfiles.Error => {
-                std.sys.Stdio.eprintln(winfiles.message(e))
-                match e {
-                    .Name => 20, .CaseAlias => 21, .Unsupported => 22, .Unsafe => 23,
-                    .Busy => 24, .Changed => 25, .Denied => 26, .InUse => 27, .Unknown => 29,
-                }
-            },
+            winfiles.Error.Name => report(.Name, 20),
+            winfiles.Error.CaseAlias => report(.CaseAlias, 21),
+            winfiles.Error.Unsupported => report(.Unsupported, 22),
+            winfiles.Error.Unsafe => report(.Unsafe, 23),
+            winfiles.Error.Busy => report(.Busy, 24),
+            winfiles.Error.Changed => report(.Changed, 25),
+            winfiles.Error.Denied => report(.Denied, 26),
+            winfiles.Error.InUse => report(.InUse, 27),
+            winfiles.Error.Unknown => report(.Unknown, 29),
             std.os.Errno { code } => { std.sys.Stdio.eprintln("OS error $code"); 65 },
             std.sys.IoError { .. } => 66,
         }
