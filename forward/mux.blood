@@ -8,30 +8,36 @@ priv const CREDIT: u8 = 13
 priv const FIN: u8 = 14
 priv const CLOSE: u8 = 15
 priv const PREFIX: u64 = HEADER + 1
+priv const WINDOW: u64 = 8
 
 @derive(Copy)
-pub enum Phase { Free, Hello, Method, Request, Opening, Pending, Dial, Accept, Success, Reject, Copying, Closing }
+pub enum Phase { Free, Waiting, Held, Hello, Method, Request, Opening, Pending, Dial, Accept, Success, Reject, Copying, Closing }
 
 pub struct Slot {
     priv fd: i32 = -1
     priv phase: Phase = .Free
     priv port: u16 = 0
-    priv bytes: std.bytes.Bytes
+    priv blocks: Vec<Vec<u8>> = []
     priv offset: u64 = 0
     priv handshake: Vec<u8>
     priv step: u64 = 0
-    priv credit: bool = true
-    priv acknowledge: bool = false
+    priv window: u64 = WINDOW
+    priv peer_window: u64 = 0
+    priv credit: u64 = 0
+    priv acknowledge: u64 = 0
+    priv ticket: u64 = 0
+    priv deadline: u64 = 0
     priv sent_fin: bool = false
     priv got_fin: bool = false
     priv sent_close: bool = false
     priv got_close: bool = false
 }
 
-pub fn Slot.empty() -> Slot { Slot { bytes: std.bytes.Bytes.new(), handshake: [] } }
+pub fn Slot.empty() -> Slot { Slot { handshake: [] } }
 
 pub fn Slot.end(mut s: Slot) needs { Posix } {
     close_fd(mut s.fd)
+    s.release_window()
     if s.sent_close && s.got_close {
         s = Slot.empty()
     } else {
@@ -53,13 +59,17 @@ pub fn Slot.connect(mut s: Slot, route: Route, ports: Vec<u16>, port: u16) needs
 
 pub fn Slot.receive(mut s: Slot, listening: bool, route: Route, ports: Vec<u16>, tag: u8, body: [u8])
     needs { Posix } fails { Error } {
-    if tag == OPEN && !listening && s.phase is .Free && body.len() == 2 {
+    if tag == OPEN && !listening && s.phase is .Free && body.len() == 3 {
+        s.set_peer_window(body[2])?
         s.connect(route, ports, std.bytes.load_u16_be(body, 0))
         return
     }
     if s.phase is .Free || s.got_close { fail .Protocol }
     if tag == CLOSE && body.is_empty() {
         s.got_close = true
+        // A clean CLOSE can follow FIN while earlier DATA is still queued.
+        // Its peer has finished both halves, not cancelled our pending writes.
+        if s.got_fin && s.sent_fin && !s.blocks.is_empty() { return }
         if route.dynamic && listening && s.phase is .Pending {
             s.respond(false)
         } else {
@@ -69,18 +79,26 @@ pub fn Slot.receive(mut s: Slot, listening: bool, route: Route, ports: Vec<u16>,
         return
     }
     if s.phase is .Closing { return }
-    if tag == READY && s.phase is .Pending && body.is_empty() {
+    if tag == READY && s.phase is .Pending && body.len() == 1 {
+        s.set_peer_window(body[0])?
         if route.dynamic { s.respond(true) } else { s.phase = .Copying }
         return
     }
     if !(s.phase is .Copying | .Success) { fail .Protocol }
-    if tag == CREDIT && body.is_empty() && !s.credit {
-        s.credit = true
+    if tag == CREDIT && body.is_empty() && s.credit < s.peer_window {
+        s.credit += 1
         return
     }
-    if s.got_fin || !s.bytes.is_empty() || s.acknowledge { fail .Protocol }
-    if tag == DATA && !body.is_empty() {
-        s.bytes.push_bytes(body)
+    // An explicit grant expands the peer window; an empty CREDIT returns one
+    // previously used block. Never infer extra credit from payload delivery.
+    if tag == CREDIT && body.len() == 1 && body[0] != 0 && s.peer_window + body[0].to_u64() <= 255 {
+        s.peer_window += body[0].to_u64()
+        s.credit += body[0].to_u64()
+        return
+    }
+    if s.got_fin { fail .Protocol }
+    if tag == DATA && !body.is_empty() && s.blocks.len() + s.acknowledge < s.window {
+        s.blocks.push(body.to_vec())
     } else if tag == FIN && body.is_empty() {
         s.got_fin = true
         if s.phase is .Copying { s.half_close() }
@@ -88,36 +106,38 @@ pub fn Slot.receive(mut s: Slot, listening: bool, route: Route, ports: Vec<u16>,
 }
 
 pub fn Slot.half_close(mut s: Slot) needs { Posix } {
+    if !s.blocks.is_empty() { return }
     let _ = Posix.shutdown(s.fd, 1)
     if s.sent_fin { s.end() }
 }
 
 pub fn Slot.events(s: Slot, can_send: bool) -> Event {
     if s.phase is .Copying {
-        return watch(s.fd, can_send && s.credit && !s.sent_fin, !s.bytes.is_empty())
+        return watch(s.fd, can_send && s.credit > 0 && !s.sent_fin, !s.blocks.is_empty())
     }
     watch(s.fd, s.phase is .Hello | .Request, s.phase is .Dial | .Method | .Success | .Reject)
 }
 
 pub fn Slot.write(mut s: Slot) needs { Posix } {
-    let n = Posix.write(s.fd, s.bytes.view_of()[s.offset..]) catch {
+    let n = Posix.write(s.fd, s.blocks[0].view_of()[s.offset..]) catch {
         std.os.Errno { code } => {
             if !again(code) { s.end() }
             return
         }
     }
     s.offset += n.to_u64()
-    if s.offset == s.bytes.len() {
-        s.bytes.clear()
+    if s.offset == s.blocks[0].len() {
+        if (try s.blocks.remove(0)).is_err() { s.end(); return }
         s.offset = 0
-        s.acknowledge = true
+        s.acknowledge += 1
+        if s.got_fin { s.half_close() }
     }
 }
 
 pub fn Slot.progress(mut s: Slot, event: Event) needs { Posix } {
     if s.phase is .Dial && event.writable() {
         if Posix.connected(s.fd) { s.phase = .Accept } else { s.end() }
-    } else if s.phase is .Copying && event.writable() && !s.bytes.is_empty() {
+    } else if s.phase is .Copying && event.writable() && !s.blocks.is_empty() {
         s.write()
     } else if s.phase is .Hello | .Request && event.readable() {
         s.negotiate()
@@ -126,27 +146,34 @@ pub fn Slot.progress(mut s: Slot, event: Event) needs { Posix } {
     }
 }
 
-// One unacknowledged block per direction per socket. Do not reuse a slot until
-// both ordered CLOSEs have arrived, including after a refused connect.
+pub fn Slot.set_peer_window(mut s: Slot, window: u8) fails { Error } {
+    if window == 0 || window.to_u64() > WINDOW { fail .Protocol }
+    s.peer_window = window.to_u64()
+    s.credit = s.peer_window
+}
+
+// Reuse a slot only after both ordered CLOSEs, even after a refused connect.
 pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { Posix } {
     frame.bytes[HEADER] = id.to_u8()
     if s.phase is .Opening {
-        frame.header(OPEN, 3)
+        frame.header(OPEN, 4)
         frame.bytes[PREFIX] = (s.port >> 8).to_u8()
         frame.bytes[PREFIX + 1] = (s.port & 255).to_u8()
+        frame.bytes[PREFIX + 2] = s.window.to_u8()
         s.phase = .Pending
     } else if s.phase is .Accept {
-        frame.header(READY, 1)
+        frame.header(READY, 2)
+        frame.bytes[PREFIX] = s.window.to_u8()
         s.phase = .Copying
     } else if s.phase is .Closing && !s.sent_close {
         frame.header(CLOSE, 1)
         s.sent_close = true
         if s.got_close { s.end() }
     } else if s.phase is .Copying {
-        if s.acknowledge {
+        if s.acknowledge > 0 {
             frame.header(CREDIT, 1)
-            s.acknowledge = false
-        } else if s.credit && !s.sent_fin && event.readable() {
+            s.acknowledge -= 1
+        } else if s.credit > 0 && !s.sent_fin && event.readable() {
             let n = Posix.read(s.fd, mut frame.bytes.items.slice_mut(PREFIX, HEADER + BLOCK)) catch {
                 std.os.Errno { code } => {
                     if !again(code) { s.end() }
@@ -156,10 +183,10 @@ pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { P
             if n == 0 {
                 frame.header(FIN, 1)
                 s.sent_fin = true
-                if s.got_fin { s.end() }
+                if s.got_fin && s.blocks.is_empty() { s.end() }
             } else {
                 frame.header(DATA, 1 + n.to_u64())
-                s.credit = false
+                s.credit -= 1
             }
         }
     }
@@ -192,7 +219,7 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
             let s = slots[i]
             if s.phase is .Free { free = i }
             if s.phase is .Opening | .Accept || (s.phase is .Closing && !s.sent_close)
-                || (s.phase is .Copying && s.acknowledge) { control = true }
+                || (s.phase is .Copying && s.acknowledge > 0) { control = true }
             events[i] = s.events(!sending)
         }
         events[SLOTS] = watch(listener, free < SLOTS, false)
@@ -207,7 +234,8 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
         if events[SLOTS + 1].readable() && incoming.receive(mut stream)? {
             let data = incoming.data.view_of()
             if data.len() < PREFIX { fail .Protocol }
-            slots[data[HEADER].to_u64()].receive(listener >= 0, route, ports, data[0], data[PREFIX..])?
+            let id = data[HEADER].to_u64()
+            slots[id].receive(listener >= 0, route, ports, data[0], data[PREFIX..])?
             incoming.clear()
         }
         if incoming.finished {
@@ -223,7 +251,7 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
             }
             slots[free] = Slot {
                 fd: client, phase: if route.dynamic { .Hello } else { .Opening },
-                port: route.destination.port, bytes: std.bytes.Bytes.new(), handshake: [],
+                port: route.destination.port, handshake: [],
             }
         }
         let first = next
