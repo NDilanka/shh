@@ -46,7 +46,7 @@ priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Out
         // After handoff even a failed opener may have reached the host.
         let transport: Option<()> = try drive(move io, mut session, id)
         let outcome = worker.join_ok()
-        if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Refused | .NotStarted) { return .Unknown }
+        if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Busy | .Refused | .NotStarted) { return .Unknown }
         outcome
     }
 }

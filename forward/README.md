@@ -119,7 +119,16 @@ child cannot start. A generated ID counts just like a caller-supplied one.
 `status`, duplicate IDs, `forward.client` and `forward.tool` (Git, rsync,
 Ansible) do not allocate claims. Neither does a terminal session.
 
-At capacity the host refuses new claims with code 507. `submit` writes
+Before admission, `forward.is_status(request)` recognizes only the exact
+read-only `exec` query. If the job pool is full, call
+`forward.refuse_busy(mut stream)` instead of dispatching a new job. It sends
+503 and drains the client FIN without touching the ledger. Only a complete
+pre-acceptance 503 gives `submit` the `Busy` outcome (`"state":"busy"`).
+Report exit 255 with “host busy. This attempt did not start. Retry with the
+same request ID.” No automatic retry. This says nothing about an earlier
+ambiguous attempt. A cached receipt cannot report busy.
+
+At ledger capacity the host refuses new claims with code 507. `submit` writes
 `shh: command ledger full; the host must raise the limit without deleting
 claims` to the error descriptor and returns `Refused`. Existing ID queries
 and repeats still work. The host can explicitly call
