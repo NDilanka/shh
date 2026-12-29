@@ -1,0 +1,93 @@
+namespace decisions
+
+priv fn lines_changed(before: str, after: str) -> str {
+    let a = before.split("\n")
+    let b = after.split("\n")
+    let start = 0u64
+    while start < a.len() && start < b.len() && a[start] == b[start] { start += 1 }
+    let old_end = a.len()
+    let new_end = b.len()
+    while old_end > start && new_end > start && a[old_end - 1] == b[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    let html = ""
+    if old_end > start {
+        let old = ""
+        for i in start..old_end { old.push("− ${escape(a[i])}\n") }
+        html.push("<code class='removed'>$old</code>")
+    }
+    if new_end > start {
+        let now = ""
+        for i in start..new_end { now.push("+ ${escape(b[i])}\n") }
+        html.push("<code class='added'>$now</code>")
+    }
+    html
+}
+
+priv fn changed_files(before: Vec<str>, after: Vec<str>) -> str fails { Invalid, std.Malformed } {
+    let i = 1u64
+    let j = 0u64
+    let html = ""
+    while i + 1 < before.len() || j + 1 < after.len() {
+        let a = if i + 1 < before.len() { before[i].split("\t") } else { "\t\t".split("\t") }
+        let b = if j + 1 < after.len() { after[j].split("\t") } else { "\t\t".split("\t") }
+        if a.len() < 3 || b.len() < 3 || a[2] == "" && b[2] == "" { fail Invalid {} }
+        let old = b[2] == "" || a[2] != "" && a[2] <= b[2]
+        let new = a[2] == "" || b[2] != "" && b[2] <= a[2]
+        let path = if old { show_hex(a[2])? } else { show_hex(b[2])? }
+        if old { i += 1 }
+        if new { j += 1 }
+        if old && new && before[i-1] == after[j-1] { continue }
+        let mode = if !new { "Removed" } else if !old { "Added" }
+            else if a[1] != b[1] { "${escape(a[1])} → ${escape(b[1])}" }
+            else { "Changed" }
+        let first = if old && a.len() == 4 { plain(a[3])? } else { "" }
+        let second = if new && b.len() == 4 { plain(b[3])? } else { "" }
+        html.push("<div class='file'><label>$path <small>$mode</small></label>${lines_changed(first, second)}</div>")
+    }
+    html
+}
+
+priv fn difference(signed: str, fields: Vec<str>, queue: Vec<Item>) -> str fails { Invalid, std.Malformed } {
+    let baseline = review(signed)?
+    let before = plain(signed.split("|")[4])?.split("\n")
+    let files = ""
+    let found = false
+    let extra = ""
+    if fields.len() >= 9 && fields[2] == signed && fields[8] == "changed" {
+        files = plain(fields[7])?
+        found = true
+    } else {
+        for item in queue {
+            if item.slot != baseline.slot || item.question == signed || item.question == "" { continue }
+            let now = review(item.question)?
+            let tree = plain(item.question.split("|")[4])?
+            let header = tree.split("\n")[0]
+            files = tree[header.len()+1..tree.len()].clone()
+            found = true
+            for pair in [[baseline.command.clone(), now.command.clone()], [baseline.directory.clone(), now.directory.clone()], [baseline.grant.clone(), now.grant.clone()]] {
+                if pair[0] != pair[1] { extra.push("<code class='removed'>− ${pair[0]}</code><code class='added'>+ ${pair[1]}</code>") }
+            }
+        }
+    }
+    let comparison = if found { changed_files(before, files.split("\n"))? } else { "" }
+    let notice = if !found { "<p>The latest files were unavailable. Check the full request you signed.</p>" }
+        else if comparison == "" && extra == "" { "<p>The request changed, even though its visible contents match.</p>" }
+        else { "$extra$comparison" }
+    let latest = if found { "<details><summary>All files now</summary>${show_files(files.split("\n"), 0)?}</details>" } else { "" }
+    let earlier = "<details><summary>What you signed</summary>${actual_command(baseline)}${baseline.files}<code>${baseline.provenance}</code></details>"
+    "$notice$earlier$latest"
+}
+
+test "changed lines preserve order, empties and markup as text" {
+    let changes = lines_changed("header\nremoved\nend", "header\n<added>\nend")
+    assert !changes.contains("header") && changes.contains("− removed") && changes.contains("+ &lt;added&gt;")
+    assert lines_changed("same", "same") == ""
+    assert lines_changed("same", "same\n") != ""
+}
+
+test "a mixed file replacement is compared to the signed tree" {
+    let diff = changed_files(["E1", "F\t0600\t61\t61", "F\t0644\t62\t62", ""], ["F\t0600\t62\t62", "F\t0600\t63\t63", ""])?
+    assert diff.contains("Removed") && diff.contains("Added") && diff.contains("0644 → 0600")
+}

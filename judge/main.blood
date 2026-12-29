@@ -1,0 +1,38 @@
+namespace judge
+
+priv fn slots(fd: std.os.Fd, n: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.App }
+    fails { std.sys.IoError, http.RouteConflict } {
+    if n > 20 {
+        shh.put("ready", "${std.sys.Process.pid()}")?
+        shh.serve(fd)?
+        return
+    }
+    let slot = if n < 10 { "0$n" } else { "$n" }
+    let command = std.sys.command("/usr/bin/setpriv")
+    std.sys.arg(mut command, "--pdeathsig=KILL")
+    std.sys.arg(mut command, std.sys.Process.self_path()?)
+    std.sys.arg(mut command, "slot")
+    std.sys.arg(mut command, slot)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(command, opts)?
+    defer child.abort()
+    slots(fd, n + 1)?
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed, shh.Unavailable, http.RouteConflict, crypto.Error } {
+    provide { std.sys.Host, std.os.Libc, crypto.openssl.Sys, crypto.openssl.Live, Control, shh.Site } {
+        let args = std.os.args()
+        let interfaces = std.sys.Fs.read_text("/proc/self/net/dev")?.trim().split("\n")
+        if interfaces.len() != 3 || !interfaces[2].trim().starts_with("lo:") || args.len() == 0 { fail shh.Unavailable {} }
+        if args.len() == 2 && args[0] == "slot" && valid_slot(args[1]) { watch(args[1])?; return }
+        if args[0] == "current" || args[0] == "update" { current(args)?; return }
+        if args.len() != 1 || std.sys.Fs.resolve(".")? != args[0] { fail shh.Unavailable {} }
+        let fd = shh.listen()?
+        defer std.os.close_quiet(move fd)
+        shh.init()?
+        std.sys.Fs.make_dir_all("index")?
+        slots(fd, 1)?
+    }
+}

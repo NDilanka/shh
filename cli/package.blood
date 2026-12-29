@@ -1,5 +1,5 @@
 Package {
-    name: "shh"
+    name: "handshake"
     version: "0.1.0"
     deps: [
         Dep { name: "link", caps: [.Net] },

@@ -1,0 +1,8 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Stdio]
+    entry: "server.main"
+    deps: [Dep { name: "shh", source: .Path { path: "../host" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }, Dep { name: "crypto", source: .Blood }, Dep { name: "crypto.openssl", source: .Blood, allow_ffi: true }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

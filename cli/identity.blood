@@ -1,4 +1,4 @@
-namespace shh
+namespace handshake
 
 pub shareable extern service OpenSSL {
     priv fn secret(mut out: [u8]) -> i32 = "shh_secret"

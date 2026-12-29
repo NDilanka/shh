@@ -22,9 +22,9 @@ priv fn badge(agent: str) -> str {
     "<span class='avatar $agent'>${icon(agent)}</span>"
 }
 
-priv fn header() -> str {
+priv fn header(label: str) -> str {
     let identity = "<div class='brand'>${icon("mark")}<span>SHH<small>Secure Human Handshake</small></span></div>"
-    let host = "<span class='host'>Preview</span>"
+    let host = "<span class='host'>$label</span>"
     let theme = "<button class='theme' aria-label='Switch color theme'>${icon("moon")}${icon("sun")}</button>"
     "<header><div class='top'>$identity<div class='tools'>$host$theme</div></div></header>"
 }
@@ -108,7 +108,7 @@ priv fn page(state: u32) -> str {
         _ => overview(request(false)),
     }
     let foot = if state == 0 || state == 6 { "<footer>SSH, rearranged. Your agents stay quiet until they need you.</footer>" } else { "" }
-    "${header()}$view$foot"
+    "${header("Preview")}$view$foot"
 }
 
 @export("render")

@@ -1,0 +1,58 @@
+namespace shh
+
+pub service Api {
+    fn request(body: str) -> str
+}
+
+pub layer Trial: Api needs { std.sys.Fs, std.sys.Clock, crypto.Crypto } {
+    fn request(body: str) -> str { respond(body) ?? "" }
+}
+
+pub layer Site: http.App needs { std.sys.Fs, Api, std.sys.Env } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/index.html", 3)?
+        b.add(.Get, "/decisions.wasm", 4)?
+        b.add(.Get, "/browser.js", 5)?
+        b.add(.Get, "/worker.js", 6)?
+        b.add(.Get, "/style.css", 7)?
+        b.add(.Get, "/app.webmanifest", 8)?
+        b.add(.Get, "/192.png", 9)?
+        b.add(.Get, "/512.png", 10)?
+        b.add(.Get, "/fonts/inter.woff2", 11)?
+        b.add(.Post, "/api", 2)?
+        b.add(.Get, "/health", 12)?
+        b.add(.Get, "/device.js", 13)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        if req.route_id() == 12 { return http.Response.text(200, "ready") }
+        if req.route_id() == 2 {
+            if req.header("X-SHH") != .Some("1") { return http.Response.status(403) }
+            let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let data = Api.request(body)
+            if data == "" { return http.Response.status(403) }
+            return http.Response.text(200, move data).with_header("Cache-Control", "no-store")
+        }
+        let file = match req.route_id() { 0 => "index.html", 3 => "index.html", 4 => "decisions.wasm", 5 => "browser.js", 6 => "worker.js", 7 => "style.css", 8 => "app.webmanifest", 9 => "192.png", 10 => "512.png", 11 => "inter.woff2", 13 => "device.js", _ => return http.Response.status(404) }
+        let mime = match file {
+            "index.html" => "text/html; charset=utf-8",
+            "decisions.wasm" => "application/wasm",
+            "browser.js" | "worker.js" | "device.js" => "text/javascript",
+            "style.css" => "text/css",
+            "app.webmanifest" => "application/manifest+json",
+            "192.png" | "512.png" => "image/png",
+            "inter.woff2" => "font/woff2",
+            _ => return http.Response.status(404),
+        }
+        let base = std.os.env("SHH_PUBLIC") ?? "../public"
+        let path = if file == "inter.woff2" { "$base/fonts/$file" } else { "$base/$file" }
+        if file == "index.html" {
+            let html = std.sys.Fs.read_text(path) ?? ""
+            let page = std.text.replace(html, "<html ", "<html data-device ")
+            return http.Response.text(200, move page).with_content_type(mime).with_header("Cache-Control", "no-store")
+        }
+        let bytes = std.sys.Fs.read(path) ?? []
+        http.Response.bytes(200, move bytes).with_content_type(mime).with_header("Cache-Control", "no-store")
+    }
+}
