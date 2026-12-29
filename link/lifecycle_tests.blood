@@ -1,0 +1,19 @@
+namespace link
+
+test "viewer cannot write; worker removal is not detachment" {
+    let a = Access {
+        worker: Worker { id: "one", kind: "terminal", owner: "a", generation: 1, socket: "test.sock" },
+        share: .Read, grantee: "b", generation: 1,
+    }
+    let p = Principal { device: "b", generation: 1, rights: ["attach.read", "attach.write", "terminal"] }
+    assert a.can_read(p) && !a.can_write(p)
+    p.generation = 2
+    assert !a.can_read(p)
+    let removed = Revocation { device: "a", generation: 1 }
+    assert !removed.confirmed(a.worker, .Detached)
+    assert !removed.confirmed(a.worker, .Incomplete)
+    assert removed.confirmed(a.worker, .Stopped)
+    let other = Revocation { device: "b", generation: 1 }
+    assert other.confirmed(a.worker, .Detached)
+    assert !other.confirmed(a.worker, .Stopped)
+}

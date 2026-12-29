@@ -3,5 +3,6 @@ Workspace {
         "app",
         "forward",
         "link",
+        "link/quic",
     ]
 }
