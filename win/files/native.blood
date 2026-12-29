@@ -16,7 +16,11 @@ priv extern service Native {
     @target(os: "windows")
     fn close(handle: u64) -> i32 = "CloseHandle"
     @target(os: "windows")
-    fn attributes(handle: u64, kind: u32, @ptr mut out: [u32], len: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn attributes(handle: u64, kind: u32, @ptr mut out: [u64], len: u32) -> i32 = "GetFileInformationByHandleEx"
+    @target(os: "windows")
+    fn by_id(volume: u64, @ptr id: [u64], access: u32, sharing: u32, security: u64, flags: u32) -> u64 = "OpenFileById"
+    @target(os: "windows")
+    fn error() -> u32 = "GetLastError"
     @target(os: "windows")
     fn rename(handle: u64, @ptr mut reply: [u64], mut frame: Rename, len: u32, kind: u32) -> u32 = "NtSetInformationFile"
     @target(os: "windows")
@@ -28,18 +32,29 @@ priv extern service Native {
 
 priv fn safe_handle(fd: std.os.BorrowedFd) -> bool needs { Native } {
     std.os.with_win32_handle(fd) { handle =>
-        let attrs = [0u32; 2]
+        let attrs = [0u64; 1]
         Native.attributes(handle, 9, mut attrs, 8) != 0 && attrs[0] & 0x400 == 0
     } ?? false
 }
 
-priv fn guard(fd: std.os.BorrowedFd, directory: bool) -> u64 needs { Native } {
+priv fn pin_parent(fd: std.os.BorrowedFd) -> u64 needs { Native, std.sys.Stdio } {
     std.os.with_win32_handle(fd) { handle =>
-        if directory {
-            Native.reopen(handle, 0x81, 3, 0x02200000)
-        } else {
-            Native.reopen(handle, 0x80000000, 1, 0x00200000)
+        let before = [0u64; 3]
+        let after = [0u64; 3]
+        let pin = std.u64.MAX
+        if Native.attributes(handle, 18, mut before, 24) != 0 && before[1] != 0 {
+            // FILE_ID_DESCRIPTOR, FileIdType. Check the full identity after opening.
+            let id = [24u64, before[1], 0u64]
+            pin = Native.by_id(handle, id, 0xa1, 3, 0, 0x02200000)
+            if pin == std.u64.MAX {
+                let code = Native.error()
+                std.sys.Stdio.eprintln("directory pin Win32 error $code")
+            } else if Native.attributes(pin, 18, mut after, 24) == 0 || before != after {
+                let _ = Native.close(pin)
+                pin = std.u64.MAX
+            }
         }
+        pin
     } ?? std.u64.MAX
 }
 

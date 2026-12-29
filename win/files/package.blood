@@ -3,7 +3,7 @@ Package {
     caps: [.Env, .Stdio, .Fs]
     ffi: Ffi {
         symbols: ["ReOpenFile", "CloseHandle", "GetFileInformationByHandleEx", "NtSetInformationFile",
-            "NtSetEaFile", "NtQueryEaFile"]
+            "NtSetEaFile", "NtQueryEaFile", "OpenFileById", "GetLastError"]
         windows: Link { libs: ["ntdll"] }
     }
 }
