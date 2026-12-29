@@ -1,6 +1,8 @@
 Workspace {
     members: [
         "app",
+        "files",
+        "files/local",
         "link",
     ]
 }
