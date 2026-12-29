@@ -2,7 +2,7 @@ name: Windows Blood probe
 
 on:
   push:
-    branches: [droid/windows-blood-probe]
+    branches: [droid/windows-blood-probe, droid/windows-pump]
     paths: ['win/**', 'link/quic/**', 'link/handshake/**', '.github/workflows/windows-probe.yml']
 
 permissions:
@@ -85,6 +85,7 @@ jobs:
           blood check link/handshake/ link/quic/
           blood lint link/handshake/ link/quic/
           blood test --engine native link/handshake/identity_tests.blood
+          blood test --engine native win/pump/
           Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
           blood test --engine native -k 'live loopback UDP IPv4' link/quic/endpoint_tests.blood
           blood test --engine native link/quic/verification_tests.blood

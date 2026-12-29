@@ -1,0 +1,54 @@
+namespace winpump
+
+priv fn received(mut stream: link.Stream, expected: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while stream.read(mut data, 3)? > 0 {
+        if data.len() > expected.len() { return false }
+    }
+    data.view_of().eq(expected)
+}
+
+priv fn echo(q: std.sync.Channel<link.Stream>) -> bool needs { std.sys.Net }
+    fails { std.sys.IoError, std.sync.ChannelClosed } {
+    let stream = q.recv()?
+    defer stream.close()
+    let principal = link.Principal { device: "fixture", generation: 1, rights: ["exec"] }
+    let request = stream.request(principal)?
+    if request.kind != "exec" || !request.params.view_of().eq(b"two words") { return false }
+    stream.accept()?
+    if !received(mut stream, b"input\x00\xff")? { return false }
+    stream.send(b"reply\x00\x2a")?
+    stream.finish()?
+    true
+}
+
+priv fn exchange(mut stream: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    stream.open("exec", b"two words")?
+    if !(stream.reply()? is .Accept) { return false }
+    stream.send(b"input\x00\xff")?
+    stream.finish()?
+    received(mut stream, b"reply\x00\x2a")?
+}
+
+@timeout(ms: 20000)
+test "authenticated feature stream preserves binary payloads and both FINs" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, testpairs.PeerName, testpairs.TestPairs,
+        handshake.OpenSSL, quic.Native, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Channel.new<link.Stream>(1)
+        defer left.close_drain { move extra => extra.close() }
+        let right = std.sync.Channel.new<link.Stream>(1)
+        defer right.close_drain { move extra => extra.close() }
+        let handler = std.sync.Channel.new<link.Stream>(1)
+        defer handler.close_drain { move extra => extra.close() }
+        let stream = trial.start(left, right, handler)?
+        scope {
+            let wire = fork { let status: Option<()> = try trial.run(left, right); status.is_some() }
+            let worker = fork { let status: Option<bool> = try echo(handler); status == .Some(true) }
+            let result = exchange(mut stream) ?? false
+            stream.close()
+            let connected = wire.join_ok()
+            let completed = worker.join_ok()
+            assert connected && completed && result
+        }
+    }
+}
