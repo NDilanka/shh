@@ -2,5 +2,6 @@ Workspace {
     members: [
         "app",
         "link",
+        "link/quic",
     ]
 }
