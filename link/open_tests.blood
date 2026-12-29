@@ -1,0 +1,36 @@
+namespace link
+
+test "example: permission before dispatch, handler accepts before payload" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, host) = pair()?
+        defer client.close()
+        defer host.close()
+        let user = Principal { device: "test-device", generation: 1, rights: ["exec"] }
+        client.open("exec", b"fixture")?
+        let request = host.request(user)?
+        assert request.kind == "exec" && request.principal.has("exec")
+        assert request.params.view_of().eq(b"fixture")
+        host.accept()?
+        assert client.reply()? is .Accept
+        client.send(b"input")?
+        client.finish()?
+        let data = std.bytes.Bytes.new()
+        assert host.read(mut data, 32)? == 5 && data.view_of().eq(b"input")
+        assert host.read(mut data, 32)? == 0
+        host.finish()?
+    }
+}
+
+test "no handler for an ungranted or unknown kind" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let reviewer = Principal { device: "phone", generation: 1, rights: ["review", "decide"] }
+        for kind in ["terminal", "exec", "file", "attach", "forward-local", "jump", "pair", "control", "other"] {
+            let (client, host) = pair()?
+            defer client.close()
+            defer host.close()
+            client.open(kind, b"exec")?
+            assert (try host.request(reviewer)).is_err()
+            assert client.reply()? is .Refuse { code: 403, .. }
+        }
+    }
+}

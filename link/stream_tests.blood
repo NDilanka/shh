@@ -1,0 +1,32 @@
+namespace link
+
+test "binary transfer, partial reads, half close and reply" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, host) = pair()?
+        defer client.close()
+        defer host.close()
+        client.send(b"hello\x00")?
+        client.finish()?
+        let data = std.bytes.Bytes.new()
+        assert host.read(mut data, 2)? == 2
+        assert host.read(mut data, 40)? == 4
+        assert host.read(mut data, 40)? == 0
+        assert data.view_of().eq(b"hello\x00")
+        host.send(b"ok")?
+        host.finish()?
+        data.clear()
+        assert client.read(mut data, 2)? == 2
+        assert data.view_of().eq(b"ok")
+        assert client.read(mut data, 2)? == 0
+    }
+}
+
+test "reset does not pass as FIN" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = pair()?
+        defer b.close()
+        a.reset()
+        let data = std.bytes.Bytes.new()
+        assert (try b.read(mut data, 10)).is_err()
+    }
+}

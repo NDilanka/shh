@@ -16,7 +16,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Get the Windows compiler and run a plain executable
@@ -38,8 +38,20 @@ jobs:
           if ($LASTEXITCODE -ne 37) { throw "Expected exit 37, got $LASTEXITCODE" }
           Write-Host 'Plain Blood executable returned 37'
           exit 0
+      - name: Check the SHH stream package
+        id: streams
+        env:
+          BLOOD_DB: ${{ runner.temp }}\link-db
+          BLOOD_CACHE_DIR: ${{ runner.temp }}\link-cache
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          blood check link/
+          blood lint link/
+          blood test --engine native link/
       - name: Get the matching package sources
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: anomalyco/blood
           ref: 5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
@@ -53,10 +65,12 @@ jobs:
             pkg/tls
             pkg/verify
       - name: Prepare the probe workspace
+        if: ${{ !cancelled() }}
         run: |
           Copy-Item win/probes/workspace.blood blood-src/workspace.blood
           Copy-Item win/console_tests.blood blood-src/pkg/terminal/shh_console_tests.blood
       - name: Exercise raw input, Ctrl-C, resize, VT colour and cleanup in a Win32 console
+        if: ${{ !cancelled() }}
         working-directory: blood-src
         run: |
           $env:BLOOD_DB = "$env:RUNNER_TEMP\console-db"
