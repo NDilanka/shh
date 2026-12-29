@@ -1,5 +1,6 @@
 Workspace {
     members: [
+        "link/testpairs",
         "app",
         "forward",
         "forward/local",
