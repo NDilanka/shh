@@ -3,7 +3,7 @@ name: Windows Blood probe
 on:
   push:
     branches: [droid/windows-blood-probe]
-    paths: ['win/**', 'link/quic/**', '.github/workflows/windows-probe.yml']
+    paths: ['win/**', 'link/quic/**', 'cli/**', '.github/workflows/windows-probe.yml']
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ permissions:
 jobs:
   probe:
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 25
     defaults:
       run:
         shell: pwsh
@@ -60,34 +60,22 @@ jobs:
           $env:BLOOD_DB = "$env:RUNNER_TEMP\console-db"
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\console-cache"
           blood test pkg/terminal/shh_console_tests.blood
-      - name: Build ngtcp2 against the runner's OpenSSL
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          openssl version
-          $archive = "$env:RUNNER_TEMP\ngtcp2.tar.xz"
-          Invoke-WebRequest https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/ngtcp2-1.27.1.tar.xz -OutFile $archive
-          if ((Get-FileHash $archive).Hash -ne 'efca0b48921a3228f09d902680779654e3b0f96d8bd171f3d38107936d6067b4') {
-            throw 'Unexpected ngtcp2 archive'
-          }
-          tar -xf $archive
-          cmake -S ngtcp2-1.27.1 -B build -A x64 -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=OFF -DENABLE_OPENSSL=ON -DBUILD_TESTING=OFF
-          cmake --build build --config Release --parallel 2
-          cmake --install build --config Release --prefix "$env:RUNNER_TEMP\native"
-          Get-ChildItem "$env:RUNNER_TEMP\native\bin"
-      - name: Exercise verified QUIC streams over loopback and reject wrong certificates
+      - name: Build verified OpenSSL and ngtcp2 sources and run the live device proof
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          & .\win\native.ps1
           $env:BLOOD_DB = "$env:RUNNER_TEMP\quic-db"
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\quic-cache"
-          $native = "$env:RUNNER_TEMP\native"
-          $ssl = 'C:\Program Files\OpenSSL'
-          $env:INCLUDE = "$native\include;$ssl\include;$env:INCLUDE"
-          $env:LIB = "$native\lib;$ssl\lib\VC\x64\MD;$env:LIB"
-          $env:PATH = "$native\bin;$ssl\bin;$env:PATH"
-          Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
+          $native = "$env:GITHUB_WORKSPACE\build\win64\pin"
+          $env:INCLUDE = "$native\include;$env:INCLUDE"
+          $env:LIB = "$native\lib;$env:LIB"
           blood pkg fetch
+          blood check cli/ link/quic/
+          blood lint cli/ link/quic/
+          blood test --engine native cli/identity_tests.blood
+          Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
           blood test --engine native -k 'live loopback UDP IPv4' link/quic/endpoint_tests.blood
           blood test --engine native link/quic/verification_tests.blood
