@@ -1,0 +1,141 @@
+namespace link
+
+pub struct Principal {
+    pub device: str
+    pub generation: u64
+    pub rights: Vec<str>
+}
+
+pub fn Principal.has(p: Principal, right: str) -> bool { p.rights.contains(right) }
+
+pub struct Request {
+    pub kind: str
+    pub params: Vec<u8>
+    pub principal: Principal
+    priv checked: bool
+}
+
+pub enum Reply {
+    Accept
+    Refuse { code: u64, message: str }
+}
+
+priv fn allowed(p: Principal, kind: str) -> bool {
+    if p.device.is_empty() || p.generation == 0 { return false }
+    match kind {
+        "terminal" | "exec" | "jump" => p.has(kind),
+        "file" => p.has("file.read") || p.has("file.write"),
+        "attach" => p.has("attach.read"),
+        "forward-local" => p.has("forward.local"),
+        "forward-reverse" => p.has("forward.reverse"),
+        "forward-dynamic" => p.has("forward.dynamic"),
+        "forward-unix" => p.has("forward.unix"),
+        _ => false,
+    }
+}
+
+priv fn invalid() -> std.sys.IoError { std.sys.io(.Invalid, "stream open") }
+
+priv fn put_frame(mut s: Stream, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if data.is_empty() || data.len() > CHUNK { fail invalid() }
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(data.len().to_u32())
+    frame.push_bytes(data)
+    s.send(frame.view_of())?
+}
+
+priv fn exact(mut s: Stream, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < n {
+        let need = n - data.len()
+        if s.read(mut data, need)? == 0 { fail std.sys.io(.UnexpectedEof, "stream open") }
+    }
+    move data
+}
+
+priv fn frame(mut s: Stream) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    if s.nonblocking { fail invalid() }
+    let header = exact(mut s, 4)?
+    let n = std.bytes.load_u32_be(header.view_of(), 0).to_u64()
+    if n == 0 || n > CHUNK { fail invalid() }
+    exact(mut s, n)?
+}
+
+/// Send a v1 opener. Only send payload after reply returns Accept.
+pub fn Stream.open(mut s: Stream, kind: str, params: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if kind.len() > 64 || params.len() > CHUNK { fail invalid() }
+    let e = cbor.Encoder.new()
+    e.map(3)
+    e.text("v")
+    e.u64(1)
+    e.text("kind")
+    e.text(kind)
+    e.text("params")
+    e.bytes(params)
+    put_frame(mut s, e.finish())?
+}
+
+priv fn parse(data: [u8]) -> Option<(str, Vec<u8>)> fails { cbor.Error } {
+    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
+    if d.map(data)? != .Some(3) || d.text(data)? != "v" || d.u64(data)? != 1
+        || d.text(data)? != "kind" { return .None }
+    let kind = d.text(data)?
+    if kind.len() > 64 || d.text(data)? != "params" { return .None }
+    let params = d.bytes(data)?
+    d.expect_end()?
+    .Some((move kind, move params))
+}
+
+/// Host only: use a currently authenticated principal, never fields from the opener.
+/// Check the operation and resource scope before accepting, and again before effects.
+pub fn Stream.request(mut s: Stream, principal: Principal) -> Request needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = frame(mut s)?
+    let .Some((kind, params)) = (parse(data.view_of()) ?? .None) else {
+        s.refuse(400, "invalid opener")?
+        fail invalid()
+    }
+    if !allowed(principal, kind) {
+        s.refuse(403, "not permitted")?
+        fail std.sys.io(.Denied, "stream kind")
+    }
+    Request { kind: move kind, params: move params, principal: principal.clone(), checked: true }
+}
+
+pub fn Stream.accept(mut s: Stream) needs { std.sys.Net } fails { std.sys.IoError } {
+    let e = cbor.Encoder.new()
+    e.text("accept")
+    put_frame(mut s, e.finish())?
+}
+
+pub fn Stream.refuse(mut s: Stream, code: u64, message: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    if message.len() > 1024 { fail invalid() }
+    let e = cbor.Encoder.new()
+    e.map(1)
+    e.text("refuse")
+    e.map(2)
+    e.text("code")
+    e.u64(code)
+    e.text("message")
+    e.text(message)
+    put_frame(mut s, e.finish())?
+    s.finish()?
+}
+
+priv fn response(data: [u8]) -> Option<Reply> fails { cbor.Error } {
+    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
+    if data.eq(b"\x66accept") { return .Some(.Accept) }
+    if d.map(data)? != .Some(1) || d.text(data)? != "refuse" || d.map(data)? != .Some(2)
+        || d.text(data)? != "code" { return .None }
+    let code = d.u64(data)?
+    if d.text(data)? != "message" { return .None }
+    let message = d.text(data)?
+    if message.len() > 1024 { return .None }
+    d.expect_end()?
+    .Some(.Refuse { code, message: move message })
+}
+
+pub fn Stream.reply(mut s: Stream) -> Reply needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = frame(mut s)?
+    let .Some(reply) = (response(data.view_of()) ?? .None) else { fail invalid() }
+    move reply
+}

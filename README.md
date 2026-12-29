@@ -1,5 +1,7 @@
 # SHH · Secure Human Handshake
 
+**Experimental. Not reviewed for security. Do not use on real machines.**
+
 **SSH, rearranged. Your agents stay quiet until they need you.**
 
 You approve a staging deployment. Before the answer arrives, the target changes to production. SHH should refuse the answer, show the difference, and ask again.
