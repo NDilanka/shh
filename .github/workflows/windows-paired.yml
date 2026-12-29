@@ -39,4 +39,8 @@ jobs:
           $out = [System.IO.Directory]::CreateTempSubdirectory().FullName
           blood pkg fetch
           blood build remote.main -o "$out\shh.exe"
-          & "$out\shh.exe" --help
+          blood build storeprobe.peer.main -o "$out\peer.exe"
+          blood check win/stream/ win/store/ cli/client.blood
+          blood lint win/stream/ win/store/ cli/client.blood
+          python win/cli_tests.py "$out\shh.exe"
+          python win/paired_tests.py "$out\shh.exe" "$out\peer.exe"
