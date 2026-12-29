@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:,">
+<title>SHH</title>
+<p role="status">Saving SHH for offline use…</p>
+<script>
+(async () => {
+  const workers = navigator.serviceWorker;
+  const registration = await workers.register('/worker.js', {updateViaCache:'none'});
+  const worker = registration.installing || registration.waiting || registration.active;
+  await new Promise((resolve, reject) => {
+    function check() {
+      if (worker.state === 'redundant') reject();
+      if (workers.controller) resolve();
+    }
+    workers.addEventListener('controllerchange', check);
+    worker.addEventListener('statechange', check);
+    check();
+  });
+  location.reload();
+})().catch(() => {
+  history.replaceState(null, '', location.pathname);
+  document.querySelector('p').textContent =
+    'Could not save SHH for offline use. Pairing was not sent. Reopen the invitation to try again.';
+});
+</script>
+</html>
