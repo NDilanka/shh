@@ -1089,7 +1089,7 @@ priv fn server_ingest_packet(
     }
 }
 
-priv fn Server.drain_rx_now(mut s: Server, rx_now: u64) -> u64 needs { Native, std.sys.Net } fails { Error } {
+priv fn Server.receive_cycle(mut s: Server, rx_now: u64) -> u64 needs { Native, std.sys.Net } fails { Error } {
     if s.fast_rx {
         let total: u64 = 0
         let rounds: u64 = 0
@@ -1138,8 +1138,29 @@ priv fn Server.drain_rx_now(mut s: Server, rx_now: u64) -> u64 needs { Native, s
         }
         return total
     }
+    let result = s.drain_datagrams(256, rx_now)?
+    result.count
+}
+
+@derive(Copy)
+pub struct Drained {
+    pub count: u64,
+    pub empty: bool,
+}
+
+/// Process at most max datagrams, including discarded and zero-length ones.
+/// Only WouldBlock proves the socket was empty. On error or limit exhaustion
+/// defer handoff. Consume new events on the owning loop before deciding.
+pub fn Server.drain_rx_now(mut s: Server, max: u64) -> Drained
+    needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    // The batch reader can return zero on EINTR, not just an empty socket.
+    s.drain_datagrams(max, std.sys.Clock.now())?
+}
+
+priv fn Server.drain_datagrams(mut s: Server, max: u64, rx_now: u64)
+    -> Drained needs { Native, std.sys.Net } fails { Error } {
     let drained: u64 = 0
-    while drained < 256 {
+    while drained < max {
         s.rx_buf.clear()
         let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
             .Ok(std.sys.Net.recv_from(s.sock, mut s.rx_buf, RX_DATAGRAM_MAX)?)
@@ -1162,12 +1183,12 @@ priv fn Server.drain_rx_now(mut s: Server, rx_now: u64) -> u64 needs { Native, s
                 }
             }
             .Err(e) => {
-                if e.kind is std.sys.IoKind.WouldBlock { break }
+                if e.kind is std.sys.IoKind.WouldBlock { return Drained { count: drained, empty: true } }
                 fail io_err(e)
             }
         }
     }
-    drained
+    Drained { count: drained, empty: false }
 }
 
 /// Drives one poll/recv/timer/flush cycle on the server UDP socket, waiting at most `timeout_ms`.
@@ -1177,7 +1198,7 @@ pub fn Server.drive_once(
 ) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     s.flush_all()?
     let now = std.sys.Clock.now()
-    if s.drain_rx_now(now)? == 0 {
+    if s.receive_cycle(now)? == 0 {
         let wait_ns = ms_to_ns_sat(timeout_ms)
         for i in 0..s.peers.len() {
             if s.peers[i].conn.next_expiry_ns() is .Some(exp) {
@@ -1193,7 +1214,7 @@ pub fn Server.drive_once(
             let _ = std.sys.Poll.wait(mut s.poller, mut s.poll_events, .Some(wait_ns)) catch { e => fail io_err(e) }
         }
         let rx_now = std.sys.Clock.now()
-        let _ = s.drain_rx_now(rx_now)?
+        let _ = s.receive_cycle(rx_now)?
     }
 
     let after = std.sys.Clock.now()
