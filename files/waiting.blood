@@ -1,0 +1,69 @@
+namespace files
+
+priv const CLAIM_NS: u64 = 15_000_000_000
+priv const STEP_NS: u64 = 1_000_000_000
+
+priv fn await_ready(mut s: link.Stream) needs { std.sys.Net, std.os.Libc } fails { Error, std.sys.IoError } {
+    let notified = false
+    loop {
+        let reply = byte(mut s)?
+        if reply == READY { return }
+        if reply == CHANGED { fail .Changed }
+        if reply == IN_USE { fail .InUse }
+        if reply != WAITING { fail .Invalid }
+        if !notified {
+            std.os.eprint("Waiting for the previous copy to stop…\n") ?? ()
+            notified = true
+        }
+        let challenge = take(mut s, 16)?
+        s.send(challenge)?
+    }
+}
+
+priv fn poll_until(s: link.Stream, until: u64) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch_fd(s.borrow(), std.os.POLLIN)
+    let left = std.os.remaining_ms(until, std.sync.wait_clock_ns())
+    if left == 0 { return false }
+    std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left)? > 0
+}
+
+priv fn challenge(mut s: link.Stream, deadline: u64) -> bool
+    needs { std.sys.Net, std.os.Libc, Native } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let request = std.bytes.Bytes.new()
+    request.push_byte(WAITING)
+    request.resize(17, 0)
+    if Native.challenge(mut request.slice_mut(1, 17), 0)? != 16 { return false }
+    if s.write(request)? != 17 { return false }
+    s.flush()?
+    let response = std.bytes.Bytes.new()
+    while response.len() < 16 {
+        if !poll_until(s, deadline)? { return false }
+        let left = 16 - response.len()
+        let n = s.read(mut response, left) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
+        if n == 0 { fail .Disconnected }
+    }
+    std.bytes.eq(response, request.view_of()[1..17])
+}
+
+priv fn confirm_claim(mut s: link.Stream, writers: Writers, r: CancelRequest) -> CancelResult
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let deadline = std.sync.wait_clock_ns() + CLAIM_NS
+    s.set_nonblocking(true)?
+    defer { s.set_nonblocking(false) ?? () }
+    loop {
+        let start = std.sync.wait_clock_ns()
+        if start >= deadline || !still_reserved(writers, r) { return .Active }
+        if !challenge(mut s, deadline)? { return .Unconfirmed }
+        Grant.check()?
+        if std.sync.wait_clock_ns() >= deadline { return .Active }
+        let result = Handover.cancel_if_silent(r)
+        if !(result is .Active) { return result }
+        // Unexpected input between challenges is not proof of a fresh response.
+        if poll_until(s, std.num.min(start + STEP_NS, deadline))? { return .Unconfirmed }
+    }
+}

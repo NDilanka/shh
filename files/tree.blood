@@ -13,7 +13,7 @@ priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.s
     Grant.check()?
     let tag = kind(st)?
     if tag == REGULAR {
-        send_file(mut s, parent, e, st)?
+        send_file(mut s, parent, e, st, b"")?
         return
     }
     let head = std.bytes.Bytes.new()
@@ -57,7 +57,7 @@ priv fn send_entry(mut s: link.Stream, parent: std.os.DirFd, e: Entry, st: std.s
     s.send([COMMIT])?
 }
 
-priv fn send_tree(mut s: link.Stream, dir: std.os.DirFd, name: [u8])
+priv fn send_tree(mut s: link.Stream, dir: std.os.DirFd, name: [u8], source: [u8])
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     leaf(name)?
@@ -65,7 +65,12 @@ priv fn send_tree(mut s: link.Stream, dir: std.os.DirFd, name: [u8])
     let entry = describe(name, st)?
     let limits = Limits {}
     charge(mut limits, entry.size, 0)?
-    send_entry(mut s, dir, entry, st, mut limits, 0)?
+    if kind(st)? == REGULAR && source.len() > 0 {
+        Grant.check()?
+        send_file(mut s, dir, entry, st, source)?
+    } else {
+        send_entry(mut s, dir, entry, st, mut limits, 0)?
+    }
     s.finish()?
     expect(mut s, DONE)?
     expect_end(mut s)?
@@ -122,8 +127,19 @@ priv fn expect_end(mut s: link.Stream) needs { std.sys.Net } fails { Error, std.
     if s.read(mut extra, 1)? != 0 { fail .Invalid }
 }
 
-priv fn receive_tree(mut s: link.Stream, parent: std.os.DirFd, name: [u8])
-    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+priv fn receive_root(mut s: link.Stream, tag: u8, parent: std.os.DirFd, name: [u8], e: Entry,
+    mut limits: Limits, writers: Writers, upload: Option<Upload>)
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if tag == REGULAR && upload is .Some(u) {
+        receive_upload(mut s, parent, name, e, writers, u)?
+    } else {
+        receive_entry(mut s, tag, parent, name, e, mut limits, 0)?
+    }
+}
+
+priv fn receive_tree(mut s: link.Stream, parent: std.os.DirFd, name: [u8], writers: Writers, upload: Option<Upload>)
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let limits = Limits {}
     let tag = byte(mut s)?
@@ -132,9 +148,9 @@ priv fn receive_tree(mut s: link.Stream, parent: std.os.DirFd, name: [u8])
     if dest is .Some(st) && kind(st)? == DIRECTORY && (tag != DIRECTORY || std.bytes.eq(name, b".")) {
         let dir = parent.open_dir_at_nofollow_bytes(name)?
         defer dir.close_quiet()
-        receive_entry(mut s, tag, dir, e.name, e, mut limits, 0)?
+        receive_root(mut s, tag, dir, e.name, e, mut limits, writers, upload)?
     } else {
-        receive_entry(mut s, tag, parent, name, e, mut limits, 0)?
+        receive_root(mut s, tag, parent, name, e, mut limits, writers, upload)?
     }
     expect_end(mut s)?
     s.send([DONE])?

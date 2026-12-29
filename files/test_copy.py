@@ -162,7 +162,9 @@ def cuts():
         dst.write_bytes(b"old")
         p = pause(paths, dst, 1)
         try:
-            copy(*paths, ok=False)
+            denied = copy(*paths, ok=False)
+            if up:
+                assert b"Another copy to this file is still open. This attempt changed nothing." in denied, denied
         finally:
             os.killpg(p.pid, signal.SIGCONT)
         assert p.wait(timeout=180) == 0

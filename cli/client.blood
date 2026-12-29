@@ -3,7 +3,7 @@ namespace remote
 priv fn help() -> u8 needs { std.sys.Stdio } {
     let text = """
 shh · Secure Human Handshake
-Experiment only. No connections in this build. Never falls back to SSH.
+Experiment only. Private test networks only. Never falls back to SSH.
 
   shh pair NAME                Pair using a private invitation, not a password
   shh NAME                     Open a terminal
@@ -36,44 +36,104 @@ priv fn reserve(fd: i32) -> bool needs { std.os.Libc, WindowsResult } {
     (std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? -1) == 0
 }
 
-priv fn result(fd: i32, id: str, state: str) -> bool needs { std.os.Libc, WindowsResult, std.sys.Stdio } {
-    let line = "{\"id\":\"$id\",\"state\":\"$state\"}\n"
-    if std.os.target() is .Windows {
-        if fd == 1 { return (try std.sys.Stdio.write_out(line)).is_ok() }
-        return WindowsResult.write(fd, line) == 1
+priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
+    needs { std.sys.Stdio, std.os.Libc, WindowsResult, std.sys.Process, forward.Posix } {
+    let json = if outcome is .Some(done) { forward.result_json(job, done) }
+        else { "{\"id\":\"$job\",\"state\":\"connection\"}" }
+    if cmd.action is .Status(_) {
+        std.sys.Stdio.write_out("$json\n") ?? return error("cannot write status. Do not retry the command.")
+        if outcome.is_some() { return 0 }
+        return error("cannot check ${cmd.host}. Earlier result unknown. Check the pairing and query again.")
     }
-    (std.os.Libc.write(fd, line) ?? -1) == line.len().to_i64()
+    if cmd.action is .Exec { fd, .. } && fd >= 0 {
+        if std.os.target() is .Windows {
+            if WindowsResult.write(fd, "$json\n") != 1 { return error("result write failed. Check status before trying again.") }
+        } else if outcome is .Some(done) {
+            forward.write_result(fd, job, done) ?? return error("result write failed. Do not repeat. Use shh status ${cmd.host} $job.")
+        } else {
+            let line = "$json\n"
+            if (std.os.Libc.write(fd, line) ?? -1) != line.len().to_i64() {
+                return error("could not write the result. Nothing ran. Check the result destination.")
+            }
+        }
+    }
+    let .Some(done) = outcome else { return 255 }
+    match done {
+        .Exit(code) => code,
+        .Signal(n) => {
+            std.sys.Stdio.eprintln("shh: remote signal $n. The command may have changed files.")
+            128 + n
+        },
+        .Busy => error("host busy. This attempt did not start. Retry with the same request ID."),
+        .Refused => error("command refused. Check the grant and request ID. Do not repeat an earlier request."),
+        .NotStarted => error("command did not start. Check the program and arguments."),
+        .Running => error("command still running. Use shh status ${cmd.host} $job."),
+        .Unknown => error("result unknown. Do not repeat. Use shh status ${cmd.host} $job."),
+    }
 }
 
-priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.os.Libc, WindowsResult, std.sys.Process, std.sys.Random } {
+priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
+    needs { handshake.ClientStore, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Clock,
+        std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
+    let bytes = if std.sys.Stdio.is_tty(0) {
+        std.sys.Tty.prompt_no_echo("Paste invitation: ", 10928) ?? return error("cannot hide input. Nothing sent. Use a private pipe.")
+    } else {
+        std.sys.Stdio.read_all_bytes(10930) ?? return error("cannot read invitation. Nothing sent. Check the input.")
+    }
+    defer bytes.zeroize()
+    let text = bytes.to_str() ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
+    let login = handshake.prepare(root, name, text.trim()) ?? return error("cannot reserve $name. Nothing sent. Check the invitation, name and private storage.")
+    let session = handshake.dial(login, local) ?? return error("pairing not confirmed. The name is reserved. Check shhd devices before trying a new invitation.")
+    session.close(0, "enrolled")
+    std.sys.Stdio.eprintln("shh: paired $name.")
+    0
+}
+
+priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc, WindowsResult,
+    std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    handshake.ClientStore, handshake.OpenSSL, quic.Native, forward.Posix, std.tasks.Tasks,
+    term.Sys, term.Tty, files.Native } {
     let .Some(cmd) = parse(args) else {
         return error("invalid arguments. Nothing ran. Try shh --help.")
     }
     if cmd.action is .Help { return help() }
-    if cmd.action is .Pair {
-        return error("pairing is not available in this build. No invitation read. Wait for a pairing build.")
-    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
+    let root = "$home/.shh"
+    let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"
+    let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. Nothing ran. Use a local IP.")
     let name = cmd.host
-    if cmd.action is .Exec { id, fd, .. } && fd >= 0 {
-        if !reserve(fd) {
+    if cmd.action is .Pair { return pair(root, name, local) }
+    let guard = std.sys.ignore_sigpipe_scoped() ?? return error("cannot protect result output. Nothing ran. Check the local pipe.")
+    defer guard.restore()
+    let job: str = ""
+    if cmd.action is .Status(id) { job = id.clone() }
+    if cmd.action is .Exec { id, fd, .. } {
+        if fd >= 0 && !reserve(fd) {
             return error("result descriptor is not writable. Nothing ran. Open a separate output descriptor numbered 3 or higher.")
         }
-        let guard = std.sys.ignore_sigpipe_scoped() ?? return error("cannot protect result output. Nothing ran. Check the local pipe.")
-        defer guard.restore()
-        let job = if id.is_empty() {
+        job = if id.is_empty() {
             std.enc.hex_str(std.sys.Random.bytes(16) ?? return error("cannot create a request ID. Nothing ran. Check the system random source."))
         } else { id.clone() }
-        if !result(fd, job, "connection") {
-            return error("could not write the result. Nothing ran. Check the result destination.")
-        }
     }
-    if cmd.action is .Status(id) {
-        let _ = result(1, id, "connection")
-        return error("$name is not paired. Earlier result unknown. Check the name before trying another status query.")
+    let login = handshake.lookup(root, name) ?? {
+        let _ = report(cmd, job, .None)
+        return error("$name is not paired or its record is unreadable. Nothing sent. Check the name or use shh pair $name.")
     }
-    error("$name is not paired. Nothing ran. Check the name or use shh pair $name with a pairing build.")
+    if job.is_empty() { return feature(cmd, login, local) }
+    let session = handshake.dial(login, local) ?? {
+        let _ = report(cmd, job, .None)
+        return error("could not sign in to $name. No command sent. Check the network and shhd devices.")
+    }
+    defer session.close(0, "done")
+    let outcome: Option<forward.Outcome> = try execute(mut session, cmd, job)
+    if outcome.is_none() { std.sys.Stdio.eprintln("shh: could not open a stream. No command sent. Check the service.") }
+    report(cmd, job, outcome)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, WindowsResult } { client(std.os.args()) }
+    provide { std.sys.Host, std.os.Libc, forward.Posix, handshake.OpenSSL, handshake.LinuxStore,
+        quic.Native, std.tasks.PoolTasks, Mask, WindowsResult, term.Sys, term.Tty, files.Native } {
+        let _ = Mask.umask(0o077)
+        client(std.os.args())
+    }
 }

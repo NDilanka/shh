@@ -2,7 +2,7 @@
 
 **Experimental. Not reviewed for security. Do not use on real machines.**
 
-The [Linux command preview](cli/README.md) builds `shh` and `shhd` in a local directory. It can parse requests and explain refusals, not log in yet. No SSH fallback or changes to your installed commands.
+The [Linux trial](cli/README.md) pairs two disposable devices. Open a terminal, run a command and check its result, copy a file both ways or forward one loopback port. The [private test](cli/README.md#private-integration-test) changes the client's IP address and cuts both network paths for a minute. No SSH fallback or changes to your installed commands.
 
 **SSH, rearranged. Your agents stay quiet until they need you.**
 

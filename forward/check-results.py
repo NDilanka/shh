@@ -22,16 +22,19 @@ def query(job):
     return record
 
 
-def submit(job, *args, op="submit"):
+def submit(job, *args, op="submit", data=b"", full=False):
     with tempfile.TemporaryFile() as result:
         fd = result.fileno()
-        p = subprocess.run([binary, op, store, job, str(fd), *args], input=b"",
+        p = subprocess.run([binary, op, store, job, str(fd), *args], input=data,
                            pass_fds=(fd,), capture_output=True, timeout=8)
         result.seek(0)
         lines = result.readlines()
         assert len(lines) == 1, (p.returncode, p.stderr)
         record = json.loads(lines[0])
         assert record["id"] == job
+        if full:
+            assert p.returncode == 255 and not p.stdout
+            assert b"command ledger full" in p.stderr and record["state"] == "refused"
         return p.returncode, p.stdout, record
 
 
@@ -85,3 +88,45 @@ with tempfile.TemporaryDirectory() as home:
     assert submit(job, cmd)[2]["state"] == "unknown"
     assert log.read_text() == "effect\n"
     print("abandoned durable claim: unknown, never relaunched")
+
+    job = secrets.token_hex(16)
+    marker = secrets.token_hex(24)
+    stdin = secrets.token_bytes(48)
+    args = ["/bin/sh", "-c", 'printf %s "$1"; cat', "fixture", marker]
+    assert submit(job, *args, data=stdin)[1] == marker.encode() + stdin
+    for path in store.iterdir():
+        raw = path.read_bytes()
+        assert len(raw) in (33, 35)
+        assert marker.encode() not in raw and stdin not in raw and b"printf" not in raw
+    old = secrets.token_hex(16)
+    legacy = store / f"test-device.1.{old}"
+    old_cmd = b"\x01printf legacy\x00"
+    original = b"\x01" + len(old_cmd).to_bytes(2) + old_cmd + b"\x01\x00"
+    legacy.write_bytes(original)
+    legacy.chmod(0o600)
+    assert query(old)["state"] == "unknown"
+    assert submit(old, "printf legacy")[1:] == (b"", dict(id=old, state="unknown"))
+    assert legacy.read_bytes() == original
+    for index in range(4095 - len(list(store.iterdir()))):
+        (store / f"slot-{index}").touch(mode=0o600)
+    final = Path(home) / "final"
+    cmd = f"echo effect >> {shlex.quote(str(final))}"
+    ids = [secrets.token_hex(16) for _ in range(12)]
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        results = list(pool.map(lambda key: submit(key, cmd), ids))
+    states = [item[2]["state"] for item in results]
+    assert states.count("exit") == 1 and states.count("refused") == 11, states
+    assert final.read_text() == "effect\n"
+    winner = ids[states.index("exit")]
+    assert query(winner)["code"] == 0
+    denied = secrets.token_hex(16)
+    submit(denied, "printf unexpected", full=True)
+    assert query(denied)["state"] == "unknown"
+    assert query(job)["code"] == 0 and submit(job, *args)[1] == b""
+    assert len(list(store.iterdir())) == 4096
+    assert submit(secrets.token_hex(16), "printf admitted", op="expanded")[1] == b"admitted"
+    assert len(list(store.iterdir())) == 4097
+    assert submit(winner, cmd, op="expanded")[2]["code"] == 0
+    assert final.read_text() == "effect\n" and legacy.read_bytes() == original
+    print("no argument, stdin or output marker in new receipts; old format unchanged and unknown")
+    print("12 distinct IDs raced for 1 slot: 1 write, 11 refused; query and in-place expansion passed")

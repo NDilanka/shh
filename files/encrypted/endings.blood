@@ -19,10 +19,13 @@ priv fn eof(mut s: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.Io
 priv fn relay(mut s: link.Stream, mut receiver: link.Stream, clean: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     if !(receiver.reply()? is .Accept) { return false }
     s.accept()?
-    let head = read_exact(mut s, 76)?
+    let head = read_exact(mut s, 108)?
     let size = std.bytes.load_u64_le(head, 3)
     if head.byte(0) != 1 || size > 262144 { return false }
     receiver.send(head)?
+    let ready = read_exact(mut receiver, 1)?
+    if ready.byte(0) != 8 { return false }
+    s.send(ready)?
     if size != 0 {
         receiver.send(read_exact(mut s, 32)?)?
         let need = read_exact(mut receiver, 1)?

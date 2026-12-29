@@ -1,0 +1,52 @@
+namespace remote
+
+priv fn run_command(inbox: std.sync.Channel<link.Stream>, cmd: Command, job: str) -> forward.Outcome
+    needs { std.sys.Net, std.sys.Process, forward.Posix } {
+    let stream = inbox.recv() ?? return .Unknown
+    defer stream.close()
+    if cmd.action is .Status(_) { return forward.status(mut stream, job) ?? .Unknown }
+    if cmd.action is .Exec { argv, shell, .. } {
+        return forward.submit(mut stream, job, argv, shell, 0, 1, 2) ?? .Unknown
+    }
+    .NotStarted
+}
+
+priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native }
+    fails { std.sys.IoError, quic.Error } {
+    defer io.close()
+    let pump = handshake.Pump.new()
+    while !pump.done() && !session.is_closed() {
+        let progress = pump.client(mut io, mut session, id)?
+        session.drive_once(if progress { 0 } else { 2 })?
+        while session.next_event() is .Some(ev) {
+            if ev is .ConnectionClosed { .. } | .StreamReset { .. } | .StreamStopSending { .. } { return }
+        }
+    }
+}
+
+priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Outcome
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, quic.Native,
+        std.tasks.Tasks, std.sys.Process, forward.Posix } fails { std.sys.IoError, quic.Error } {
+    let id = session.open_bidi_stream()?
+    let inbox = std.sync.Channel.new<link.Stream>(1)
+    defer inbox.close_drain { move extra => extra.close() }
+    let (stream, io) = link.pair()?
+    match move inbox.try_send(move stream) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            extra.close()
+            io.close()
+            fail std.sys.io(.Invalid, "stream busy")
+        }
+    }
+    io.set_nonblocking(true) catch { e => { io.close(); fail e } }
+    scope {
+        let worker = fork { run_command(inbox, cmd, job) }
+        // After handoff even a failed opener may have reached the host.
+        let transport: Option<()> = try drive(move io, mut session, id)
+        let outcome = worker.join_ok()
+        if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Busy | .Refused | .NotStarted) { return .Unknown }
+        outcome
+    }
+}

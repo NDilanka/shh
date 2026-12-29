@@ -116,6 +116,7 @@ priv fn pump(mut stream: link.Stream, mut child: Child, cancel: i32) -> bool nee
             }
             if child.input < 0 { inbound.clear() }
         }
+        if inbound.finished { fail .Unknown }
         if events[1].writable() && !inbound.drain(child.input)? {
             close_fd(mut child.input)
             inbound.clear()
@@ -187,12 +188,13 @@ priv fn exchange(mut stream: link.Stream, input: i32, output: i32, error: i32) -
     let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
     defer guard.restore()
     stream.set_nonblocking(true)?
-    let reply = relay(mut stream, input, output, error)?
+    let reply: Option<Exit> = try { Option.Some(relay(mut stream, input, output, error)?) } catch { Error.Spawn => .None, _ => ? }
     stream.set_nonblocking(false)?
     stream.finish()?
     let tail = std.bytes.Bytes.new()
     if stream.read(mut tail, 1)? != 0 { fail .Protocol }
-    reply
+    let .Some(result) = reply else { fail .Spawn }
+    result
 }
 
 /// Keep the request side open after logical EOF; a reset must still cancel the job.
@@ -223,6 +225,7 @@ priv fn relay(mut stream: link.Stream, input: i32, output: i32, error: i32) -> E
             }
             if (tag != STDOUT && tag != STDERR) || !inbound.pending() { fail .Protocol }
         }
+        if inbound.finished { fail .Unknown }
         if events[0].writable() { outbound.send(mut stream)? }
         if events[1].readable() && !outbound.fill(input, STDIN)? {
             eof = true

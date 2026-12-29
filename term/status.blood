@@ -58,12 +58,12 @@ priv fn shell_idle(s: Session, master: i32, shell: str) -> bool needs { Sys, std
     if exe.inode != login.inode || exe.dev != login.dev { return false }
     let state = std.sys.Fs.read_text("/proc/${s.leader}/status") ?? ""
     if !state.contains("\nState:\tS (sleeping)\n") { return false }
-    idle(s.prompt, true, jobs(s.leader))
+    alone(s.leader) && idle(s.prompt, true, jobs(s.leader))
 }
 
 priv fn summary(worker: link.Worker, s: Session, attached: bool, list: Jobs) -> str {
     let state = if attached { "attached" } else { "detached" }
-    let names = if s.status.is_some() { "exited" } else if list.names.is_empty() { "unknown" } else { list.names.clone() }
+    let names = if list.names.is_empty() { "unknown" } else { list.names.clone() }
     let extra = if !list.complete || list.names.len() >= 500 { " (partial)" } else { "" }
     let policy = if s.limit == 0 { "no idle expiry" } else { "idle expiry ${s.limit / DAY_MS}d" }
     "${worker.id}  $state  age ${s.age / 1000}s  $names$extra  $policy"

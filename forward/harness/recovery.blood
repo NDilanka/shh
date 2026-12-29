@@ -1,0 +1,217 @@
+namespace forward.harness
+
+// The first attempt has an extra local edge. Reading a byte from the
+// controller drops both handles without FIN, outside of the feature code.
+priv fn interrupt(edges: std.sync.Channel<link.Stream>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, std.sync.ChannelClosed } {
+    let a = edges.recv()?
+    defer a.close()
+    let b = edges.recv()?
+    defer b.close()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, read)?
+    std.sys.Poll.register(mut poller, a.borrow().raw_fd(), std.sys.Token { raw: 1 }, read)?
+    std.sys.Poll.register(mut poller, b.borrow().raw_fd(), std.sys.Token { raw: 2 }, read)?
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000))?
+        if events.is_empty() { fail std.sys.io(.Invalid, "missing cut") }
+        for event in events {
+            data.clear()
+            if event.token.raw == 0 {
+                let _ = std.sys.Stdio.read_in(mut data)?
+                return
+            }
+            if event.token.raw == 1 {
+                if a.read(mut data, 65536)? == 0 { return }
+                b.send(data.view_of())?
+            } else {
+                if b.read(mut data, 65536)? == 0 { return }
+                a.send(data.view_of())?
+            }
+        }
+    }
+}
+
+priv fn send(edges: std.sync.Channel<link.Stream>, move edge: link.Stream)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    match move edges.try_send(move edge) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            extra.close()
+            fail std.sys.io(.Invalid, "edge queue")
+        }
+    }
+}
+
+priv fn connection(left: std.sync.Channel<link.Stream>, right: std.sync.Channel<link.Stream>,
+    handler: std.sync.Channel<link.Stream>, edges: std.sync.Channel<link.Stream>, cut: bool) -> link.Stream
+    needs { Backend, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let wire = Backend.open(left, right, handler)?
+    if !cut { return move wire }
+    send(edges, move wire)?
+    let (a, b) = link.pair()?
+    errdefer a.close()
+    send(edges, move b)?
+    move a
+}
+
+priv fn host_loop(handler: std.sync.Channel<link.Stream>, route: forward.Route, allow: Vec<u16>, deny: bool)
+    needs { forward.Posix, std.sys.Net, std.sys.Process } fails { forward.Error } {
+    let registration = forward.Bindings.new()
+    defer registration.close()
+    let generation: u64 = 1
+    loop {
+        let host = handler.recv() catch { std.sync.ChannelClosed { .. } => return }
+        defer host.close()
+        let who = link.Principal { device: "fixture", generation,
+            rights: ["forward.local", "forward.reverse", "forward.dynamic", "forward.unix"] }
+        let request = host.request(who) catch { std.sys.IoError { .. } => fail .Io }
+        registration.serve(mut host, request, route, allow, -1) catch {
+            forward.Error.Unknown => {
+                if deny { generation += 1 }
+                continue
+            }
+            std.sys.IoError { .. } => fail .Io,
+            _ => ?
+        }
+        return
+    }
+}
+
+priv fn drain(move queue: std.sync.Channel<link.Stream>) needs { std.sys.Net } {
+    queue.close_drain { move extra => extra.close() }
+}
+
+priv fn attempt(handler: std.sync.Channel<link.Stream>, cut: bool,
+    kind: str, params: Vec<u8>, invoke: (mut link.Stream, i32) -> link.Continuation) -> link.Continuation
+    needs { Backend, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let left = std.sync.Channel.new<link.Stream>(1)
+    defer drain(move left)
+    let right = std.sync.Channel.new<link.Stream>(1)
+    defer drain(move right)
+    let edges = std.sync.Channel.new<link.Stream>(2)
+    defer drain(move edges)
+    let client = connection(left, right, handler, edges, cut)?
+    scope {
+        let wire = fork { Backend.pump(left, right) }
+        let fault = fork {
+            if cut {
+                let ok: Option<()> = try interrupt(edges)
+                ok.is_some()
+            } else { true }
+        }
+        let result: link.Continuation = if (try client.open(kind, params)).is_ok() && (try client.reply()) is .Ok(.Accept) {
+            invoke(mut client, if cut { -1 } else { 0 })
+        } else { .Unknown }
+        client.close()
+        let ok = fault.join_ok()
+        let confirmed = wire.join_ok()
+        if !ok || (!cut && !confirmed) { return .Unknown }
+        move result
+    }
+}
+
+pub fn recover(args: Vec<str>) -> u8
+    needs { Backend, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, forward.Posix, std.tasks.Tasks }
+    fails { forward.Error, std.sys.IoError } {
+    if args.len() < 3 { fail forward.Error.InvalidCommand }
+    if args[1] == "jump" && args.len() == 4 {
+        return recover_jump(forward.port_number(args[2])?, forward.port_number(args[3])?, args[0] == "recover-deny")?
+    }
+    let route = forward.route(args[1], args[2])?
+    let allow: Vec<u16> = []
+    if route.dynamic {
+        if args.len() != 4 { fail forward.Error.InvalidCommand }
+        allow.push(forward.port_number(args[3])?)
+    }
+    let state = forward.Ports.start(route)?
+    defer state.close()
+    let handler = std.sync.Channel.new<link.Stream>(1)
+    defer handler.close_drain { move extra => extra.close() }
+    scope {
+        let worker = fork { host_loop(handler, route, allow, args[0] == "recover-deny")? }
+        defer { handler.close(); let _ = worker.join() }
+        let (kind, params) = state.opener()
+        let cut = true
+        loop {
+            let outcome = attempt(handler, cut, kind, params) { mut client, cancel =>
+                forward.run_ports(mut state, mut client, cancel) { port =>
+                    std.sys.Stdio.eprintln("listening $port")
+                }
+            }?
+            match outcome {
+                .Resume { kind: next, params: body } if cut => {
+                    kind = next
+                    params = body
+                    cut = false
+                }
+                .Done { status } => return status,
+                _ => fail forward.Error.Unknown,
+            }
+        }
+    }
+}
+
+priv fn relay(handler: std.sync.Channel<link.Stream>, target: std.sys.SocketAddr, deny: bool)
+    needs { forward.Posix, std.sys.Net } fails { forward.Error } {
+    let principal = link.Principal { device: "fixture", generation: 1, rights: ["jump"] }
+    let first = handler.recv() catch { std.sync.ChannelClosed { .. } => fail .Io }
+    let req = first.request(principal) catch { std.sys.IoError { .. } => { first.close(); fail .Io } }
+    let host = forward.JumpHost.bind(req, "fixture", target) catch {
+        _ => { first.close(); fail .Io }
+    }
+    defer host.close()
+    let interrupted = try {
+        host.serve(mut first, req, "fixture", target, -1)?
+        false
+    } catch {
+        forward.Error.Unknown => true,
+        forward.Error.Io | forward.Error.InvalidCommand | forward.Error.Protocol | forward.Error.Refused
+            | forward.Error.Spawn | std.sys.IoError { .. } => false,
+    }
+    first.close()
+    if !interrupted { fail .Protocol }
+    let second = handler.recv() catch { std.sync.ChannelClosed { .. } => fail .Io }
+    defer second.close()
+    if deny { principal.generation += 1 }
+    let next = second.request(principal) catch { std.sys.IoError { .. } => fail .Io }
+    host.serve(mut second, next, "fixture", target, -1) catch { std.sys.IoError { .. } => fail .Io, _ => ? }
+}
+
+priv fn recover_jump(source: u16, target: u16, deny: bool) -> u8
+    needs { Backend, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, forward.Posix, std.tasks.Tasks }
+    fails { forward.Error, std.sys.IoError } {
+    if target == 0 { fail forward.Error.InvalidCommand }
+    let state = forward.Jump.start("fixture", source)?
+    defer state.close()
+    let handler = std.sync.Channel.new<link.Stream>(1)
+    defer handler.close_drain { move extra => extra.close() }
+    scope {
+        let worker = fork { relay(handler, std.sys.SocketAddr.localhost(target), deny)? }
+        defer { handler.close(); let _ = worker.join() }
+        let (kind, params) = state.opener()
+        let cut = true
+        loop {
+            let outcome = attempt(handler, cut, kind, params) { mut client, cancel =>
+                forward.run_jump(state, mut client, cancel) { port =>
+                    std.sys.Stdio.eprintln("listening $port")
+                }
+            }?
+            match outcome {
+                .Resume { kind: next, params: body } if cut => {
+                    kind = next
+                    params = body
+                    cut = false
+                }
+                .Done { status } => return status,
+                _ => fail forward.Error.Unknown,
+            }
+        }
+    }
+}

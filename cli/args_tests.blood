@@ -34,22 +34,27 @@ test "exactly one copy endpoint is remote" {
     assert parse(["cp", "a:b", "b:c"]).is_none()
 }
 
-test "no grant and no handler both refuse before any work" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
-        for right in ["exec", "terminal"] {
-            let (client, host) = link.pair()?
-            defer client.close()
-            defer host.close()
-            client.open("exec", b"fixture")?
-            let p = link.Principal { device: "test", generation: 1, rights: [right.clone()] }
-            let check = try dispatch(mut host, p)
-            if right == "exec" {
-                assert check.is_ok()
-                assert client.reply()? is .Refuse { code: 501, .. }
-            } else {
-                assert check.is_err()
-                assert client.reply()? is .Refuse { code: 403, .. }
-            }
+test "a complete pre-acceptance busy result is not an unknown command outcome" {
+    provide { std.sys.Host, std.os.Libc, WindowsResult, forward.Posix } {
+        let id = "0123456789abcdef0123456789abcdef"
+        let .Some(cmd) = parse(["--request", id.clone(), "box", "true"]) else { assert false; return }
+        assert report(cmd, id, .Some(.Busy)) == 255
+        assert forward.result_json(id, .Busy) == "{\"id\":\"$id\",\"state\":\"busy\"}"
+    }
+}
+
+test "host lock conflicts only with the same private state root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new_in("/tmp", "shh-lock")?
+        defer home.close_quiet()
+        let first = "${home.path()}/one"
+        let guard = lifetime_lock(first)?
+        defer std.os.close_quiet(move guard)
+        match move (try lifetime_lock(first)) {
+            .Err(e) => assert e.code == std.os.EAGAIN,
+            .Ok(extra) => { std.os.close_quiet(move extra); assert false }
         }
+        let other = lifetime_lock("${home.path()}/two")?
+        std.os.close_quiet(move other)
     }
 }

@@ -1,0 +1,50 @@
+namespace remote
+
+pub extern service Mask {
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+priv fn private_dir(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let uid = std.os.current_euid() ?? 0
+    if uid == 0 || !path.starts_with("/") || path.len() < 2 { fail std.os.Errno { code: std.os.EINVAL } }
+    let current: str = ""
+    let tail = path[1..].clone()
+    for part in tail.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail std.os.Errno { code: std.os.EINVAL } }
+        current.push("/$part")
+        if current == path {
+            std.os.mkdir(path, 0o700) catch {
+                std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } }
+            }
+        }
+        let st = std.os.lstat(current)?
+        let mode = std.sys.stat_mode(st)
+        let owner = std.sys.stat_uid(st)
+        if mode & 0xf000 != 0x4000 || (owner != 0 && owner != uid) ||
+            (mode & 0o022 != 0 && mode & 0o1000 == 0) ||
+            (current == path && (owner != uid || mode & 0o7777 != 0o700)) {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+    }
+}
+
+priv fn state_lock(path: str, wait: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = if wait { std.os.lock_file_blocking(path)? } else { std.os.lock_file(path)? }
+    errdefer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) ||
+        std.os.Libc.fcntl(fd.borrow().raw_fd(), 1, 0)? & std.os.FD_CLOEXEC == 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    move fd
+}
+
+priv fn lifetime_lock(root: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    private_dir(root)?
+    state_lock("$root/shhd.lock", false)?
+}
+
+priv fn registry_lock(root: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    state_lock("$root/registry.lock", true)?
+}

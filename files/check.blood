@@ -153,7 +153,8 @@ priv fn observed(root: std.os.DirFd, item: Selection) -> Proof needs { std.os.Li
         std.os.Errno { code } => Proof { code: if code == std.os.EPERM || code == std.os.EACCES { CHECK_DENIED } else { CHECK_UNKNOWN } },
         Error.Denied => Proof { code: CHECK_DENIED },
         Error.Changed => Proof { code: CHECK_CHANGED },
-        Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Unsafe | Error.Busy | Error.Hash => Proof { code: CHECK_UNKNOWN },
+        Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Unsafe
+        | Error.Busy | Error.InUse | Error.Version | Error.Hash => Proof { code: CHECK_UNKNOWN },
     }
 }
 
@@ -168,7 +169,8 @@ priv fn final_code(root: std.os.DirFd, item: Selection, proof: Proof) -> u8 need
         },
         Error.Denied => return CHECK_DENIED,
         Error.Changed | Error.Unsafe => return CHECK_CHANGED,
-        Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Busy | Error.Hash => return CHECK_UNKNOWN,
+        Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch
+        | Error.Busy | Error.InUse | Error.Version | Error.Hash => return CHECK_UNKNOWN,
     }
     CHECK_OK
 }
@@ -243,7 +245,7 @@ priv fn exchange_check(p: Plan, mut s: link.Stream) -> Verification
     let name = bytes(path[start..end])
     leaf(name)?
     let params = std.bytes.Bytes.new()
-    params.push_byte(1)
+    params.push_byte(FILE_VERSION)
     params.push_byte(if upload { CHECK_UPLOAD } else { CHECK_DOWNLOAD })
     params.push_bytes(p.remote)
     s.open("file", params) catch { std.sys.IoError { .. } => return .Unreachable }

@@ -1,0 +1,239 @@
+namespace files
+
+priv layer Control(requests: std.sync.Channel<CancelRequest>, replies: std.sync.Channel<CancelResult>): Handover {
+    fn cancel_if_silent(request: CancelRequest) -> CancelResult {
+        if requests.send(request) is .Err(_) { return .Unconfirmed }
+        replies.recv() ?? .Unconfirmed
+    }
+}
+
+priv fn fixture_path() -> str needs { Native } fails { std.os.Errno } {
+    let nonce = buffer(16)
+    assert Native.challenge(mut nonce.slice_mut(0, 16), 0)? == 16
+    ".shh-test-${std.enc.hex_str(nonce)}"
+}
+
+priv fn serve_test(queue: std.sync.Channel<link.Stream>, w: Writers, id: u64) -> bool
+    needs { std.sys.Net, std.os.Libc, Native, Handover, Grant }
+    fails { std.sys.IoError, std.sync.ChannelClosed, std.os.Errno, Error }
+{
+    let s = queue.recv()?
+    defer s.close()
+    let request = s.request(link.Principal { device: "first", generation: 1, rights: ["file.write"] })?
+    serve_guarded(mut s, request, .None, w, attempt(id))?
+    true
+}
+
+priv fn connect_test(queue: std.sync.Channel<link.Stream>, name: str) -> link.Stream
+    needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, Error }
+{
+    let (client, host) = link.pair()?
+    errdefer client.close()
+    match move queue.try_send(move host) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); fail Error.Busy }
+    }
+    let p = parse("source", "box:$name")?
+    client.open("file", params(p))?
+    move client
+}
+
+priv fn header_test(mut client: link.Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if !(client.reply()? is .Accept) { fail Error.Denied }
+    let head = std.bytes.Bytes.new()
+    head.push_byte(REGULAR)
+    head.push_u16_le(6)
+    head.push_u64_le(1)
+    head.push_u32_le(0o600)
+    head.resize(39, 0)
+    head.push_bytes(b"source")
+    head.resize(109, 0)
+    client.send(head)?
+}
+
+priv fn start_test(move old: link.Stream, mut next: link.Stream, w: Writers, requests: std.sync.Channel<CancelRequest>)
+    needs { std.sys.Net } fails { std.sys.IoError, std.sync.ChannelClosed }
+{
+    defer old.close()
+    let sent: Option<()> = try header_test(mut next)
+    assert sent.is_some()
+    assert (byte(mut next) ?? 0) == WAITING
+    let nonce = take(mut next, 16) ?? std.bytes.Bytes.new()
+    assert nonce.len() == 16
+    next.send(nonce)?
+    let request = requests.recv()?
+    assert fence(w, request)
+    assert !committing(w, request.old)
+}
+
+priv fn finish_test(move next: link.Stream, dir: std.os.DirFd, part: [u8], target: str,
+    before: std.sys.CStat, replies: std.sync.Channel<CancelResult>)
+    needs { std.sys.Net, std.os.Libc, Native } fails { std.os.Errno, std.sys.IoError, Error }
+{
+    defer next.close()
+    verify(dir, target, before)?
+    {
+        let partial = dir.open_at_bytes(part, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move partial)
+        lock(partial.borrow().raw_fd())?
+    }
+    let _ = replies.send(CancelResult.Stopped)
+    assert byte(mut next)? == READY
+    next.send(digest(b"x")?)?
+    assert byte(mut next)? == 1
+    next.send(b"x")?
+    assert byte(mut next)? == DONE
+    next.send([COMMIT])?
+    next.finish()?
+    assert byte(mut next)? == DONE
+    expect_end(mut next)?
+}
+
+test "upload handover waits for old descriptor close and publishes only the new data" {
+    let requests = std.sync.Channel.new<CancelRequest>(1)
+    let replies = std.sync.Channel.new<CancelResult>(1)
+    let queue = std.sync.Channel.new<link.Stream>(2)
+    defer requests.release()
+    defer replies.release()
+    let w = Writers.new()
+    defer w.close()
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks,
+        Fixture, Control(requests, replies) } {
+        defer queue.close_drain { move extra => extra.close() }
+        let target = fixture_path()?
+        let dir = std.os.DirFd.open_dir_nofollow(".")?
+        defer dir.close_quiet()
+        let part = stage_name(target)?
+        let prior = dir.open_at_bytes(target, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        defer { dir.unlink_at_bytes(part, 0) ?? (); dir.unlink_at_bytes(target, 0) ?? () }
+        defer std.os.close_quiet(move prior)
+        let before = info(dir, target)?
+        let old = connect_test(queue, target)?
+        let next = connect_test(queue, target) catch { _ => { old.close(); assert false; return } }
+        scope {
+            let first = fork { let ok: Option<bool> = try serve_test(queue, w, 1); ok.is_some() }
+            let header_sent: Option<()> = try header_test(mut old)
+            assert header_sent.is_some() && (byte(mut old) ?? 0) == READY
+            let second = fork { let ok: Option<bool> = try serve_test(queue, w, 2); ok.is_some() }
+            let started: Option<()> = try start_test(move old, mut next, w, requests)
+            assert started.is_some()
+            assert !first.join_ok()
+            let finished: Option<()> = try finish_test(move next, dir, part, target, before, replies)
+            assert finished.is_some()
+            assert second.join_ok()
+        }
+        let after = info(dir, target)?
+        let final = open_regular(dir, target, after)?
+        defer std.os.close_quiet(move final)
+        assert std.bytes.eq(read_block(final, 0, 1)?, b"x")
+        assert existing(dir, part)? is .None
+    }
+}
+
+priv fn blocked_disk(name: str, w: Writers) -> bool needs { std.os.Libc } {
+    let fd = std.os.open_bytes(name, std.os.O_RDONLY, 0) ?? return false
+    defer std.os.close_quiet(move fd)
+    let _ = std.os.Libc.flock(fd.borrow().raw_fd(), 2) ?? return false
+    !committing(w, attempt(1))
+}
+
+test "fencing does not wait for an old worker blocked on filesystem IO" {
+    let w = Writers.new()
+    defer w.close()
+    let b = std.sync.Barrier.new(2)
+    provide { Native, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.os.DirFd.open_dir_nofollow(".")?
+        defer dir.close_quiet()
+        let name = fixture_path()?
+        let file = dir.open_at_bytes(name, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        defer { std.os.close_quiet(move file); dir.unlink_at_bytes(name, 0) ?? () }
+        lock(file.borrow().raw_fd())?
+        setup_copy(w)
+        let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+        scope {
+            let task = fork {
+                let _ = b.wait()
+                blocked_disk(name, w)
+            }
+            let _ = b.wait()
+            let idle = std.os.poll_batch(-1, 0)
+            let _ = std.os.Libc.poll(mut idle, std.ffi.CNfds.from_u64(0), 30) ?? -1
+            let start = std.sync.wait_clock_ns()
+            assert fence(w, r)
+            let elapsed = std.sync.wait_clock_ns() - start
+            assert (std.os.Libc.flock(file.borrow().raw_fd(), 8) ?? -1) == 0
+            assert task.join_ok() && elapsed < 100_000_000
+        }
+        release(w, attempt(1))
+        abandon(w, r)
+    }
+}
+
+priv fn hold_challenge(queue: std.sync.Channel<link.Stream>, w: Writers, r: CancelRequest) -> bool
+    needs { std.sys.Net, std.os.Libc, Native, Handover, Grant }
+    fails { std.sync.ChannelClosed, std.sys.IoError, std.os.Errno, Error }
+{
+    let s = queue.recv()?
+    defer s.close()
+    confirm_claim(mut s, w, r)? is .Unconfirmed
+}
+
+test "a repeated challenge answer cannot authorize a second cancellation request" {
+    let requests = std.sync.Channel.new<CancelRequest>(2)
+    let replies = std.sync.Channel.new<CancelResult>(2)
+    defer requests.release()
+    defer replies.release()
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks,
+        Fixture, Control(requests, replies) } {
+        let queue = std.sync.Channel.new<link.Stream>(1)
+        defer queue.close_drain { move extra => extra.close() }
+        let (client, host) = link.pair()?
+        defer client.close()
+        match move queue.try_send(move host) {
+            .Ok(_) => (),
+            .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); assert false; return }
+        }
+        let _ = replies.send(CancelResult.Active)
+        let _ = replies.send(CancelResult.Stopped)
+        scope {
+            let worker = fork { hold_challenge(queue, w, r) ?? false }
+            assert (byte(mut client) ?? 0) == WAITING
+            let first = take(mut client, 16) ?? std.bytes.Bytes.new()
+            assert first.len() == 16
+            client.send(first) ?? ()
+            assert (byte(mut client) ?? 0) == WAITING
+            let second = take(mut client, 16) ?? std.bytes.Bytes.new()
+            assert second.len() == 16 && !std.bytes.eq(first, second)
+            client.send(first) ?? ()
+            assert worker.join_ok()
+        }
+        assert requests.try_recv() is .Ok
+        assert requests.try_recv() is .Err
+    }
+    abandon(w, r)
+    assert committing(w, attempt(1))
+    release(w, attempt(1))
+}
+
+test "a lost claimant with a silent open stream times out without touching the old writer" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(r) = reserve(w, attempt(2), claim()) else { assert false; return }
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture, NoHandover } {
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        let start = std.sync.wait_clock_ns()
+        assert confirm_claim(mut host, w, r)? is .Unconfirmed
+        let elapsed = std.sync.wait_clock_ns() - start
+        assert elapsed >= CLAIM_NS && elapsed < CLAIM_NS + 1_000_000_000
+    }
+    abandon(w, r)
+    assert committing(w, attempt(1))
+    release(w, attempt(1))
+}

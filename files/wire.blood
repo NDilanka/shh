@@ -9,6 +9,8 @@ pub enum Error {
     Mismatch,
     Unsafe,
     Busy,
+    InUse,
+    Version,
     Hash,
     Denied,
 }
@@ -29,6 +31,7 @@ pub shareable extern service Native {
     fn mark(fd: i32, key: std.ffi.CStr, data: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr"
     fn clear(fd: i32, key: std.ffi.CStr) -> i32 fails { std.os.Errno } = "fremovexattr"
     fn owner() -> u32 = "geteuid"
+    priv fn challenge(mut data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "getrandom"
 }
 
 priv const BLOCK: u64 = 262144
@@ -42,6 +45,10 @@ priv const BATCH: u8 = 4
 priv const COMMIT: u8 = 5
 priv const DONE: u8 = 6
 priv const CHANGED: u8 = 7
+priv const FILE_VERSION: u8 = 2
+priv const READY: u8 = 8
+priv const WAITING: u8 = 9
+priv const IN_USE: u8 = 10
 
 priv fn buffer(n: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()

@@ -1,0 +1,180 @@
+namespace remote
+
+priv enum Feature {
+    Sessions(bool)
+    Terminal(term.Client)
+    File(files.Plan)
+    Ports(forward.Ports)
+}
+
+priv fn Feature.close(move f: Feature) needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix } {
+    match move f {
+        .Terminal(t) => t.close(),
+        .Ports(p) => p.close(),
+        .Sessions(_) | .File(_) => (),
+    }
+}
+
+priv fn Feature.opener(f: Feature) -> (str, Vec<u8>) needs { term.Sys } {
+    match f {
+        .Sessions(_) => ("attach", std.bytes.of_str("list-v1")),
+        .Terminal(t) => t.opener(),
+        .File(p) => ("file", files.params(p)),
+        .Ports(p) => p.opener(),
+    }
+}
+
+priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuation
+    needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    stream.finish()?
+    let data = std.bytes.Bytes.new()
+    while stream.read(mut data, 4096)? != 0 {
+        if data.len() > 65536 { return .Unknown }
+    }
+    let text = data.to_str() ?? return .Unknown
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        for ch in line.chars() { if ch < 32 || ch > 126 { return .Unknown } }
+        if detached {
+            if line.contains("  detached  ") || line.ends_with("  state unknown") { std.sys.Stdio.eprintln(line) }
+        } else { std.sys.Stdio.write_out("$line\n")? }
+    }
+    .Done { status: 0 }
+}
+
+priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuation
+    needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+    let active = std.mem.replace(mut f, .Sessions(false))
+    match move active {
+        .Sessions(detached) => {
+            let old = std.mem.replace(mut f, .Sessions(detached))
+            old.close()
+            show_sessions(mut stream, detached) ?? .Unknown
+        },
+        .Terminal(t) => {
+            let result = term.run(mut t, mut stream)
+            let old = std.mem.replace(mut f, .Terminal(move t))
+            old.close()
+            move result
+        },
+        .File(p) => {
+            let result: link.Continuation = files.run(mut p, mut stream) catch {
+                files.Error.Changed => {
+                    std.sys.Stdio.eprintln("shh: source or destination changed. Check both files.")
+                    .Unknown
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("shh: copy interrupted. Check paths, permissions and available space.")
+                    .Unknown
+                },
+            }
+            let old = std.mem.replace(mut f, .File(move p))
+            old.close()
+            move result
+        },
+        .Ports(p) => {
+            let result = forward.run_ports(mut p, mut stream, -1) { _port => () }
+            let old = std.mem.replace(mut f, .Ports(move p))
+            old.close()
+            move result
+        },
+    }
+}
+
+priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, local: std.sys.SocketAddr,
+    ready: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
+    fails { std.sys.IoError, quic.Error, handshake.Error } {
+    errdefer { let _ = ready.try_send(false) }
+    let session = handshake.dial(login, local)?
+    defer session.close(0, "done")
+    let id = session.open_bidi_stream()?
+    let io = inbox.recv() catch { _ => fail handshake.Error.Unknown }
+    let _ = ready.send(true)
+    drive(move io, mut session, id)?
+}
+
+priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>)
+    -> link.Continuation needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
+        std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc }
+    fails { std.sys.IoError } {
+    let ready = std.sync.Channel.new<bool>(1)
+    defer ready.release()
+    let inbox = std.sync.Channel.new<link.Stream>(1)
+    defer inbox.close_drain { move extra => extra.close() }
+    let (stream, io) = link.pair()?
+    errdefer stream.close()
+    io.set_nonblocking(true) catch { e => { io.close(); fail e } }
+    match move inbox.try_send(move io) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            extra.close()
+            fail std.sys.io(.Invalid, "stream busy")
+        }
+    }
+    scope {
+        let wire = fork {
+            let result: Option<()> = try connect(inbox, login, local, ready)
+            result.is_some()
+        }
+        let answer: link.Continuation = if !(ready.recv() ?? false) {
+            .Unknown
+        } else if (try stream.open(kind, params)).is_ok() && (try stream.reply()) is .Ok(.Accept) {
+            f.run(mut stream)
+        } else { .Unknown }
+        stream.close()
+        let delivered = wire.join_ok()
+        if !delivered && answer is .Done { .. } && f is .File(_) { return .Unknown }
+        move answer
+    }
+}
+
+priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr) -> u8
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
+        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+    defer f.close()
+    let (kind, params) = f.opener()
+    loop {
+        let result = attempt(mut f, login, local, kind, params) ?? .Unknown
+        match move result {
+            .Done { status } => return status,
+            .Unknown => {
+                if f is .File(_) { return error("Copy not confirmed. The destination may already be complete.") }
+                if f is .Ports(_) { return error("forwarding stopped. Check the connection and permissions.") }
+                if f is .Sessions(true) { return 255 }
+                return error("session not confirmed. Check access and shh list before starting new work.")
+            }
+            .Resume { kind: next, params: more } => {
+                if !(f is .Terminal(_) && next == "attach") && !(f is .Ports(_) && next == kind) { return 255 }
+                kind = move next
+                params = move more
+            }
+        }
+    }
+}
+
+priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr) -> u8
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
+        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+    let f: Feature = match cmd.action {
+        .List => .Sessions(false),
+        .Terminal | .Attach(_) => {
+            let _ = session(.Sessions(true), login, local)
+            let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
+            let mode: term.Mode = if id.is_empty() { .Create } else { .Attach }
+            let client = term.Client.start(mode, id) ?? return error("cannot open a terminal. Use an interactive console.")
+            .Terminal(move client)
+        }
+        .Copy { source, destination } => {
+            let plan = files.parse(source, destination) ?? return error("invalid copy paths. Use NAME:relative-path at one end.")
+            if plan.alias != cmd.host { return error("ambiguous copy target. Nothing sent.") }
+            .File(move plan)
+        }
+        .Forward(value) => {
+            let route = forward.route("-L", value) ?? return error("invalid route. Use PORT:127.0.0.1:PORT.")
+            let ports = forward.Ports.start(route) ?? return error("cannot bind listener. Check the local port.")
+            .Ports(move ports)
+        }
+        _ => return 255,
+    }
+    session(move f, login, local)
+}

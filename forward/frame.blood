@@ -40,6 +40,7 @@ pub struct Frame {
     priv offset: u64 = 0
     priv size: u64 = 0
     priv ready: bool = false
+    priv finished: bool = false
 }
 
 pub fn Frame.new() -> Frame { Frame { bytes: Vec.filled<u8>(BLOCK + HEADER, 0), data: std.bytes.Bytes.new() } }
@@ -80,7 +81,7 @@ pub fn Frame.send(mut f: Frame, mut stream: link.Stream) needs { std.sys.Net } f
         stream.flush() catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .WouldBlock { return }
-                fail .Io
+                fail .Unknown
             }
         }
         return
@@ -88,10 +89,10 @@ pub fn Frame.send(mut f: Frame, mut stream: link.Stream) needs { std.sys.Net } f
     let n = stream.write(f.bytes.view_of()[f.offset..f.size]) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .WouldBlock { return }
-            fail .Io
+            fail .Unknown
         }
     }
-    if n == 0 { fail .Io }
+    if n == 0 { fail .Unknown }
     f.offset += n
     if f.offset == f.size { f.clear() }
 }
@@ -102,10 +103,14 @@ pub fn Frame.receive(mut f: Frame, mut stream: link.Stream) -> bool needs { std.
         let n = stream.read(mut f.data, end - f.offset) catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .WouldBlock { return false }
-                fail .Io
+                fail .Unknown
             }
         }
-        if n == 0 { fail .Unknown }
+        if n == 0 {
+            if f.offset != 0 { fail .Protocol }
+            f.finished = true
+            return false
+        }
         f.offset += n
         if f.offset < end { return false }
         if f.size == 0 {
@@ -116,6 +121,28 @@ pub fn Frame.receive(mut f: Frame, mut stream: link.Stream) -> bool needs { std.
         f.offset = HEADER
         f.ready = true
         return true
+    }
+}
+
+// Listener cancellation discards in-flight application packets, but only
+// a complete frame boundary and both FINs establish clean stream shutdown.
+priv fn end_stream(mut stream: link.Stream, mut incoming: Frame) needs { Posix, std.sys.Net }
+    fails { Error, std.sys.IoError } {
+    let finished = false
+    if incoming.pending() { incoming.clear() }
+    while !finished || !incoming.finished {
+        let events = [watch(stream.borrow().raw_fd(), !incoming.finished, !finished)]
+        wait(mut events, 3000)?
+        if events[0].ready == 0 { fail .Unknown }
+        if !finished && events[0].writable() {
+            finished = try { stream.finish()?; true } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => false,
+                _ => ?
+            }
+        }
+        if !incoming.finished && events[0].readable() && incoming.receive(mut stream)? {
+            incoming.clear()
+        }
     }
 }
 

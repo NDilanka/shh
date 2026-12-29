@@ -67,6 +67,8 @@ on the same file atomic or give a worker ownership of another worker's handles.
   comparison owns its own EVP digest context and frees it on scope exit.
   The process
   must not reconfigure or tear down OpenSSL while jobs are live.
+- Linux `getrandom` fills a caller-owned challenge buffer without a shared
+  generator in file code. A short fill cannot authorize a handover.
 - `readlinkat`, `symlinkat`, `utimensat` and the descriptor extended-attribute
   operations borrow caller-owned paths, buffers and descriptors for the
   duration of a call. They retain no pointers. Linux errno is thread-local.

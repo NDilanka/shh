@@ -7,12 +7,41 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/pidfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+
+int32_t shh_term_adopt(void) {
+    return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+}
+
+// Only the dedicated worker calls this, after the PTY package has reaped
+// its own child. Include Linux clone children using non-SIGCHLD termination.
+int32_t shh_term_reap(void) {
+    int status;
+    pid_t pid;
+    do { pid = waitpid(-1, &status, WNOHANG | __WALL); } while (pid < 0 && errno == EINTR);
+    if (pid > 0) return 2;
+    if (pid == 0) return 1;
+    return errno == ECHILD ? 0 : -1;
+}
+
+int32_t shh_term_stop_child(int32_t pid) {
+    int fd = pidfd_open(pid, 0);
+    if (fd < 0) return -1;
+    siginfo_t info = {0};
+    // Never signal a bare PID from a /proc snapshot. Verify the pinned
+    // process is still a child of this worker before sending the signal.
+    int rc = waitid(P_PIDFD, fd, &info, WNOHANG | WEXITED | WNOWAIT | __WALL);
+    if (rc == 0 && !info.si_pid) rc = pidfd_send_signal(fd, SIGKILL, NULL, 0);
+    close(fd);
+    return rc;
+}
 
 int32_t shh_term_account(uint8_t *buf, uint64_t len, int32_t field) {
     char tmp[16384];
@@ -82,6 +111,7 @@ int32_t shh_term_nonblock(int32_t fd) {
 }
 
 int32_t shh_term_close(int32_t fd) { return close(fd); }
+int32_t shh_term_end(int32_t fd) { return shutdown(fd, SHUT_WR); }
 
 static int result(ssize_t n) {
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return -2;

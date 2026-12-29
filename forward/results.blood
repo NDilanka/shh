@@ -1,7 +1,7 @@
 namespace forward
 
 @derive(Copy, Eq)
-pub enum Outcome { Exit(u8), Signal(u8), Refused, NotStarted, Running, Unknown }
+pub enum Outcome { Exit(u8), Signal(u8), Busy, Refused, NotStarted, Running, Unknown }
 
 pub fn valid_id(id: str) -> bool {
     if id.len() != 32 { return false }
@@ -17,6 +17,7 @@ pub fn result_json(id: str, outcome: Outcome) -> str {
     let item = match outcome {
         .Exit(code) => "\"exit\",\"code\":$code",
         .Signal(number) => "\"signal\",\"signal\":$number",
+        .Busy => "\"busy\"",
         .Refused => "\"refused\"",
         .NotStarted => "\"not_started\"",
         .Running => "\"running\"",
@@ -52,7 +53,8 @@ priv fn encode(outcome: Outcome) -> Vec<u8> {
         .Signal(number) => [2, number],
         .NotStarted => [3, 0],
         .Running => [4, 0],
-        .Unknown => [5, 0],
+        // Capacity is only authoritative in a refusal before acceptance.
+        .Unknown | .Busy => [5, 0],
         .Refused => [6, 0],
     }
 }
@@ -76,7 +78,21 @@ priv fn record_result(fd: i32, outcome: Outcome) needs { Posix } fails { Error }
     let _ = Posix.lock(fd, 8) catch { std.os.Errno { .. } => fail .Io }
 }
 
-priv fn read_record(fd: i32, command: [u8]) -> Outcome needs { Posix } fails { Error } {
+priv const DEFAULT_CLAIMS: i32 = 4096
+
+priv fn fingerprint(name: [u8], command: [u8]) -> Vec<u8> needs { Posix } fails { Error } {
+    if command.is_empty() { return [] }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(name.len().to_u16())
+    b.push_bytes(name)
+    b.push_u16_be(command.len().to_u16())
+    b.push_bytes(command)
+    let digest = Vec.filled<u8>(32, 0)
+    if !Posix.digest(b.view_of(), mut digest.items.slice_mut(0, 32)) { fail .Io }
+    digest
+}
+
+priv fn read_record(fd: i32, digest: [u8]) -> Outcome needs { Posix } fails { Error } {
     // The writer holds LOCK_EX until fsync of the result. A dead worker
     // cannot leave behind a spurious Running result after an unclean shutdown.
     let live = Posix.lock(fd, 5) catch {
@@ -85,10 +101,10 @@ priv fn read_record(fd: i32, command: [u8]) -> Outcome needs { Posix } fails { E
             -1
         }
     }
-    let data = Vec.filled<u8>(65006, 0)
+    let data = Vec.filled<u8>(36, 0)
     let end: u64 = 0
     while end < data.len() {
-        let n = Posix.read(fd, mut data.items.slice_mut(end, 65006)) catch {
+        let n = Posix.read(fd, mut data.items.slice_mut(end, 36)) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 fail .Io
@@ -97,22 +113,21 @@ priv fn read_record(fd: i32, command: [u8]) -> Outcome needs { Posix } fails { E
         if n == 0 { break }
         end += n.to_u64()
     }
-    if end < 3 || data[0] != 1 { return .Unknown }
-    let limit = 3 + std.bytes.load_u16_be(data.view_of(), 1).to_u64()
-    if end < limit || !valid(data.view_of()[3..limit]) { return .Unknown }
-    if !command.is_empty() && !command.eq(data.view_of()[3..limit]) { return .Refused }
+    if end < 33 || data[0] != 2 { return .Unknown }
+    if !digest.is_empty() && !digest.eq(data.view_of()[1..33]) { return .Refused }
     if live == -1 { return .Running }
-    decode(data.view_of()[limit..end])
+    decode(data.view_of()[33..end])
 }
 
 priv linear struct Record { priv fd: i32 }
-priv enum Claim { Owned(Record), Previous(Outcome) }
+priv enum Claim { Owned(Record), Previous(Outcome), Full }
 
-priv fn claim(store: str, principal: link.Principal, id: str, command: [u8]) -> Claim
+priv fn claim(store: str, principal: link.Principal, id: str, command: [u8], limit: i32) -> Claim
     needs { Posix } fails { Error } {
     if !store.starts_with("/") || store.contains("\0") || !simple_name(principal.device)
         || principal.generation == 0 || !valid_id(id) || !principal.has("exec") { fail .Refused }
     let name = std.bytes.of_str("${principal.device}.${principal.generation}.$id\0")
+    let digest = fingerprint(name, command)?
     let dir = Posix.store(std.bytes.of_str("$store\0"))
     if dir < 0 { fail .Io }
     defer close_fd(mut dir)
@@ -122,18 +137,21 @@ priv fn claim(store: str, principal: link.Principal, id: str, command: [u8]) -> 
     let prior = Posix.record(dir, name, false)
     if prior >= 0 {
         defer close_fd(mut prior)
-        return .Previous(read_record(prior, command)?)
+        return .Previous(read_record(prior, digest)?)
     }
     if prior != -2 { fail .Io }
     if command.is_empty() { return .Previous(.Unknown) }
+    if limit <= 0 || limit > 65536 { return .Full }
+    let count = Posix.count(dir, limit)
+    if count < 0 { fail .Io }
+    if count >= limit { return .Full }
     let fd = Posix.record(dir, name, true)
     if fd < 0 { fail .Io }
     errdefer close_fd(mut fd)
     let _ = Posix.lock(fd, 2) catch { std.os.Errno { .. } => fail .Io }
     let data = std.bytes.Bytes.new()
-    data.push_byte(1)
-    data.push_u16_be(command.len().to_u16())
-    data.push_bytes(command)
+    data.push_byte(2)
+    data.push_bytes(digest)
     put(fd, data.view_of())?
     if Posix.sync(fd) != 0 || Posix.sync(dir) != 0 { fail .Io }
     .Owned(Record { fd })

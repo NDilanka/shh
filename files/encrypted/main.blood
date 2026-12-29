@@ -151,6 +151,10 @@ priv fn execute(args: Vec<str>, source: [u8], target: [u8], mode: str, partial: 
             }
         }
         let code = initiate(mut stream, args, copy, source, target) catch {
+            files.Error.InUse => {
+                std.sys.Stdio.eprintln("client: ${files.message(.InUse)}")
+                255
+            },
             files.Error.Changed => {
                 std.sys.Stdio.eprintln("client: source or destination changed")
                 255
