@@ -1,0 +1,9 @@
+namespace remote.windows
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, forward.Posix, handshake.OpenSSL, quic.Native,
+        std.tasks.PoolTasks, remote.WindowsResult, winstore.Native, winstore.WindowsStore,
+        winstream.WinSock, winstream.Local } {
+        remote.client(std.os.args())
+    }
+}
