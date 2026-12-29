@@ -1,0 +1,13 @@
+namespace quic
+
+pub fn Connection.channel(c: Connection, leaf: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let binding = std.bytes.Bytes.zeroed(32)
+    if c.negotiated_alpn() != .Some("shh/1") || Native.shh_channel(c.ptr, leaf, mut binding.slice_mut(0, 32)) != 1 {
+        fail Error.TlsError { detail: "SHH channel verification failed" }
+    }
+    move binding
+}
+
+pub fn Client.channel(c: Client, leaf: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    c.conn.channel(leaf)?
+}

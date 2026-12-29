@@ -1,0 +1,77 @@
+namespace shh
+
+pub shareable extern service OpenSSL {
+    priv fn secret(mut out: [u8]) -> i32 = "shh_secret"
+    priv fn public_key(seed: [u8], mut out: [u8]) -> i32 = "shh_public"
+    priv fn digest(data: [u8], mut out: [u8]) -> i32 = "shh_digest"
+    priv fn sign(seed: [u8], data: [u8], mut out: [u8]) -> i32 = "shh_sign"
+    priv fn verify(key: [u8], data: [u8], signature: [u8]) -> i32 = "shh_verify"
+    priv fn leaf(seed: [u8], mut out: [u8]) -> i32 = "shh_leaf"
+    priv fn pem(secret: u32, data: [u8], mut out: [u8]) -> i32 = "shh_pem"
+}
+
+@derive(Copy, Show)
+pub enum Error {
+    Identity
+    Protocol
+    Refused
+    Unknown
+}
+
+priv fn random_key() -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(32)
+    if OpenSSL.secret(mut b.slice_mut(0, 32)) != 1 { fail .Identity }
+    move b
+}
+
+priv fn public_key(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(32)
+    if OpenSSL.public_key(seed, mut b.slice_mut(0, 32)) != 1 { fail .Identity }
+    move b
+}
+
+priv fn digest(data: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(32)
+    if OpenSSL.digest(data, mut b.slice_mut(0, 32)) != 1 { fail .Identity }
+    move b
+}
+
+priv fn leaf(seed: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(2048)
+    let n = OpenSSL.leaf(seed, mut b.slice_mut(0, 2048))
+    if n <= 0 { fail .Identity }
+    b.truncate(n.to_u64())
+    move b
+}
+
+priv fn pem(secret: bool, data: [u8]) -> std.bytes.Bytes needs { OpenSSL } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(12288)
+    let n = OpenSSL.pem(if secret { 1 } else { 0 }, data, mut b.slice_mut(0, 12288))
+    if n <= 0 { fail .Identity }
+    b.truncate(n.to_u64())
+    move b
+}
+
+priv fn transcript(pair: bool, der: [u8], key: [u8], binding: [u8]) -> std.bytes.Bytes
+    needs { OpenSSL } fails { Error } {
+    if key.len() != 32 || binding.len() != 32 { fail .Identity }
+    let b = std.bytes.Bytes.new()
+    b.push_str(if pair { "shh/1 pair" } else { "shh/1 control" })
+    b.push_bytes(digest(der)?)
+    b.push_bytes(key)
+    b.push_bytes(binding)
+    move b
+}
+
+priv fn prove(pair: bool, der: [u8], seed: [u8], binding: [u8]) -> std.bytes.Bytes
+    needs { OpenSSL } fails { Error } {
+    let data = transcript(pair, der, public_key(seed)?, binding)?
+    let signature = std.bytes.Bytes.zeroed(64)
+    if OpenSSL.sign(seed, data, mut signature.slice_mut(0, 64)) != 1 { fail .Identity }
+    move signature
+}
+
+priv fn verified(pair: bool, der: [u8], key: [u8], binding: [u8], signature: [u8]) -> bool
+    needs { OpenSSL } fails { Error } {
+    OpenSSL.verify(key, transcript(pair, der, key, binding)?, signature) == 1
+}

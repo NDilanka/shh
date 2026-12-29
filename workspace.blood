@@ -3,5 +3,7 @@ Workspace {
         "app",
         "link",
         "term",
+        "link/quic",
+        "cli",
     ]
 }
