@@ -77,6 +77,21 @@ class Probe(unittest.TestCase):
         self.stage.write_bytes(b"new")
         self.call("get", 53)
 
+    def test_partial_directory_publish(self):
+        private = self.root / "nested"
+        private.mkdir()
+        self.call("set")
+        with self.held("hold") as owner:
+            owner.kill()
+            owner.wait(timeout=5)
+        self.stage.rename(private / "target")
+        self.assertTrue((private / "TARGET").samefile(private / "target"))
+        with self.reader(7) as reader:
+            self.call("finish-partial")
+            self.assertEqual(reader.read(), b"old")
+            self.assertEqual(self.target.read_bytes(), b"prefixdone")
+        self.assertFalse((private / "target").exists())
+
     def test_stock_relative_rename_unavailable(self):
         self.call("stock-rename", 40)
         self.assertEqual(self.target.read_bytes(), b"old")

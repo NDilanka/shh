@@ -39,7 +39,7 @@ priv fn exercise(action: str, root: str) -> u8 needs { std.os.Libc, std.sys.Stdi
     if !safe_handle(parent.borrow()) { return 20 }
     let read = std.os.O_RDONLY | std.os.o_nofollow()
     let write = std.os.O_RDWR | std.os.o_nofollow()
-    if action == "nested" || action == "pin" {
+    if action == "nested" || action == "pin" || action == "finish-partial" {
         let root_pin = pin_parent(parent.borrow(), root)
         if root_pin == std.u64.MAX { return 21 }
         defer { let _ = Native.close(root_pin) }
@@ -50,6 +50,23 @@ priv fn exercise(action: str, root: str) -> u8 needs { std.os.Libc, std.sys.Stdi
         if handle == std.u64.MAX { return 21 }
         defer { let _ = Native.close(handle) }
         if action == "pin" { pause()? }
+        if action == "finish-partial" {
+            let stage = dir.open_at_bytes(b"target", write, 0)?
+            defer std.os.close_quiet(move stage)
+            if !safe_handle(stage.borrow()) || std.sys.stat_nlink(stage.fstat()?) != 1 { return 20 }
+            std.os.flock(stage, .ExclusiveNonBlocking) catch {
+                std.os.Errno { code } => return if code == std.os.EAGAIN { 31 } else { 32 },
+            }
+            if marker(stage, "get") != 0 { return 33 }
+            if stage.pwrite(b"done", 6)? != 4 { return 34 }
+            if marker(stage, "clear") != 0 { return 35 }
+            std.os.sync(stage)?
+            if !same(stage.fstat()?, dir.fstatat_bytes(b"target", std.os.AT_SYMLINK_NOFOLLOW)?) { return 24 }
+            let result = publish(parent, stage, true)
+            if result != 0 { return result }
+            parent.sync()?
+            return if marker(stage, "get") == 53 { 0 } else { 36 }
+        }
         let created = dir.open_at_bytes(b"payload.bin", write | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
         defer std.os.close_quiet(move created)
         std.os.write_all(created, b"private")?
