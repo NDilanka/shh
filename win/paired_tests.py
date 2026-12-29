@@ -28,9 +28,11 @@ def receipt(request):
             os.dup2(f.fileno(), fd, inheritable=True)
         fd = os.dup(result.fileno())
         os.set_inheritable(fd, True)
-        status = os.spawnv(os.P_WAIT, str(client), [
-            "shh", "--request", request, "--result-fd", str(fd), "lab", "--", "echo", "two words",
-        ])
+        args = ["shh", "--request", request, "--result-fd", str(fd), "lab", "--", "echo", "two words"]
+        # Windows CRT spawn joins argv with spaces without adding argument quotes.
+        if windows:
+            args = [subprocess.list2cmdline([arg]) for arg in args]
+        status = os.spawnv(os.P_WAIT, str(client), args)
         os.close(fd)
         return status
 
