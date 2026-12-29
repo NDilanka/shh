@@ -40,6 +40,11 @@ priv fn hex_id(id: str, digits: u64) -> bool {
 
 priv fn copy_host(path: str) -> Option<str> {
     let i = path.find(":") ?? return .None
+    if std.os.target() is .Windows && i == 1 && path.len() > 2 {
+        let drive = path.byte(0)
+        if ((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z'))
+            && (path.byte(2) == '\\' || path.byte(2) == '/') { return .None }
+    }
     if path[..i].contains("/") { return .None }
     .Some(path[..i].clone())
 }

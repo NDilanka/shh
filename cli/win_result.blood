@@ -1,0 +1,8 @@
+namespace remote
+
+priv extern service WindowsResult {
+    @target(os: "windows")
+    fn reserve(fd: i32) -> i32 = "shh_result_reserve"
+    @target(os: "windows")
+    fn write(fd: i32, line: [u8]) -> i32 = "shh_result_write"
+}

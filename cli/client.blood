@@ -29,18 +29,23 @@ priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
 
 // Only an inherited, writable local descriptor may receive a result. Never
 // acquire a network socket first: it might reuse a closed descriptor number.
-priv fn reserve(fd: i32) -> bool needs { std.os.Libc } {
+priv fn reserve(fd: i32) -> bool needs { std.os.Libc, WindowsResult } {
+    if std.os.target() is .Windows { return WindowsResult.reserve(fd) == 1 }
     let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? return false
     if (flags & 3) != 1 && (flags & 3) != 2 { return false }
     (std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? -1) == 0
 }
 
-priv fn result(fd: i32, id: str, state: str) -> bool needs { std.os.Libc } {
+priv fn result(fd: i32, id: str, state: str) -> bool needs { std.os.Libc, WindowsResult, std.sys.Stdio } {
     let line = "{\"id\":\"$id\",\"state\":\"$state\"}\n"
+    if std.os.target() is .Windows {
+        if fd == 1 { return (try std.sys.Stdio.write_out(line)).is_ok() }
+        return WindowsResult.write(fd, line) == 1
+    }
     (std.os.Libc.write(fd, line) ?? -1) == line.len().to_i64()
 }
 
-priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Random } {
+priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.os.Libc, WindowsResult, std.sys.Process, std.sys.Random } {
     let .Some(cmd) = parse(args) else {
         return error("invalid arguments. Nothing ran. Try shh --help.")
     }
@@ -70,5 +75,5 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } { client(std.os.args()) }
+    provide { std.sys.Host, std.os.Libc, WindowsResult } { client(std.os.args()) }
 }
