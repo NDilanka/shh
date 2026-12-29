@@ -28,13 +28,17 @@ pub fn result_json(id: str, outcome: Outcome) -> str {
 priv fn put(fd: i32, data: [u8]) needs { Posix } fails { Error } {
     let at: u64 = 0
     while at < data.len() {
-        let n = Posix.write(fd, data[at..]) catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                fail .Io
+        let n = if std.os.target() is .Windows {
+            Posix.win_write(fd, data[at..])
+        } else {
+            Posix.write(fd, data[at..]) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    fail .Io
+                }
             }
         }
-        if n == 0 { fail .Io }
+        if n <= 0 { fail .Io }
         at += n.to_u64()
     }
 }
