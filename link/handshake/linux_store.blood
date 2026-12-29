@@ -1,0 +1,30 @@
+namespace handshake
+
+priv fn reserve_alias(root: str, alias: str, record: [u8]) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    check_alias(alias)?
+    if record.is_empty() || record.len() > 16384 { fail .Refused }
+    directory(root, true)?
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = std.os.open("$root/alias-$alias.cbor", flags, 0o600) catch { _ => fail Error.Refused }
+    defer std.os.close_quiet(move fd)
+    check_file(fd.fstat()?)?
+    std.os.write_all(fd, record)?
+    std.os.sync(fd)?
+    std.os.sync_dir(root)?
+}
+
+priv fn read_alias(root: str, alias: str) -> Vec<u8> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    check_alias(alias)?
+    directory(root, false)?
+    let .Some(data) = read_bytes("$root/alias-$alias.cbor", 16384)? else { fail .Refused }
+    data.into_vec()
+}
+
+pub layer LinuxStore: ClientStore needs { std.os.Libc } {
+    fn reserve(root: str, alias: str, record: [u8]) fails { Error } {
+        reserve_alias(root, alias, record) catch { std.os.Errno { .. } => fail Error.Unknown, _ => ? }
+    }
+    fn read(root: str, alias: str) -> Vec<u8> fails { Error } {
+        read_alias(root, alias) catch { _ => fail Error.Refused }
+    }
+}

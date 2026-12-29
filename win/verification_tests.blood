@@ -1,0 +1,22 @@
+namespace quic
+
+test "SHH QUIC refuses a wrong host and an unrelated trust anchor" {
+    provide { Native } {
+        let tr = TransportConfig {}
+        let server = ServerTlsCtx.new(test_server_cfg(tr, ["shh"]))?
+        defer server.close()
+        for wrong_host in [true, false] {
+            let config = test_client_cfg(tr, ["shh"])
+            if !wrong_host { config.ca_pem = .Some(bytes_from_str(TEST_REFERENCE_CERT_PEM)) }
+            let client = ClientTlsCtx.new(config)?
+            defer client.close()
+            let name = if wrong_host { "other.invalid" } else { "localhost" }
+            let now = 1_000_000_000u64
+            let result = try handshake_pair(client, server, name, tr, mut now)
+            match move result {
+                .Ok((c, s)) => { c.destroy(); s.destroy(); assert false }
+                .Err(e) => assert e is .TlsError { .. }
+            }
+        }
+    }
+}

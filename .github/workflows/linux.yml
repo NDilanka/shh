@@ -27,16 +27,14 @@ jobs:
       - name: Install Debian 13 build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates clang-19 curl git libssl-dev lld-19 perl pkg-config python3 zstd
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang-19 curl git libssl-dev lld-19 perl pkg-config python3 util-linux zstd
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Blood 0.0.26
         working-directory: ${{ runner.temp }}
         run: |
-          mkdir -m 700 blood-tools blood-db blood-cache
-          echo "BLOOD_DB=$PWD/blood-db" >> "$GITHUB_ENV"
-          echo "BLOOD_CACHE_DIR=$PWD/blood-cache" >> "$GITHUB_ENV"
+          mkdir -m 755 blood-tools
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o blood.tar.gz
           echo '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tar.gz' | sha256sum -c -
           tar -xzf blood.tar.gz -C blood-tools
@@ -56,4 +54,14 @@ jobs:
             make -j2 -f link/handshake/native.mk
           fi
       - name: Build Linux programs and run the workspace tests
-        run: bash cli/check.sh
+        run: |
+          # Enrollment refuses root, including inside the runner container.
+          work=$(mktemp -d)
+          mkdir -p "$work/src/build"
+          git archive HEAD | tar -xf - -C "$work/src"
+          cp -R link/handshake/.native "$work/src/link/handshake/"
+          cp -R link/quic/.native "$work/src/link/quic/"
+          chown -R nobody:nogroup "$work"
+          cd "$work/src"
+          setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
+            env HOME="$work" BLOOD_DB="$work/db" BLOOD_CACHE_DIR="$work/cache" bash cli/check.sh

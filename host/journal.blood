@@ -1,0 +1,72 @@
+namespace shh
+
+pub fn reserve(run: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The command can fill this filesystem. Keep room for a durable terminal record.
+    put("$run/reserve", std.text.repeat(" ", 327680))?
+}
+
+pub fn prepare(run: str, answer: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$run/phase", "prepared!${digest(answer)}")?
+}
+
+pub fn release(run: str, answer: str) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Unavailable } {
+    let id = digest(answer)
+    if std.sys.Fs.read_text("$run/phase")? != "prepared!$id" { fail Unavailable {} }
+    // A recovering host can win this one-shot gate to rule out a late delivery.
+    std.sys.Fs.create_dir_mode("$run/gate", 0o700)?
+    std.os.sync_dir(run)?
+    put("$run/phase", "issued!$id")?
+}
+
+pub fn record(run: str, state: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let phase = std.sys.Fs.read_text("$run/phase")?.split("!")
+    let reason = if state == "error" {
+        let probe = try put("$run/space-check", std.text.repeat(" ", 4096))
+        if probe is .Err(err) { io_reason(err.kind) } else { "" }
+    } else { "" }
+    if std.sys.Fs.exists("$run/reserve")? { std.sys.Fs.remove("$run/reserve")? }
+    if reason != "" { put("$run/reason", reason)? }
+    put("$run/phase", "$state!${phase[1]}")?
+    put("$run/outcome", state)?
+}
+
+pub fn plan_switch(run: str, n: u64) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let phase = std.sys.Fs.read_text("$run/phase")?.split("!")
+    let staged = std.sys.Fs.resolve("$run/output")?
+    put("$run/switch", "${phase[1]}!${n+1}!${std.enc.hex_str(staged)}")?
+}
+
+pub fn recover(run: str, dir: str, answer: str) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let phase = std.sys.Fs.read_text("$run/phase")?.split("!")
+    let id = digest(answer)
+    if phase.len() != 2 || phase[1] != id { return "unknown" }
+    if phase[0] == "prepared" {
+        let gate = try std.sys.Fs.create_dir_mode("$run/gate", 0o700)
+        if gate.is_ok() {
+            std.os.sync_dir(run)?
+            record(run, "not-started")?
+            return "unavailable"
+        }
+        return "unknown"
+    }
+    if phase[0] == "not-started" { return "unavailable" }
+    if phase[0] == "denied" { return "applied" }
+    if phase[0] == "stale" { return "stale" }
+    if phase[0] != "completed" && phase[0] != "error" { return "unknown" }
+    if std.sys.Fs.exists("$run/switch")? {
+        let plan = std.sys.Fs.read_text("$run/switch")?.split("!")
+        if plan.len() != 3 || plan[0] != id { return "unknown" }
+        let n = std.num.parse_u64(plan[1]) ?? 0
+        if n == 0 { return "unknown" }
+        if generation(dir)? >= n && std.enc.hex_str(tree_path(dir, n)?) == plan[2] {
+            std.os.sync_dir(dir)?
+            return "applied"
+        }
+    }
+    put("$run/reason", "interrupted")?
+    "held"
+}

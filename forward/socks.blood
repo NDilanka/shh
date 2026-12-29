@@ -1,0 +1,68 @@
+namespace forward
+
+pub fn Slot.abandon(mut s: Slot) needs { Posix } {
+    if s.phase is .Hello | .Method | .Request || (s.phase is .Reject && !s.got_close) {
+        close_fd(mut s.fd)
+        s = Slot.empty()
+    } else { s.end() }
+}
+
+pub fn Slot.reply(mut s: Slot) needs { Posix } {
+    let n = Posix.write(s.fd, s.handshake.view_of()[s.step..]) catch {
+        std.os.Errno { code } => {
+            if !again(code) { s.abandon() }
+            return
+        }
+    }
+    s.step += n.to_u64()
+    if s.step < s.handshake.len() { return }
+    s.handshake.clear()
+    s.step = 0
+    if s.phase is .Method { s.phase = .Request }
+    else if s.phase is .Success {
+        s.phase = .Copying
+        if s.got_fin { s.half_close() }
+    } else { s.abandon() }
+}
+
+pub fn Slot.respond(mut s: Slot, ok: bool) {
+    s.phase = if ok { .Success } else { .Reject }
+    s.handshake = [5, if ok { 0 } else { 5 }, 0, 1, 0, 0, 0, 0, 0, 0]
+    s.step = 0
+}
+
+// Read just the handshake bytes. The first application packet may already
+// follow the CONNECT request in the same socket buffer.
+pub fn Slot.negotiate(mut s: Slot) needs { Posix } {
+    let byte: [u8; 1] = [0]
+    let n = Posix.read(s.fd, mut byte) catch {
+        std.os.Errno { code } => {
+            if !again(code) { s.abandon() }
+            return
+        }
+    }
+    if n == 0 { s.abandon(); return }
+    s.handshake.push(byte[0])
+    let b = s.handshake.view_of()
+    if b[0] != 5 { s.abandon(); return }
+    if s.phase is .Hello {
+        if b.len() < 2 || b.len() < b[1].to_u64() + 2 { return }
+        let allowed = false
+        for i in 2..b.len() { if b[i] == 0 { allowed = true } }
+        s.handshake = [5, if allowed { 0 } else { 255 }]
+        s.phase = if allowed { .Method } else { .Reject }
+        return
+    }
+    if b.len() < 4 { return }
+    if b[1] != 1 || b[2] != 0 { s.respond(false); return }
+    if b[3] == 1 {
+        if b.len() < 10 { return }
+        if !b[4..8].eq(b"\x7f\0\0\x01") { s.respond(false); return }
+    } else if b[3] == 3 {
+        if b.len() < 5 || b.len() < 7 + b[4].to_u64() { return }
+        if !b[5..b.len() - 2].eq(b"localhost") { s.respond(false); return }
+    } else { s.respond(false); return }
+    s.port = std.bytes.load_u16_be(b, b.len() - 2)
+    s.phase = .Opening
+    s.handshake.clear()
+}

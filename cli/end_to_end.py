@@ -18,7 +18,8 @@ import time
 
 
 BIN = Path(__file__).resolve().parents[1] / "build"
-HOST = "192.0.2.2"
+HOST = "10.77.0.2"
+CLIENT = "10.77.0.1"
 LO = "127.0.0.1"
 
 
@@ -52,7 +53,7 @@ def cable():
         ip("link", "set", "lo", "up")
         ip("link", "add", "client", "type", "veth", "peer", "name", "host")
         ip("link", "set", "host", "netns", str(peer.pid))
-        ip("addr", "add", "192.0.2.1/30", "dev", "client")
+        ip("addr", "add", CLIENT + "/30", "dev", "client")
         ip("link", "set", "client", "up")
         require(not ip("route", "show", "default"), "client default route")
         with network(peer.pid):
@@ -92,6 +93,7 @@ class Endpoint:
             "bwrap", "--unshare-pid", "--unshare-user", "--uid", uid, "--gid", gid,
             "--unshare-ipc", "--unshare-uts", "--hostname", name, "--die-with-parent",
             "--clearenv", "--setenv", "PATH", "/bin", "--setenv", "HOME", "/home/test",
+            "--setenv", "SHH_BIND", HOST if name == "shhd" else CLIENT,
             "--setenv", "USER", "test", "--setenv", "SHELL", "/bin/sh",
             "--setenv", "TERM", "xterm-256color", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--ro-bind", passwd, "/etc/passwd",

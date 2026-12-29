@@ -1,0 +1,20 @@
+namespace forward.encrypted
+
+pub layer Quic: forward.harness.Backend needs {
+    std.sys.Unix, std.sys.Net, handshake.OpenSSL, quic.Native, std.sys.Clock, std.sys.Poll, std.tasks.Tasks
+} {
+    fn open(left: std.sync.Channel<link.Stream>, right: std.sync.Channel<link.Stream>,
+        handler: std.sync.Channel<link.Stream>) -> link.Stream fails { std.sys.IoError } {
+        trial.start(left, right, handler)?
+    }
+
+    fn pump(left: std.sync.Channel<link.Stream>, right: std.sync.Channel<link.Stream>) -> bool {
+        (try trial.run(left, right)).is_ok()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, forward.Posix, std.tasks.PoolTasks, handshake.OpenSSL, quic.Native } {
+        provide { Quic } { forward.harness.fixture(false) }
+    }
+}

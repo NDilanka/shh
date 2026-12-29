@@ -1,8 +1,8 @@
-namespace link
+namespace testpairs
 
 test "binary transfer, partial reads, half close and reply" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
-        let (client, host) = pair()?
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
+        let (client, host) = link.pair()?
         defer client.close()
         defer host.close()
         client.send(b"hello\x00")?
@@ -22,8 +22,8 @@ test "binary transfer, partial reads, half close and reply" {
 }
 
 test "reset does not pass as FIN" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
-        let (a, b) = pair()?
+    provide { std.sys.Unix.Live, std.sys.Net.Live, PeerName, TestPairs } {
+        let (a, b) = link.pair()?
         defer b.close()
         a.reset()
         let data = std.bytes.Bytes.new()

@@ -1,0 +1,164 @@
+namespace forward
+
+pub struct Endpoint {
+    pub port: u16 = 0
+    pub path: str = ""
+}
+
+pub fn port_number(s: str) -> u16 fails { Error } {
+    let n = std.num.parse_u64(s) ?? 65536
+    if n > 65535 { fail .InvalidCommand }
+    n.to_u16()
+}
+
+priv fn endpoint(s: str) -> Endpoint fails { Error } {
+    if s.starts_with("/") { return Endpoint { path: s.clone() } }
+    Endpoint { port: port_number(s)? }
+}
+
+priv fn loopback(s: str) -> bool { s == "localhost" || s == "127.0.0.1" }
+
+pub fn route(flag: str, value: str) -> Route fails { Error } {
+    let words = value.split(":")
+    if words.is_empty() || (flag != "-L" && flag != "-R" && flag != "-D") { fail .InvalidCommand }
+    let i: u64 = if loopback(words[0]) { 1 } else { 0 }
+    if i >= words.len() { fail .InvalidCommand }
+    let listener = endpoint(words[i])?
+    let n = words.len() - i
+    let dynamic = flag == "-D"
+    let dest = Endpoint {}
+    if dynamic {
+        if n != 1 { fail .InvalidCommand }
+    } else if (n == 3 && loopback(words[i + 1])) || (n == 2 && words[i + 1].starts_with("/")) {
+        dest = endpoint(words[words.len() - 1])?
+    } else { fail .InvalidCommand }
+    let result = Route { listener: move listener, destination: move dest, reverse: flag == "-R", dynamic }
+    let _ = result.params()?
+    result
+}
+
+pub struct Route {
+    pub listener: Endpoint
+    pub destination: Endpoint
+    pub reverse: bool = false
+    pub dynamic: bool = false
+}
+
+pub fn Route.unix(route: Route) -> bool {
+    !route.listener.path.is_empty() || !route.destination.path.is_empty()
+}
+
+pub fn Route.kind(route: Route) -> str {
+    if route.unix() { return "forward-unix" }
+    if route.dynamic { return "forward-dynamic" }
+    if route.reverse { return "forward-reverse" }
+    "forward-local"
+}
+
+pub fn Endpoint.encode(ep: Endpoint, mut data: std.bytes.Bytes) fails { Error } {
+    if ep.path.len() > 107 || ep.path.contains("\0") { fail .InvalidCommand }
+    if !ep.path.is_empty() && (!ep.path.starts_with("/") || ep.port != 0
+        || ep.path.contains("/../") || ep.path.contains("/./") || ep.path.contains("//")) { fail .InvalidCommand }
+    data.push_u16_be(ep.port)
+    data.push_byte(ep.path.len().to_u8())
+    data.push_str(ep.path)
+}
+
+pub fn Route.params(route: Route) -> Vec<u8> fails { Error } {
+    if route.dynamic {
+        if route.reverse || route.unix() || route.destination.port != 0 { fail .InvalidCommand }
+    } else if route.destination.path.is_empty() && route.destination.port == 0 { fail .InvalidCommand }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if route.reverse { 1 } else { 0 })
+    route.listener.encode(mut b)?
+    route.destination.encode(mut b)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Route.allowed(route: Route, req: link.Request) -> bool {
+    if req.kind != route.kind() { return false }
+    let params = route.params() ?? []
+    if params.is_empty() || !req.params.view_of().eq(params.view_of()) { return false }
+    if route.unix() && !req.principal.has("forward.unix") { return false }
+    if route.dynamic { return req.principal.has("forward.dynamic") }
+    if route.reverse { return req.principal.has("forward.reverse") }
+    req.principal.has("forward.local")
+}
+
+pub fn Endpoint.name(ep: Endpoint) -> Vec<u8> {
+    if ep.path.is_empty() { return [] }
+    std.bytes.of_str("${ep.path}\0")
+}
+
+pub struct Listener {
+    priv fd: i32 = -1
+    priv port: u16 = 0
+    priv inode: u64 = 0
+    priv path: Vec<u8>
+}
+
+pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
+    let path = ep.name()
+    let port: u16 = 0
+    let inode: u64 = 0
+    let fd = Posix.socket(ep.port, path, true, mut port, mut inode)
+    if fd < 0 { fail .Io }
+    Listener { fd, port, inode, path: move path }
+}
+
+pub fn Listener.close(mut l: Listener) needs { Posix } {
+    close_fd(mut l.fd)
+    if l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
+}
+
+/// `route` and `ports` must come from the host's per-device allowlist, not the opener.
+pub fn serve_forward(mut stream: link.Stream, request: link.Request, route: Route, ports: Vec<u16>, cancel: i32)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !route.allowed(request) || (route.dynamic && ports.is_empty()) {
+        stream.refuse(403, "forward not permitted")?
+        fail .Refused
+    }
+    if route.reverse {
+        let listener = Listener.open(route.listener) catch {
+            Error.Io => {
+                stream.refuse(409, "listener unavailable")?
+                fail .Io
+            }
+            _ => ?
+        }
+        defer listener.close()
+        stream.accept()?
+        let notice = std.bytes.Bytes.new()
+        notice.push_u16_be(listener.port)
+        stream.send(notice.view_of())?
+        multiplex(mut stream, listener.fd, route, ports, cancel)?
+    } else {
+        stream.accept()?
+        multiplex(mut stream, -1, route, ports, cancel)?
+    }
+}
+
+pub fn forward_ports(mut stream: link.Stream, route: Route, cancel: i32, ready: u16 -> ())
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    let params = route.params()?
+    if route.reverse {
+        stream.open(route.kind(), params)?
+        if stream.reply()? is .Refuse { .. } { fail .Refused }
+        let notice = std.bytes.Bytes.new()
+        while notice.len() < 2 {
+            let need = 2 - notice.len()
+            if stream.read(mut notice, need)? == 0 { fail .Unknown }
+        }
+        let port = std.bytes.load_u16_be(notice.view_of(), 0)
+        if route.listener.port != 0 && route.listener.port != port { fail .Protocol }
+        ready(port)
+        multiplex(mut stream, -1, route, [], cancel)?
+    } else {
+        let listener = Listener.open(route.listener)?
+        defer listener.close()
+        stream.open(route.kind(), params)?
+        if stream.reply()? is .Refuse { .. } { fail .Refused }
+        ready(listener.port)
+        multiplex(mut stream, listener.fd, route, [], cancel)?
+    }
+}

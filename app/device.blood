@@ -125,7 +125,7 @@ priv fn home(queue: Vec<Item>, history: bool) -> str fails { std.Malformed, Inva
 
 priv fn inspect(r: Review) -> str {
     let intro = "${identity(r)}<h1>Run this command?</h1><p>Droid will work in a private copy. Your original files stay untouched.</p>"
-    let scope = "<div class='permit'>${icon("shield")}<div><strong>One run, on this revision</strong><p>No permission for retries or other commands.</p></div></div>"
+    let scope = "<div class='permit'>${icon("shield")}<div><strong>One run, on this revision</strong><p>No automatic retries. Output limit: 1 GiB and 100,000 entries.</p></div></div>"
     let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}</code></details>"
     let content = "<label>Exact command · ${r.directory}</label>${actual_command(r)}<div class='inputs'>${r.files}</div>$proof$scope"
     let buttons = "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
@@ -138,6 +138,20 @@ priv struct Outcome {
     priv result: str
     priv files: str
     priv proof: bool
+}
+
+priv fn holding(reason: str) -> str {
+    let details = match reason {
+        "size" => "The output exceeds 1 GiB.",
+        "entries" => "The output exceeds the entry or directory depth limit.",
+        "type" => "The result includes a file type SHH cannot publish.",
+        "permission" => "File permissions prevent publishing the result.",
+        "disk" => "The workspace disk is full.",
+        "interrupted" => "SHH stopped before it could publish the result.",
+        "changed" => "Someone edited the workspace during the run.",
+        _ => "SHH could not safely publish the result.",
+    }
+    "<p>$details It stays in the host’s <strong>output/</strong> folder until you remove this trial.</p>"
 }
 
 priv fn outcome(r: Review, value: Outcome) -> str {
@@ -160,9 +174,9 @@ priv fn outcome(r: Review, value: Outcome) -> str {
         "applied" => if choice == "deny" { "Droid received your denial. Nothing ran." } else { "Droid ran once. The result is in your managed workspace." },
         "stale" => "The request no longer matches what you signed. Nothing ran.",
         "conflict" => "Another answer was accepted first. This answer was not applied.",
-        "held" => "The result could not be published safely. No files were copied back.",
-        "unavailable" => "Droid no longer has the original request. No approval was sent to Droid.",
-        _ => "SHH cannot confirm what ran. Check the workspace before trying again.",
+        "held" => "The command ran. SHH did not change your project.",
+        "unavailable" => "Nothing ran. Ask Droid for a new request and review it again.",
+        _ => if result == "accepted" { "Droid accepted the request. Completion is unconfirmed. Inspect the host’s output folder. Do not retry." } else { "Delivery is unconfirmed. Inspect the host’s workspace and logs. Do not retry." },
     }
     let stamp = if state == "queued" { "Signed on this device" } else if proof { "Signed receipt verified" } else { "Signed host update" }
     let heading = if state == "stale" { "Since you answered" } else if state == "held" { "Private output" } else { "Workspace result" }
@@ -179,6 +193,10 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     let event = f[0]
     let key = f[2]
     let fields = f[3].split("!")
+    if event == "pending" {
+        let intro = "<h1>Pairing not confirmed</h1><p>Your device key is saved. Check whether the computer received it. This won’t send the invitation again.</p>"
+        return "${header("No reply yet")}<main class='focus'>$intro${next("Check status", "status")}</main>"
+    }
     if event == "snapshot" {
         let reply = f[7].split("!")
         if reply.len() < 6 || reply[0] != "V1" || reply[1] != f[6] { fail Invalid {} }
@@ -219,10 +237,15 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     let r = review(q)?
     let state = if pending != "" { "queued" } else { receipt[1].clone() }
     let choice = if pending != "" { claim[2].clone() } else { receipt[5].clone() }
-    let result = if fields.len() >= 7 && fields[2] == q { fields[6].clone() } else { "" }
+    let result = if fields.len() >= 9 && fields[2] == q && state == "unknown" { fields[8].clone() }
+        else if fields.len() >= 7 && fields[2] == q { fields[6].clone() } else { "" }
     let output = if state == "stale" { difference(q, fields, queue)? }
-    else if (state == "applied" || state == "held") && choice == "approve" && result != "" {
-        if fields.len() < 9 || fields[8] != "complete" { "<p>Output unavailable. Check the private copy.</p>" }
+    else if state == "held" {
+        let reason = if fields.len() >= 9 && fields[2] == q { fields[8].clone() } else { "" }
+        holding(reason)
+    }
+    else if state == "applied" && choice == "approve" && result != "" {
+        if fields.len() < 9 || fields[8] != "complete" { "<p>Open the full workspace on the host. This result has no text preview.</p>" }
         else if fields[7] == "" { "<p>The workspace is now empty.</p>" }
         else { show_files(plain(fields[7])?.split("\n"), 0)? }
     } else { "" }

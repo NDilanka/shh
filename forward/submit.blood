@@ -1,0 +1,113 @@
+namespace forward
+
+priv const SUBMIT: u8 = 32
+priv const QUERY: u8 = 33
+priv const FIRST: u8 = 1
+priv const CACHED: u8 = 2
+
+priv fn envelope(id: str, cmd: [u8]) -> Vec<u8> fails { Error } {
+    if !valid_id(id) { fail .InvalidCommand }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if cmd.is_empty() { QUERY } else { SUBMIT })
+    b.push_str(id)
+    b.push_bytes(cmd)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_exact(mut stream: link.Stream, n: u64) -> std.bytes.Bytes
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < n {
+        let need = n - data.len()
+        if stream.read(mut data, need)? == 0 { fail .Unknown }
+    }
+    move data
+}
+
+priv fn cached(mut stream: link.Stream) -> Outcome needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let answer = read_exact(mut stream, 2)?
+    stream.finish()?
+    let tail = std.bytes.Bytes.new()
+    if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+    decode(answer.view_of())
+}
+
+pub fn submit(mut stream: link.Stream, id: str, args: Vec<str>, shell: bool,
+              input: i32, output: i32, error: i32) -> Outcome
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = command(args, shell) catch { Error.InvalidCommand => return .NotStarted, _ => ? }
+    if !valid_id(id) { return .NotStarted }
+    stream.open("exec", envelope(id, cmd)?)?
+    if stream.reply()? is .Refuse { .. } { return .Refused }
+    let response = read_exact(mut stream, 1)?
+    match response.view_of()[0] {
+        CACHED => cached(mut stream)?,
+        FIRST => {
+            let result = exchange(mut stream, input, output, error) catch {
+                Error.Spawn => return .NotStarted,
+                _ => ?
+            }
+            match result {
+                .Code(n) => .Exit(n),
+                .Signal(n) => .Signal(n),
+            }
+        }
+        _ => fail .Protocol,
+    }
+}
+
+pub fn status(mut stream: link.Stream, id: str) -> Outcome
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    stream.open("exec", envelope(id, b"")?)?
+    if stream.reply()? is .Refuse { .. } { return .Refused }
+    let response = read_exact(mut stream, 1)?
+    if response.view_of()[0] != CACHED { fail .Protocol }
+    cached(mut stream)?
+}
+
+pub fn serve_request(mut stream: link.Stream, request: link.Request, shell: str, store: str)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    dispatch(mut stream, request, shell, store, -1)?
+}
+
+priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, store: str, cancel: i32)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    let params = request.params.view_of()
+    if params.is_empty() || (params[0] != QUERY && params[0] != SUBMIT) {
+        serve_exec(mut stream, request, shell, cancel)?
+        return
+    }
+    if request.kind != "exec" || !request.principal.has("exec") {
+        stream.refuse(403, "exec not permitted")?
+        fail .Refused
+    }
+    if params.len() < 33 || (params[0] == QUERY && params.len() != 33)
+        || (params[0] == SUBMIT && !valid(params[33..])) {
+        stream.refuse(400, "invalid command envelope")?
+        fail .InvalidCommand
+    }
+    let id = std.text.from_utf8_slice(params[1..33]) ?? ""
+    if !valid_id(id) { stream.refuse(400, "invalid request id")?; fail .InvalidCommand }
+    let admission = claim(store, request.principal, id, params[33..])?
+    match move admission {
+        .Previous(outcome) => {
+            if outcome is .Refused {
+                stream.refuse(409, "request id already used for different content")?
+                return
+            }
+            stream.accept()?
+            stream.send(b"\x02")?
+            stream.send(encode(outcome))?
+            stream.finish()?
+            let tail = std.bytes.Bytes.new()
+            if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+        }
+        .Owned(handle) => {
+            let Record { fd: record } = move handle
+            defer { let _ = Posix.close(record) }
+            stream.accept()?
+            stream.send(b"\x01")?
+            launch(mut stream, params[33..], shell, cancel, record)?
+        }
+    }
+}

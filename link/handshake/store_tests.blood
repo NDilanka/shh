@@ -1,0 +1,31 @@
+namespace handshake
+
+test "reject private record substitution and permissive modes" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-mode")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let server = "$root/machine"
+        let client = "$root/client"
+        let _ = start(server, "127.0.0.1", 5001)?
+        let text = invite(server, Grant {})?
+        assert (try lookup(client, "one")).is_err()
+        assert !std.sys.Fs.exists(client)?
+        let _ = prepare(client, "one", text)?
+        let path = "$client/alias-one.cbor"
+        let mode = std.sys.stat_mode(std.os.lstat(path)?)
+        assert mode & 0x0fff == 0o600
+        assert std.sys.stat_mode(std.os.lstat(client)?) & 0x0fff == 0o700
+        let copy = std.sys.Fs.read(path)?
+        std.os.save_atomic("$client/alias-two.cbor", copy)?
+        assert (try lookup(client, "two")).is_err()
+        std.os.symlink(path, "$client/alias-three.cbor")?
+        assert (try lookup(client, "three")).is_err()
+        assert (try prepare(client, "three", text)).is_err()
+        let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o640)?
+        assert (try lookup(client, "one")).is_err()
+    }
+}

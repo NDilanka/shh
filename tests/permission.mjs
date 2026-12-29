@@ -1,5 +1,5 @@
 import {spawnSync} from 'node:child_process';
-import {mkdirSync} from 'node:fs';
+import {mkdirSync,statSync} from 'node:fs';
 import {fixture,hostBinary,launch,device,post,pair,read,write,clean,exists,stop,until} from './harness.mjs';
 import {model,command,notes} from './model.mjs';
 import assert from 'node:assert/strict';
@@ -13,6 +13,9 @@ const cases={
   deny: command,
   delete:'rm notes.txt',
   rename:'mv notes.txt release.txt',
+  tooLarge:'truncate -s 1073741825 full',
+  expanded:'truncate -s 49153 expanded.bin',
+  permission:'cp notes.txt private.txt && chmod 000 private.txt',
   unavailable:'ln -s notes.txt link.txt',
   managed:'cp notes.txt release.txt && sleep 0.6',
   revert:command,
@@ -71,7 +74,7 @@ for(const [kind,action] of Object.entries(cases)){
       console.log('long: no redelivery; unknown resolved to applied');
       continue;
     }
-    const status=['stale','revert'].includes(kind)?'stale':['held','managed','unavailable'].includes(kind)?'held':kind==='unknown'?'unknown':'applied';
+    const status=['stale','revert'].includes(kind)?'stale':['held','managed','unavailable','tooLarge','permission'].includes(kind)?'held':kind==='unknown'?'unknown':'applied';
     const inFlight=post(dir,answer);
     let receipt;
     if(['held','managed','unknown'].includes(kind)){
@@ -96,8 +99,17 @@ for(const [kind,action] of Object.entries(cases)){
     assert(snapshot[1]===nonce && snapshot[2]===q && snapshot[3]===status);
     if(['approve','rename','held','unknown','managed'].includes(kind))assert.equal(read(dir,'output/release.txt'),notes.trim());
     else assert(!exists(dir,'output/release.txt'));
-    const available=kind==='deny'?'none':status==='stale'?'changed':['unavailable','unknown'].includes(kind)?'unavailable':'complete';
+    const limits={unavailable:'type',tooLarge:'size',permission:'permission',managed:'changed',held:'changed',unknown:'accepted',deny:'none',expanded:'summary'};
+    const available=limits[kind]||(status==='stale'?'changed':'complete');
     assert.equal(snapshot[8],available);
+    if(kind==='tooLarge')assert.equal(statSync(`${dir}/output/full`).size,1073741825);
+    if(kind==='permission')assert(exists(dir,'output/private.txt'));
+    if(kind==='expanded'){
+      const [version,tree]=current();
+      assert.equal(version,2);
+      assert.equal(statSync(`${tree}/expanded.bin`).size,49153);
+      continue;
+    }
     const expected=status==='stale'?kind==='revert'?row('notes.txt'):`F\t0600\t${hex('notes.txt')}\t${hex('New work')}\n`:available!=='complete'||kind==='delete'?'':(kind==='rename'?'':row('notes.txt'))+row('release.txt');
     assert.equal(snapshot[7],hex(expected));
     if(['rename','delete'].includes(kind))assert(!exists(dir,'output/notes.txt'));

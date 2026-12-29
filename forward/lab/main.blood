@@ -1,0 +1,78 @@
+namespace jump_lab
+
+priv fn file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.sys.Fs.read(path)?)
+    move b
+}
+
+priv fn target() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, quic.Native }
+    fails { quic.Error, std.sys.IoError } {
+    let config = quic.ServerConfig {
+        cert_pem: file("leaf.pem")?, key_pem: file("private.pem")?, alpn: ["shh/1"],
+        transport: quic.TransportConfig { max_udp_payload_size: 1200 },
+    }
+    let marker = file("marker")?
+    let server = quic.Server.bind(std.sys.SocketAddr.localhost(0), config)?
+    defer server.close()
+    std.sys.Stdio.write_out("${server.local_addr().port()}\n")?
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        server.drive_once(10)?
+        while server.next_event() is .Some(ev) {
+            if ev is .StreamReadable { conn_id, stream_id, .. } {
+                let data = std.bytes.Bytes.new()
+                let r = server.stream_read(conn_id, stream_id, mut data, 128)?
+                if r.fin && data.view_of().eq(b"fixture-marker-request") {
+                    let _ = server.stream_write(conn_id, stream_id, marker, true)?
+                }
+            }
+        }
+        server.flush_all()?
+    }
+}
+
+priv fn origin() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, quic.Native }
+    fails { quic.Error, std.sys.IoError } {
+    let trust = file("trusted.pem")?
+    let der = file("trusted.der")?
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let location = try {
+        let port = std.sys.Net.local_port(socket)?
+        std.sys.Stdio.write_out("$port\n")?
+        let bytes = std.sys.Stdio.read_all_bytes(32)?
+        let text = bytes.to_str() ?? ""
+        let relay = std.num.parse_u64(text.trim()) ?? 0
+        if relay == 0 || relay > 65535 { fail std.sys.io(.Invalid, "relay address") }
+        (port, relay.to_u16())
+    } catch { e => { std.sys.Net.close_quiet(move socket); fail e } }
+    let config = quic.ClientConfig {
+        local: std.sys.SocketAddr.localhost(location.0), server_name: "shhd.invalid",
+        ca_pem: .Some(move trust), alpn: ["shh/1"],
+        transport: quic.TransportConfig { handshake_timeout_ms: 3000, max_udp_payload_size: 1200 },
+    }
+    let c = quic.Client.connect_bound(move socket, std.sys.SocketAddr.localhost(location.1), config)?
+    defer c.close(0, "done")
+    let _ = c.channel(der)?
+    let id = c.open_bidi_stream()?
+    c.stream_write_all(id, b"fixture-marker-request", true)?
+    let reply = std.bytes.Bytes.new()
+    let _ = c.stream_read_to_end(id, mut reply, 128, 3000)?
+    std.sys.Stdio.write_out(reply.view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, quic.Native } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "target" { target()? } else { origin()? }
+            0
+        } catch {
+            quic.Error.TlsError { .. } => 77,
+            _ => {
+                std.sys.Stdio.eprintln("QUIC fixture failed")
+                1
+            }
+        }
+    }
+}

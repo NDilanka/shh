@@ -1,0 +1,77 @@
+namespace handshake
+
+// The parent path belongs to the account or root. A sticky shared parent
+// (e.g. /tmp) is safe only above the account's own private directory.
+priv fn directory(root: str, create: bool) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(uid) = std.os.current_euid() else { fail .Refused }
+    if uid == 0 || !root.starts_with("/") || root.len() < 2 || root.contains("\0") { fail .Refused }
+    let path: str = ""
+    let tail = root[1..].clone()
+    for name in tail.split("/") {
+        if name.is_empty() || name == "." || name == ".." { fail .Refused }
+        path.push("/")
+        path.push(name)
+        if create && path == root {
+            std.os.mkdir(root, 0o700) catch {
+                std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } }
+            }
+        }
+        let st = std.os.lstat(path)?
+        let mode = std.sys.stat_mode(st)
+        let owner = std.sys.stat_uid(st)
+        if mode & 0xf000 != 0x4000 || (owner != uid && owner != 0) { fail .Refused }
+        if path == root {
+            if owner != uid || mode & 0x0fff != 0o700 { fail .Refused }
+        } else if mode & 0o022 != 0 && mode & 0o1000 == 0 { fail .Refused }
+    }
+}
+
+priv fn check_file(st: std.sys.CStat) fails { Error } {
+    if std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1
+        || std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail .Refused }
+}
+
+priv fn locked(root: str) -> std.os.Fd needs { std.os.Libc } fails { Error, std.os.Errno } {
+    directory(root, true)?
+    let fd = std.os.lock_file_blocking("$root/identity.lock")?
+    errdefer std.os.close_quiet(move fd)
+    check_file(fd.fstat()?)?
+    move fd
+}
+
+priv const STORE_LIMIT: u64 = 4194304
+
+priv fn read_bytes(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    check_file(st)?
+    let size = std.sys.stat_size(st)
+    if size <= 0 || size > limit.to_i64() { fail .Refused }
+    let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+    let at: u64 = 0
+    while at < size.to_u64() {
+        let n = fd.read(mut bytes.slice_mut(at, size.to_u64()))?
+        if n == 0 { fail .Refused }
+        at += n
+    }
+    .Some(move bytes)
+}
+
+priv fn read_record<T: std.Json>(path: str) -> Option<T> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(bytes) = read_bytes(path, STORE_LIMIT)? else { return .None }
+    let text = bytes.to_str() catch { _ => fail Error.Refused }
+    let value = std.json.decode<T>(text) catch { _ => fail Error.Refused }
+    .Some(move value)
+}
+
+priv fn persist<T: std.Json>(path: str, data: T) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let text = std.json.encode(data)
+    if text.len() > STORE_LIMIT { fail .Refused }
+    std.os.save_atomic(path, text)?
+}
