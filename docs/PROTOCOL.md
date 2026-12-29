@@ -81,11 +81,30 @@ For local tests inside the same isolation as above run `node tests/project.mjs` 
 
 ## Cold phone installation
 
-For a live trial serve the entire matching `public` directory with this host. `/` and `/index.html` first send a small, unpersonalized installer. The host generates `/worker.js` with SHA-256 integrity values for the six fixed application resources, including the live page at `/shell.html`. It derives a cache name from the list and the worker code. Do not mix the static preview, other versions of the host or alternate resource templates on this origin.
+For a live trial serve the entire matching `public` directory with this host. `/` and `/index.html` first send a small, unpersonalized installer. The host generates `/worker.js` with SHA-256 integrity values for the five fixed application resources, including the live page at `/shell.html`. It derives a cache name from the list and the worker code. Do not mix the static preview, other versions of the host or alternate resource templates on this origin.
 
 The installer waits until a service worker takes control and reloads the same location. Only then can the application pair. Each application resource comes from the already installed cache. A failed transfer or mismatched body prevents the batch from installing. Existing tabs stay on the previous complete version until they close. Only these static GET requests are eligible, never API traffic or arbitrary URLs. The invitation is a fragment, not part of a static request. The separate device vault still stores keys and signed decisions for offline use.
 
 `node tests/static-install.mjs` uses the isolated browser test setup above and a local counting proxy. It checks cold response counts, all review evidence, offline restart, stale refusal, failed install without pairing, and failed and successful updates across two versions. It reports static paths and body sizes only. This is not a weak-link timing test.
+
+### Preparing a compact live app
+
+Build the device module for size and precompress the four fixed static files in a **fresh output directory**, never in the source checkout. Requires the `brotli` CLI and `sha256sum` at build time only. From the repository root, with the compiler and encoder on `PATH`:
+
+```sh
+out=$(mktemp -d)
+cp -R public/. "$out/"
+(cd app && blood build decisions --cdylib --opt z --target wasm32-unknown-unknown -o "$out/decisions.wasm")
+for asset in decisions.wasm browser.js device.js style.css; do
+  digest=$(sha256sum "$out/$asset")
+  brotli -q 11 -o "$out/$asset.${digest%% *}.br" "$out/$asset"
+done
+export SHH_PUBLIC="$out"
+```
+
+Set `SHH_PUBLIC` in the host or judge environment, not the agent's. Serve the original files together with the compressed siblings. A client accepting `br` receives the prebuilt version only when its filename matches the current original digest. Clients without that encoding, and changed files not yet packed, receive the original bytes. The browser still verifies the decoded content against the complete integrity manifest. A corrupt or interrupted download cannot activate a partial cache or enable answers.
+
+The initial installer and the application page both show a connecting message until the app has real evidence. The live app uses system fonts; it never requests the demonstration-only `preview.js` or Inter. The separate static preview retains its demo code and typeface. Nothing needed for an answer or for offline review is loaded after the first question. API messages and receipts are unchanged and not compressed.
 
 ## Two decisions in one local session
 

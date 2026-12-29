@@ -1,18 +1,27 @@
 import {createRequire} from 'node:module';
 import assert from 'node:assert/strict';
-import {createServer} from 'node:http';
+import {createServer,request} from 'node:http';
+import {createHash} from 'node:crypto';
+import {brotliCompressSync} from 'node:zlib';
 import {once} from 'node:events';
 import {join} from 'node:path';
-import {cpSync,appendFileSync} from 'node:fs';
+import {cpSync,appendFileSync,readFileSync,writeFileSync} from 'node:fs';
 import {fixture,launch,origin,read,clean,exists,write} from './harness.mjs';
 import {model,command,notes} from './model.mjs';
 const {chromium}=createRequire(import.meta.url)('playwright-core');
 const root=fixture();
 const close=await model(root);
-const shell=['/browser.js','/device.js','/decisions.wasm','/style.css','/fonts/inter.woff2','/shell.html'].sort();
+const shell=['/browser.js','/device.js','/decisions.wasm','/style.css','/shell.html'].sort();
 const publicRoot=join(root,'assets');
 cpSync('public',publicRoot,{recursive:true});
-let corrupt=false;
+const packed=['/browser.js','/device.js','/decisions.wasm','/style.css'];
+for(const name of packed){
+  const filename=join(publicRoot,name);
+  const source=readFileSync(filename);
+  const hash=createHash('sha256').update(source).digest('hex');
+  writeFileSync(`${filename}.${hash}.br`,brotliCompressSync(source));
+}
+let corrupt=false,blocked;
 const requests=[],posts=[];
 const proxy=createServer(async(req,res)=>{
   const body=[];
@@ -20,14 +29,31 @@ const proxy=createServer(async(req,res)=>{
   const api=req.url==='/api';
   if(!api&&!['/','/worker.js',...shell].includes(req.url)){res.writeHead(404);res.end();return}
   if(api)posts.push(Buffer.concat(body).toString().slice(0,2));
-  const upstream=await fetch(origin+req.url,api?{method:'POST',headers:{'X-SHH':'1'},body:Buffer.concat(body).toString()}:{});
-  const data=Buffer.from(await upstream.arrayBuffer());
-  assert.equal(upstream.headers.get('cache-control'),'no-store');
-  if(!api)requests.push([req.url,data.length]);
+  // Preserve the wire encoding. Fetch would silently decompress the response.
+  const upstream=await new Promise((resolve,reject)=>{
+    const call=request(origin+req.url,{method:req.method,headers:api?{'X-SHH':'1'}:{
+      'Accept-Encoding':req.headers['accept-encoding']||'identity',
+    }},resolve);
+    call.on('error',reject);
+    call.end(Buffer.concat(body));
+  });
+  const chunks=[];
+  for await(const part of upstream)chunks.push(part);
+  const data=Buffer.concat(chunks);
+  assert.equal(upstream.headers['cache-control'],'no-store');
+  const encoding=upstream.headers['content-encoding'];
+  if(!api)requests.push([req.url,data.length,encoding||'identity']);
+  if(blocked&&req.url==='/decisions.wasm'){
+    await blocked;
+    res.destroy();
+    return;
+  }
   if(corrupt&&req.url==='/decisions.wasm')data[0]^=1;
-  res.writeHead(upstream.status,{
-    'content-type':upstream.headers.get('content-type'),
-    'cache-control':upstream.headers.get('cache-control'),
+  res.writeHead(upstream.statusCode,{
+    'content-type':upstream.headers['content-type'],
+    'cache-control':upstream.headers['cache-control'],
+    ...(encoding?{'content-encoding':encoding}:{}),
+    ...(upstream.headers.vary?{vary:upstream.headers.vary}:{}),
   });
   res.end(data);
 });
@@ -109,6 +135,15 @@ try{
   await page.evaluate(()=>document.fonts.ready);
   console.log('Cold static requests and bytes',JSON.stringify(requests));
   assert.deepEqual(requests.map(([url])=>url).sort(),['/','/worker.js',...shell].sort());
+  for(const name of packed){
+    const [,length,encoding]=requests.find(([url])=>url===name);
+    assert.equal(encoding,'br');
+    const original=readFileSync(join(publicRoot,name));
+    assert(length<original.length);
+    const fallback=await fetch(origin+name,{headers:{'accept-encoding':'br;q=0, identity'}});
+    assert.equal(fallback.headers.get('content-encoding'),null);
+    assert(Buffer.from(await fallback.arrayBuffer()).equals(original));
+  }
   assert.equal(posts.filter(p=>p==='P1').length,1);
   const initial=await entries(page);
   assert.equal(initial.length,1);
@@ -181,4 +216,21 @@ try{
   assert(!page.url().includes(read(root,'invite')));
   if(process.env.SHH_EVIDENCE)await page.screenshot({path:join(process.env.SHH_EVIDENCE,'failed-install.png')});
   console.log('Failed cold install: no enrollment, no saved page, no invitation in address bar.');
+  await ctx.close();
+
+  page=await open('interrupted-install');
+  corrupt=false;
+  const missing=Promise.withResolvers();
+  blocked=missing.promise;
+  await enroll(page);
+  await page.getByText('Connecting to SHH…',{exact:true}).waitFor();
+  assert.equal(await page.locator('[data-action=approve]').count(),0);
+  assert.equal(posts.length,count);
+  if(process.env.SHH_EVIDENCE)await page.screenshot({path:join(process.env.SHH_EVIDENCE,'connecting.png')});
+  missing.resolve();
+  await page.getByText(/Could not save SHH for offline use/).waitFor();
+  assert.deepEqual(await entries(page),[]);
+  assert.equal(posts.length,count);
+  assert.equal(await page.locator('[data-action=approve]').count(),0);
+  console.log('Connection dropped before Wasm was complete: clear failure and no controls or enrollment.');
 }finally{await ctx?.close();proxy.closeAllConnections();proxy.close();close();await clean(root)}

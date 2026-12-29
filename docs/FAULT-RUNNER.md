@@ -103,8 +103,10 @@ mkdir -p build
 (cd judge && blood pkg fetch && blood test && blood check && blood lint)
 (cd server && blood build --dev -o ../build/shh-host)
 (cd judge && blood build --dev -o ../build/shh-judge)
-(cd app && blood build decisions --cdylib --target wasm32-unknown-unknown -o ../public/decisions.wasm)
+(cd app && blood build decisions --cdylib --opt z --target wasm32-unknown-unknown -o ../public/decisions.wasm)
 ```
+
+For a measured live browser run, use the [compact live app build](PROTOCOL.md#preparing-a-compact-live-app) and set `SHH_PUBLIC` to that fresh directory. Without the matching Brotli files the server intentionally falls back to larger uncompressed responses.
 
 The ordinary executable, `shh-host --fixture`, does not accept judge arguments. The judge must be launched from its own private `ROOT` with that absolute path as its argument. Its `current` and `update` commands use this same root. The host checks a namespace with just loopback. `SHH_DROID`, `SHH_BWRAP` and `SHH_TAP` are absolute paths. For browser runs add `SHH_PUBLIC=/absolute/path/to/public` to the judge **process environment**; this is not inherited by the agent. The API-only fault campaign does not need it. Keep the fixture root outside any public files.
 
