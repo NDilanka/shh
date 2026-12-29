@@ -57,6 +57,11 @@ Package {
             "blood_quic_udp_recv_batch",
             "blood_quic_conn_recv_udp_batch",
         ]
+        windows: Link {
+            c_sources: ["quic_shim.c"]
+            c_flags: ["-std=c11", "-O2"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "libssl", "libcrypto", "ws2_32"]
+        }
         macos: Link {
             c_sources: ["quic_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]

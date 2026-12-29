@@ -3,7 +3,7 @@ name: Windows Blood probe
 on:
   push:
     branches: [droid/windows-blood-probe]
-    paths: ['win/**', '.github/workflows/windows-probe.yml']
+    paths: ['win/**', 'link/quic/**', '.github/workflows/windows-probe.yml']
 
 permissions:
   contents: read
@@ -38,25 +38,7 @@ jobs:
           if ($LASTEXITCODE -ne 37) { throw "Expected exit 37, got $LASTEXITCODE" }
           Write-Host 'Plain Blood executable returned 37'
           exit 0
-      - name: Get the four original stream tests and the Windows pair provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: 21ea25a510c2f030360958abacb91cc45e2cc3b4
-          path: stream-probe
-          persist-credentials: false
-      - name: Check the SHH stream package
-        working-directory: stream-probe
-        env:
-          BLOOD_DB: ${{ runner.temp }}\link-db
-          BLOOD_CACHE_DIR: ${{ runner.temp }}\link-cache
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          blood pkg fetch
-          blood check link/
-          blood lint link/
-          blood test --engine native link/
       - name: Get the matching package sources
-        if: ${{ !cancelled() }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: anomalyco/blood
@@ -68,22 +50,17 @@ jobs:
             pkg/ansi
             pkg/ui/tokens
             pkg/quic
-            pkg/tls
-            pkg/verify
       - name: Prepare the probe workspace
-        if: ${{ !cancelled() }}
         run: |
           Copy-Item win/probes/workspace.blood blood-src/workspace.blood
           Copy-Item win/console_tests.blood blood-src/pkg/terminal/shh_console_tests.blood
       - name: Exercise raw input, Ctrl-C, resize, VT colour and cleanup in a Win32 console
-        if: ${{ !cancelled() }}
         working-directory: blood-src
         run: |
           $env:BLOOD_DB = "$env:RUNNER_TEMP\console-db"
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\console-cache"
           blood test pkg/terminal/shh_console_tests.blood
       - name: Build ngtcp2 against the runner's OpenSSL
-        if: ${{ !cancelled() }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           openssl version
@@ -97,3 +74,17 @@ jobs:
           cmake --build build --config Release --parallel 2
           cmake --install build --config Release --prefix "$env:RUNNER_TEMP\native"
           Get-ChildItem "$env:RUNNER_TEMP\native\bin"
+      - name: Exercise verified QUIC streams over loopback and reject wrong certificates
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\quic-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\quic-cache"
+          $native = "$env:RUNNER_TEMP\native"
+          $ssl = 'C:\Program Files\OpenSSL'
+          $env:INCLUDE = "$native\include;$ssl\include;$env:INCLUDE"
+          $env:LIB = "$native\lib;$ssl\lib\VC\x64\MD;$env:LIB"
+          $env:PATH = "$native\bin;$ssl\bin;$env:PATH"
+          Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
+          blood pkg fetch
+          blood test --engine native -k 'live loopback UDP IPv4' link/quic/endpoint_tests.blood
+          blood test --engine native link/quic/verification_tests.blood
