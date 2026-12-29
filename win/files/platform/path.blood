@@ -42,14 +42,21 @@ priv fn drive(path: str) -> bool {
     (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
+priv fn normalize_drive(path: str) -> str {
+    let letter = path[..1].clone()
+    let absolute = std.text.ascii_upper_str(letter)
+    absolute.push(path[1..])
+    move absolute
+}
+
 priv fn absolute(local: str, cwd: str) -> str fails { Error } {
     let path = local.replace("/", "\\")
     if path.is_empty() || path.starts_with("\\") { fail .Name }
-    if drive(path) { return "${std.text.ascii_upper_str(path[..1])}${path[1..]}" }
+    if drive(path) { return normalize_drive(path) }
     if path.contains(":") { fail .Name }
     let base = cwd.replace("/", "\\")
     if !drive(base) { fail .Unsupported }
-    let root = "${std.text.ascii_upper_str(base[..1])}${base[1..]}"
+    let root = normalize_drive(base)
     let rel = if path.starts_with(".\\") { path[2..].clone() } else { move path }
     if root.ends_with("\\") { "$root$rel" } else { "$root\\$rel" }
 }
