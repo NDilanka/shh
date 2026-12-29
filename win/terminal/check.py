@@ -72,7 +72,9 @@ def inspect_and_resize(screen):
     assert rect.bottom > rect.top and kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
     assert kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(check))
-    assert check.viewport.bottom - check.viewport.top == rect.bottom - rect.top
+    observed = check.viewport.bottom - check.viewport.top
+    expected = rect.bottom - rect.top
+    assert observed == expected, (observed, expected)
 
 
 def run(exe, mode, expected):

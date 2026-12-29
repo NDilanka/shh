@@ -5,7 +5,6 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     fails { std.sys.IoError } {
     let (a, b) = link.pair()?
     defer a.close()
-    let size = c.size()
     if mode == "reset" {
         b.reset()
         if c.poll(a.borrow(), 1, 2000) != 1 { return 11 }
@@ -26,7 +25,10 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     if !got.view_of().eq(payload) { return 15 }
     a.finish()?
     if winconsole.socket_poll(b.borrow(), 1, 2000) != 1 || b.read(mut got, 1)? != 0 { return 16 }
-    if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
+    // Like a fresh shell picture, leave the host's alternate buffer before
+    // resizing the main console viewport.
+    if !c.write(b"\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
+    let size = c.size()
     std.sys.Stdio.eprintln("ready")
     let keys = std.bytes.Bytes.new()
     for _ in 0..240 {
