@@ -1,0 +1,58 @@
+namespace forward
+
+test "reverse TCP binds only the granted route and does not revive an old revision" {
+    provide { std.sys.Host, Posix } {
+        let granted = reverse_tcp("0:127.0.0.1:8000")?
+        let neighbor = reverse_tcp("0:127.0.0.1:8001")?
+        let principal = link.Principal { device: "origin", generation: 1, rights: ["forward.reverse"] }
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        client.open(granted.kind(), granted.params()?)?
+        let req = host.request(principal)?
+        match move (try HostPorts.start_current(req, neighbor, [], 4)) {
+            .Err(.Refused) => (),
+            .Err(e) => fail e,
+            .Ok(extra) => { stopped(move extra); fail Error.Protocol },
+        }
+        let state = HostPorts.start_current(req, granted, [], 4)?
+        defer stopped(move state)
+        state.attach_current(mut host, req, granted, [], 4)?
+        assert client.reply()? is .Accept
+        let notice = read_exact(mut client, 2)?
+        let port = std.bytes.load_u16_be(notice.view_of(), 0)
+        assert port != 0
+
+        let busy = reverse_tcp("$port:127.0.0.1:8000")?
+        let (other, owner) = link.pair()?
+        defer other.close()
+        defer owner.close()
+        other.open(busy.kind(), busy.params()?)?
+        let busy_req = owner.request(principal)?
+        match move (try HostPorts.start_current(busy_req, busy, [], 4)) {
+            .Err(.Io) => (),
+            .Err(e) => fail e,
+            .Ok(extra) => { stopped(move extra); fail Error.Protocol },
+        }
+
+        let bound: u16 = 0
+        let inode: u64 = 0
+        let caller = Posix.socket(port, b"", false, mut bound, mut inode)
+        assert caller >= 0
+        defer close_fd(mut caller)
+        let .Want { id, port: target } = state.step(mut host, 1)? else { fail Error.Protocol }
+        assert target == 8000 && !state.admit_current(id, principal, granted, [], 5, 2)
+        assert state.active() == 0
+        state.detach()
+        let (repeat, remote) = link.pair()?
+        defer repeat.close()
+        defer remote.close()
+        repeat.open(granted.kind(), granted.params()?)?
+        let matched = remote.request(principal)?
+        let regrant: Option<()> = try state.attach_current(mut remote, matched, granted, [], 5)
+        assert regrant.is_none() && repeat.reply()? is .Refuse { code: 403, .. }
+        assert state.stop()
+        let rebound = Listener.open(Endpoint { port })?
+        defer rebound.close()
+    }
+}

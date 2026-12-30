@@ -105,6 +105,7 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
         return error("invalid arguments. Nothing ran. Try shh --help.")
     }
     if cmd.action is .Help { return help() }
+    if cmd.action is .Reverse(_) { return error("reverse TCP forwarding is unavailable in this build. Nothing started.") }
     let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
     let root = "$home/.shh"
     let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"

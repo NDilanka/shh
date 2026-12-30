@@ -27,6 +27,17 @@ test "literal argv, shell string and command receipts are separate" {
     }
 }
 
+test "reverse TCP accepts one explicit loopback route" {
+    assert parse(["-R", "0:127.0.0.1:8000", "target"]) is .Some(Command { host, action: .Reverse(_) }) &&
+        host == "target"
+    assert parse(["-N", "-R", "localhost:9000:localhost:8000", "target"]) is
+        .Some(Command { action: .Reverse(_), .. })
+    assert parse(["-R", "0:0.0.0.0:8000", "target"]).is_none()
+    assert parse(["-R", "0:db.internal:8000", "target"]).is_none()
+    assert parse(["-R", "0:localhost:0", "target"]).is_none()
+    assert parse(["-R", "/private/one:/private/two", "target"]).is_none()
+}
+
 test "exactly one copy endpoint is remote" {
     assert parse(["cp", "./a:b", "box:"]) is .Some(Command { host, .. }) && host == "box"
     assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"

@@ -37,6 +37,12 @@ pub fn route(flag: str, value: str) -> Route fails { Error } {
     result
 }
 
+pub fn reverse_tcp(spec: str) -> Route fails { Error } {
+    let result = route("-R", spec)?
+    if result.unix() { fail .InvalidCommand }
+    result
+}
+
 pub struct Route {
     pub listener: Endpoint
     pub destination: Endpoint
