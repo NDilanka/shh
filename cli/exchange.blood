@@ -11,20 +11,32 @@ priv fn run_command(inbox: std.sync.Channel<link.Stream>, cmd: Command, job: str
     .NotStarted
 }
 
-priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId) -> Option<u64>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native }
+priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId,
+    reply: std.sync.Atomic<bool>) -> Option<u64>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, forward.Posix, winconsole.Native }
     fails { std.sys.IoError, quic.Error } {
     defer io.close()
     let pump = handshake.Pump.new()
+    let local_closed = false
     while !pump.done() && !session.is_closed() {
+        session.set_address_check_active(reply.load(.Acquire))
         let progress = pump.client(mut io, mut session, id)?
-        session.drive_once(if progress { 0 } else { 2 })?
+        session.drive_once(0)?
+        let retry = false
         while session.next_event() is .Some(ev) {
             if ev is .StreamReset { id: closed, error_code } && closed.raw() == id.raw() { return .Some(error_code) }
             if ev is .ConnectionClosed { .. } { return .None }
             if ev is .StreamStopSending { id: closed, error_code } && closed.raw() == id.raw() &&
                 error_code != files.SUPERSEDED_RESET { return .None }
+            if (ev is .StreamReadable { id: ready, .. } | .StreamWritable { id: ready }) &&
+                ready.raw() == id.raw() { retry = true }
         }
+        if pump.done() || session.is_closed() { break }
+        if progress || retry { continue }
+        session.set_address_check_active(reply.load(.Acquire))
+        let deadline = session.next_wakeup_ns()
+        if deadline is .Some(at) && at <= std.sys.Clock.now() { continue }
+        local_closed = wait_client(session, io, pump.interests(io), local_closed, deadline)?
     }
     .None
 }
@@ -54,14 +66,14 @@ priv fn work_stream(mut session: quic.Client, inbox: std.sync.Channel<link.Strea
 
 priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Outcome
     needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, quic.Native,
-        std.tasks.Tasks, std.sys.Process, forward.Posix } fails { std.sys.IoError, quic.Error } {
+        std.tasks.Tasks, std.sys.Process, forward.Posix, winconsole.Native } fails { std.sys.IoError, quic.Error } {
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
     let (id, io) = work_stream(mut session, inbox)?
     scope {
         let worker = fork { run_command(inbox, cmd, job) }
         // After handoff even a failed opener may have reached the host.
-        let transport: Option<Option<u64>> = try drive(move io, mut session, id)
+        let transport: Option<Option<u64>> = try drive(move io, mut session, id, std.sync.Atomic.new(true))
         let outcome = worker.join_ok()
         if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Busy | .Refused | .NotStarted) { return .Unknown }
         outcome
@@ -82,13 +94,13 @@ priv fn compare_files(inbox: std.sync.Channel<link.Stream>, plan: files.Plan) ->
 
 priv fn check_copy(mut session: quic.Client, plan: files.Plan) -> files.Verification
     needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, quic.Native,
-        std.tasks.Tasks, std.os.Libc, files.Native } fails { std.sys.IoError, quic.Error } {
+        std.tasks.Tasks, std.os.Libc, files.Native, forward.Posix, winconsole.Native } fails { std.sys.IoError, quic.Error } {
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
     let (id, io) = work_stream(mut session, inbox)?
     scope {
         let worker = fork { compare_files(inbox, plan) }
-        let transport: Option<Option<u64>> = try drive(move io, mut session, id)
+        let transport: Option<Option<u64>> = try drive(move io, mut session, id, std.sync.Atomic.new(true))
         let result = worker.join_ok()
         if (transport.is_none() || transport is .Some(.Some(_))) && (result is .Matches | .Differs) {
             return .Inconclusive

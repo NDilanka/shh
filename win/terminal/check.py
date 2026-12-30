@@ -4,8 +4,10 @@ from ctypes import wintypes as w
 import io
 import msvcrt
 import os
+from queue import Queue, Empty
 import subprocess
 import sys
+from threading import Thread
 
 
 class Point(ctypes.Structure):
@@ -50,6 +52,15 @@ def flags(file):
     value = w.DWORD()
     assert kernel.GetConsoleMode(handle(file), ctypes.byref(value))
     return value.value
+
+
+def probe_line(proc, phase):
+    line = Queue(1)
+    Thread(target=lambda: line.put(proc.stderr.readline()), daemon=True).start()
+    try:
+        return line.get(timeout=7).strip()
+    except Empty as exc:
+        raise AssertionError(f"probe did not report {phase}, process status {proc.poll()}") from exc
 
 
 def keyboard(file, text):
@@ -98,7 +109,7 @@ def inspect_and_resize(screen, probe=None):
         resize = f"\x1b[8;{rect.bottom - rect.top + 1};{rect.right - rect.left + 1}t"
         assert kernel.WriteConsoleW(output, resize, len(resize), ctypes.byref(count), None)
         assert count.value == len(resize)
-        assert probe.stderr.readline().strip() == b"resized", probe.wait(timeout=3)
+        assert probe_line(probe, "resize") == b"resized", probe.poll()
     else:
         assert kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
@@ -121,7 +132,7 @@ def run(exe, mode, expected):
         proc = subprocess.Popen([exe, mode], stdin=source, stdout=out, stderr=subprocess.PIPE)
         try:
             if mode != "reset":
-                assert proc.stderr.readline().strip() == b"ready", proc.poll()
+                assert probe_line(proc, "initial paint") == b"ready", proc.poll()
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
                 if alternate:
@@ -132,7 +143,7 @@ def run(exe, mode, expected):
                     keyboard(source, "a\x03\u2713")
                 else:
                     keyboard(source, "\x03")
-            assert proc.wait(timeout=10) == expected, (mode, proc.returncode)
+            assert proc.wait(timeout=10) == expected, (mode, proc.returncode, proc.stderr.read().decode(errors="replace"))
             assert state() == before, (mode, "mode or code page not restored", state(), before)
             if alternate:
                 restored = main_snapshot(out)
@@ -143,17 +154,20 @@ def run(exe, mode, expected):
                 proc.wait(timeout=5)
 
 
-if len(sys.argv) == 2:
+def check(exe):
     assert ctypes.sizeof(Event) == 20
     for case, code in [("normal", 0), ("cancel", 22), ("reset", 19),
                        ("alt-normal", 0), ("alt-cancel", 22), ("alt-reset", 19)]:
-        p = subprocess.run([sys.executable, __file__, sys.argv[1], case, str(code)], timeout=25,
+        p = subprocess.run([sys.executable, __file__, exe, case, str(code)], timeout=25,
                            creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
         assert p.returncode == 0, (case, p.stderr.decode(errors="replace"))
         print(case, "passed with original console modes and code pages")
         if case.startswith("alt-"):
             print("Alternate draw and two-row resize preserved main text and cursor")
-    assert subprocess.run([sys.argv[1], "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
+    assert subprocess.run([exe, "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
     print("Non-console input and output refused")
-else:
-    run(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        check(sys.argv[1])
+    else:
+        run(sys.argv[1], sys.argv[2], int(sys.argv[3]))

@@ -21,14 +21,15 @@ priv struct Fenced {
     priv replied: bool = false
 }
 
-priv layer UploadHandover(claims: std.sync.Channel<ClaimQuery>, reply: std.sync.Channel<ClaimReply>, slot: u64)
-    : files.Handover needs { std.sys.Clock } {
+priv layer UploadHandover(claims: std.sync.Channel<ClaimQuery>, reply: std.sync.Channel<ClaimReply>, slot: u64, wake: i32)
+    : files.Handover needs { std.sys.Clock, std.os.EpollSys } {
     fn cancel_if_silent(request: files.CancelRequest) -> files.CancelResult {
         let issued = std.sys.Clock.now()
         let expires = std.num.min(issued + 2_000_000_000, request.expires_ns)
         if expires <= issued { return .Unconfirmed }
         let query = ClaimQuery { request, slot, issued, expires }
         if !(claims.try_send(move query) is .Ok(_)) { return .Unconfirmed }
+        notify_host(wake)
         let end = expires + request.drain_ns
         loop {
             let now = std.sys.Clock.now()

@@ -1,0 +1,95 @@
+namespace term
+
+@derive(Copy)
+pub struct WorkerVersions {
+    pub control: u32
+    pub records: u32
+}
+
+pub enum WorkerInspection {
+    Live { versions: WorkerVersions, program: str, file_device: u64, file_inode: u64 }
+    Unknown { records: Option<u32> }
+}
+
+priv const CONTROL_VERSION: u32 = 1
+priv const RECORD_VERSION: u32 = 1
+priv const FROZEN_WORKER_SHA256: str = "ba06e14dbd26fe5732b8c1d7a3f24ed6369f854d50956c5a802ed5f09c35b8df"
+
+pub fn worker_compatible(v: WorkerVersions) -> bool {
+    v.records == RECORD_VERSION && (v.control == 0 || v.control == CONTROL_VERSION)
+}
+
+pub fn saved_worker_version(worker: link.Worker) -> Option<u32> needs { std.os.Libc } {
+    if (try versioned_launch(worker)).is_ok() { .Some(RECORD_VERSION) } else { .None }
+}
+
+priv fn versioned_launch(worker: link.Worker) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = record_dir(worker)?
+    defer dir.close_quiet()
+    launch(dir, worker)?
+}
+
+priv fn publish_control(worker: link.Worker, launch_text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = record_dir(worker)?
+    defer dir.close_quiet()
+    if launch(dir, worker)? != launch_text { fail invalid_record() }
+    let pid = std.os.current_pid()
+    publish(dir, "${leaf(worker)}.control", "shh-terminal-control\n$CONTROL_VERSION\n$pid\n$launch_text")?
+}
+
+pub fn inspect_worker(worker: link.Worker) -> WorkerInspection needs { Sys, std.os.Libc, std.sys.Fs } {
+    let records = saved_worker_version(worker)
+    if records.is_some() {
+        let live: Option<WorkerInspection> = try inspect_live(worker)
+        if live is .Some(info) { return info }
+    }
+    .Unknown { records }
+}
+
+priv fn inspect_live(worker: link.Worker) -> WorkerInspection needs { Sys, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let dir = record_dir(worker)?
+    defer dir.close_quiet()
+    let saved = launch(dir, worker)?
+    let fd = Sys.unix(worker.socket, 0)
+    if fd < 0 { fail invalid_record() }
+    defer { let _ = Sys.close(fd) }
+    let pid = Sys.peer_pid(fd)
+    if pid <= 0 { fail invalid_record() }
+    let pin = Sys.pin_process(pid)
+    if pin < 0 { fail invalid_record() }
+    defer { let _ = Sys.close(pin) }
+    let exe = "/proc/$pid/exe"
+    let program = std.sys.Fs.read_link(exe)?
+    let image = std.os.open(exe, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+    defer std.os.close_quiet(move image)
+    let file = std.sys.Fs.stat_fd(image)?
+    let marker = "${leaf(worker)}.control"
+    let control = if absent(dir, marker) {
+        // A missing declaration alone never identifies an unversioned worker.
+        if file.len != 1407048 { fail invalid_record() }
+        let bytes = std.bytes.Bytes.zeroed(file.len)
+        let offset: u64 = 0
+        while offset < file.len {
+            let n = image.read(mut bytes.slice_mut(offset, file.len))?
+            if n == 0 { fail invalid_record() }
+            offset += n
+        }
+        if std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != FROZEN_WORKER_SHA256 { fail invalid_record() }
+        0u32
+    } else {
+        let text = read_record(dir, marker)?
+        let fields = text.split("\n")
+        if fields.len() < 4 { fail invalid_record() }
+        let version = std.num.parse_u64(fields[1]) ?? 0
+        if version == 0 || version > std.u32.MAX.to_u64() ||
+            text != "shh-terminal-control\n$version\n$pid\n$saved" { fail invalid_record() }
+        version.to_u32()
+    }
+    let current = std.os.open(exe, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+    defer std.os.close_quiet(move current)
+    let after = std.sys.Fs.stat_fd(current)?
+    if after.dev != file.dev || after.inode != file.inode || Sys.peer_live(fd, pin) != 0 { fail invalid_record() }
+    .Live { versions: WorkerVersions { control, records: RECORD_VERSION },
+        program, file_device: file.dev, file_inode: file.inode }
+}

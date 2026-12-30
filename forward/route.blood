@@ -189,7 +189,7 @@ pub fn Bindings.serve(mut b: Bindings, mut stream: link.Stream, request: link.Re
         notice.push_u16_be(b.listener.port)
         stream.send(notice.view_of())?
     }
-    multiplex(mut stream, b.listener.fd, route, ports, cancel)?
+    multiplex(mut stream, b.listener.fd, route, ports, cancel, { _pending => () })?
     b.listener.close()
     b.retired = true
 }
@@ -214,7 +214,7 @@ pub fn Ports.close(move p: Ports) needs { Posix } {
     let Ports { .. } = move p
 }
 
-priv fn attach_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: u16 -> ())
+priv fn attach_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: u16 -> (), pending: bool -> ())
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
     if p.route.reverse {
         let notice = std.bytes.Bytes.new()
@@ -231,14 +231,20 @@ priv fn attach_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: 
     } else {
         ready(p.listener.port)
     }
-    multiplex(mut stream, p.listener.fd, p.route, [], cancel)?
+    multiplex(mut stream, p.listener.fd, p.route, [], cancel, pending)?
 }
 
 /// Only an authenticated, accepted stream enters here. Resume requests the
 /// identical listener, never an old client socket or an outstanding write.
 pub fn run_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: u16 -> ()) -> link.Continuation
     needs { Posix, std.sys.Net, std.sys.Process } {
-    attach_ports(mut p, mut stream, cancel, ready) catch {
+    run_ports_observed(mut p, mut stream, cancel, ready, { _pending => () })
+}
+
+/// Report outstanding peer decisions and credit, not idle open sockets.
+pub fn run_ports_observed(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: u16 -> (), pending: bool -> ())
+    -> link.Continuation needs { Posix, std.sys.Net, std.sys.Process } {
+    attach_ports(mut p, mut stream, cancel, ready, pending) catch {
         Error.Unknown | std.sys.IoError { .. } => {
             let (kind, params) = p.opener()
             return .Resume { kind: move kind, params: move params }
@@ -255,5 +261,5 @@ pub fn forward_ports(mut stream: link.Stream, route: Route, cancel: i32, ready: 
     let (kind, params) = p.opener()
     stream.open(kind, params)?
     if stream.reply()? is .Refuse { .. } { fail .Refused }
-    attach_ports(mut p, mut stream, cancel, ready)?
+    attach_ports(mut p, mut stream, cancel, ready, { _pending => () })?
 }

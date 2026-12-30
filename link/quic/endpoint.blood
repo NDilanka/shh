@@ -15,6 +15,7 @@ priv const RX_DATAGRAM_MAX: u64 = 65_536u64
 priv const SERVER_SCID_LEN: u64 = 16u64
 priv const SERVER_MAX_EVENTS: u64 = 65_536u64
 priv const NS_PER_MS: u64 = 1_000_000u64
+priv const ADDRESS_CHECK_NS: u64 = 250_000_000
 
 priv fn ms_to_ns_sat(ms: u64) -> u64 {
     std.u64.saturating_mul(ms, NS_PER_MS)
@@ -35,6 +36,10 @@ priv fn deadline_wait_ms(now_ns: u64, deadline_ns: u64, cap_ms: u64) -> Option<u
     let rem_ms = (deadline_ns - now_ns) / NS_PER_MS
     let ms = if rem_ms == 0u64 { 1u64 } else { rem_ms }
     .Some(if ms > cap_ms { cap_ms } else { ms })
+}
+
+priv fn earlier_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if b is .Some(next) { .Some(std.num.min(a ?? next, next)) } else { a }
 }
 
 priv fn io_err(e: std.sys.IoError) -> Error {
@@ -125,6 +130,10 @@ pub linear struct Client {
     priv local: std.sys.SocketAddr,
     priv remote: std.sys.SocketAddr,
     priv next_interface_check: u64 = 0,
+    priv address_fd: i32,
+    priv address_check_active: bool = false,
+    priv address_retry: bool = false,
+    priv write_pending: bool = false,
     priv is_native: bool,
     priv is_connected: bool,
     priv fast_rx: bool,
@@ -173,6 +182,7 @@ priv fn Client.open_unconnected(
     let tx_lens: Vec<u32> = Vec.with_capacity(TX_INIT_PACKETS)
     for _ in 0..TX_INIT_PACKETS { tx_lens.push(0u32) }
     let rx_buf = if fast_rx { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(RX_DATAGRAM_MAX) }
+    let address_fd = if std.os.linux() && is_native && follows_address(local) { Native.address_open() } else { -1 }
     Client {
         sock: move sock,
         poller: move poller,
@@ -180,6 +190,7 @@ priv fn Client.open_unconnected(
         conn: move conn,
         local,
         remote,
+        address_fd,
         is_native,
         is_connected,
         fast_rx,
@@ -197,8 +208,18 @@ pub fn Client.connect(
     remote: std.sys.SocketAddr,
     config: ClientConfig,
 ) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    Client.connect_until(remote, config, .None)?
+}
+
+/// An absolute monotonic deadline limits the existing TLS handshake timeout.
+pub fn Client.connect_until(
+    remote: std.sys.SocketAddr,
+    config: ClientConfig,
+    deadline_ns: Option<u64>,
+) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if deadline_ns.is_some() { before_deadline(deadline_ns, std.sys.Clock.now())? }
     let sock = std.sys.bind_udp(config.local) catch { e => fail io_err(e) }
-    Client.connect_bound(move sock, remote, config)?
+    Client.connect_bound_until(move sock, remote, config, deadline_ns)?
 }
 
 /// Keep an ephemeral source port reserved while a relay sets up its return route.
@@ -207,11 +228,21 @@ pub fn Client.connect_bound(
     remote: std.sys.SocketAddr,
     config: ClientConfig,
 ) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    Client.connect_bound_until(move sock, remote, config, .None)?
+}
+
+priv fn Client.connect_bound_until(
+    move sock: std.os.Fd,
+    remote: std.sys.SocketAddr,
+    config: ClientConfig,
+    deadline_ns: Option<u64>,
+) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let now = std.sys.Clock.now()
     let client = Client.open_unconnected(move sock, remote, config, now)?
     errdefer client.destroy()
 
     let deadline = handshake_deadline_ns(now, config.transport.handshake_timeout_ms)
+    if deadline_ns.is_some() { before_deadline(deadline_ns, std.sys.Clock.now())? }
     client.flush()?
     while !client.conn.is_handshake_completed() {
         let wait_ms = match deadline {
@@ -223,8 +254,9 @@ pub fn Client.connect_bound(
             }
             .None => 50u64
         }
-        client.drive_once(wait_ms)?
+        client.drive_before(wait_ms, deadline_ns)?
     }
+    if deadline_ns.is_some() { before_deadline(deadline_ns, std.sys.Clock.now())? }
     validate_client_alpn(config.alpn, client.conn.negotiated_alpn())?
     client
 }
@@ -234,6 +266,39 @@ pub fn Client.local_addr(c: Client) -> std.sys.SocketAddr { c.local }
 
 /// Returns the remote server UDP socket address.
 pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.remote }
+
+/// Borrow the UDP socket until the next drive, migration or close. Readiness only.
+pub fn Client.wait_fd(c: view Client) -> std.os.BorrowedFd from { c } {
+    c.sock.borrow()
+}
+
+@derive(Copy)
+pub struct AddressWaitFd {
+    priv fd: i32
+}
+
+pub fn AddressWaitFd.raw_fd(fd: AddressWaitFd) -> i32 { fd.fd }
+
+/// Readiness only. The client owns and drains the Linux route notification socket.
+pub fn Client.address_wait_fd(c: view Client) -> Option<AddressWaitFd> from { c } {
+    if c.address_fd < 0 { .None } else { .Some(AddressWaitFd { fd: c.address_fd }) }
+}
+
+pub fn Client.set_address_check_active(mut c: Client, active: bool) {
+    c.address_check_active = active
+}
+
+/// An absolute monotonic deadline; zero denotes runnable work and None denotes no timer.
+pub fn Client.next_wakeup_ns(c: view Client) -> Option<u64> needs { Native } {
+    if c.write_pending || Native.has_events(conn_raw_ptr(c.conn)) != 0 { return .Some(0) }
+    if c.is_closed() { return .None }
+    let expiry = c.conn.next_expiry_ns()
+    if follows_address(c.local) && c.conn.is_handshake_completed() &&
+        (c.next_interface_check == 0 || c.periodic_address_check()) {
+        return earlier_deadline(expiry, .Some(c.next_interface_check))
+    }
+    expiry
+}
 
 /// Returns the ALPN protocol negotiated during the TLS 1.3 handshake.
 pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { Native } { c.conn.negotiated_alpn() }
@@ -265,7 +330,9 @@ pub fn Client.open_uni_stream(mut c: Client) -> StreamId needs { Native } fails 
 
 /// Queues `data` on `id` without blocking; call `flush()` or `drive_once()` to transmit.
 pub fn Client.stream_write(mut c: Client, id: StreamId, data: [u8], fin: bool) -> u64 needs { Native } fails { Error } {
-    c.conn.stream_write(id, data, fin)?
+    let n = c.conn.stream_write(id, data, fin)?
+    if n > 0 || (fin && data.is_empty()) { c.write_pending = true }
+    n
 }
 
 /// Writes all of `data` (and optional `fin`) onto `id`, pumping UDP packets until fully queued and flushed.
@@ -316,7 +383,9 @@ pub fn Client.stream_read(
     mut out: std.bytes.Bytes,
     max_bytes: u64,
 ) -> StreamRead needs { Native } fails { Error } {
-    c.conn.stream_read(id, mut out, max_bytes)?
+    let result = c.conn.stream_read(id, mut out, max_bytes)?
+    if result.bytes_read > 0 { c.write_pending = true }
+    result
 }
 
 /// Drives the connection until stream `id` reaches FIN (or `max_bytes` are read), appending to `out`.
@@ -327,18 +396,41 @@ pub fn Client.stream_read_to_end(
     max_bytes: u64,
     timeout_ms: u64,
 ) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
-    let start_len = out.len()
     let deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    c.read_to_end(mut out, id, max_bytes, deadline, .None)?
+}
+
+/// Like `stream_read_to_end`, but requires the read to finish before the absolute deadline.
+pub fn Client.stream_read_to_end_until(
+    mut c: Client,
+    id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    c.read_to_end(mut out, id, max_bytes, deadline_ns, .Some(deadline_ns))?
+}
+
+priv fn Client.read_to_end(
+    mut c: Client,
+    mut out: std.bytes.Bytes,
+    id: StreamId,
+    max_bytes: u64,
+    deadline: u64,
+    cutoff: Option<u64>,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let start_len = out.len()
     loop {
+        if cutoff.is_some() { before_deadline(cutoff, std.sys.Clock.now())? }
         let remaining = max_bytes - (out.len() - start_len)
-        let r = c.conn.stream_read(id, mut out, remaining)?
+        let r = c.stream_read(id, mut out, remaining)?
         if r.fin || (out.len() - start_len) >= max_bytes {
             return out.len() - start_len
         }
         let .Some(wait_ms) = deadline_wait_ms(std.sys.Clock.now(), deadline, 20u64) else {
             fail .Timeout
         }
-        c.drive_once(wait_ms)?
+        c.drive_before(wait_ms, cutoff)?
     }
 }
 
@@ -396,6 +488,7 @@ pub fn Client.next_event(mut c: Client) -> Option<Event> needs { Native } {
 
 /// Flushes all ready outgoing QUIC packets onto the UDP socket in batches.
 pub fn Client.flush(mut c: Client) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.write_pending = false
     let now = std.sys.Clock.now()
     loop {
         let cap_pkts = c.tx_batch_cap
@@ -504,16 +597,39 @@ pub fn Client.migrate(mut c: Client, address: std.sys.SocketAddr)
     let old = std.mem.replace(mut c.sock, move sock)
     std.sys.Net.close_quiet(move old)
     c.local = local
+    c.write_pending = true
 }
 
-priv fn Client.follow_address(mut c: Client) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn follows_address(addr: std.sys.SocketAddr) -> bool {
+    let .V4 { ip, .. } = addr else { return false }
+    ip.octets()[0] != 127
+}
+
+priv fn Client.periodic_address_check(c: Client) -> bool needs { Native } {
+    c.address_fd < 0 || c.address_check_active || c.address_retry ||
+        Native.address_check_active(conn_raw_ptr(c.conn)) != 0
+}
+
+priv fn Client.follow_address(mut c: Client, legacy_wait: bool) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !follows_address(c.local) || !c.conn.is_handshake_completed() || c.is_closed() { return }
     let .V4 { ip, .. } = c.local else { return }
-    if ip.octets()[0] == 127 { return }
+    let notice = if c.address_fd >= 0 { Native.address_drain(c.address_fd) } else { 0 }
+    if notice < 0 {
+        Native.address_close(c.address_fd)
+        c.address_fd = -1
+    }
     let now = std.sys.Clock.now()
-    if now < c.next_interface_check || !c.conn.is_handshake_completed() { return }
-    c.next_interface_check = now + 250_000_000
-    let addresses = std.sys.Net.local_addrs() ?? []
-    if addresses.contains(ip) { return }
+    if notice == 0 && c.next_interface_check != 0 &&
+        (now < c.next_interface_check || (!legacy_wait && !c.periodic_address_check())) { return }
+    c.next_interface_check = std.u64.saturating_add(now, ADDRESS_CHECK_NS)
+    let addresses = std.sys.Net.local_addrs() catch {
+        std.sys.IoError { .. } => { c.address_retry = true; return },
+    }
+    if addresses.contains(ip) {
+        c.address_retry = false
+        return
+    }
+    c.address_retry = true
     // Do not guess which interface a multi-homed client wants to move to.
     let candidates = addresses.filter { next => next.octets()[0] != 127 }
     if candidates.len() == 1 && replacement_address(candidates[0]) {
@@ -521,16 +637,31 @@ priv fn Client.follow_address(mut c: Client) needs { Native, std.sys.Net, std.sy
             Error.InvalidState { .. } | Error.IoError { .. } => return,
             e => fail e,
         }
+        c.address_retry = false
     }
+}
+
+priv fn before_deadline(deadline_ns: Option<u64>, now: u64) fails { Error } {
+    if deadline_ns is .Some(limit) && now >= limit { fail .Timeout }
 }
 
 pub fn Client.drive_once(
     mut c: Client,
     timeout_ms: u64,
 ) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
-    c.follow_address()?
+    c.drive_before(timeout_ms, .None)?
+}
+
+priv fn Client.drive_before(
+    mut c: Client,
+    timeout_ms: u64,
+    cutoff: Option<u64>,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if cutoff.is_some() { before_deadline(cutoff, std.sys.Clock.now())? }
+    c.follow_address(timeout_ms > 0)?
     c.flush()?
     let now = std.sys.Clock.now()
+    before_deadline(cutoff, now)?
     if c.drain_rx_now(now)? == 0 {
         let wait_ns = ms_to_ns_sat(timeout_ms)
         if c.conn.next_expiry_ns() is .Some(exp) {
@@ -544,14 +675,21 @@ pub fn Client.drive_once(
                 wait_ns = until_exp
             }
         }
+        if cutoff is .Some(limit) {
+            let before_wait = std.sys.Clock.now()
+            before_deadline(cutoff, before_wait)?
+            wait_ns = std.num.min(wait_ns, limit - before_wait)
+        }
         if wait_ns > 0 {
             let _ = std.sys.Poll.wait(mut c.poller, mut c.poll_events, .Some(wait_ns)) catch { e => fail io_err(e) }
         }
         let rx_now = std.sys.Clock.now()
+        before_deadline(cutoff, rx_now)?
         let _ = c.drain_rx_now(rx_now)?
     }
 
     let after = std.sys.Clock.now()
+    before_deadline(cutoff, after)?
     if c.conn.next_expiry_ns() is .Some(exp) && exp <= after {
         c.conn.handle_expiry(after)?
     }
@@ -595,7 +733,8 @@ pub fn Client.close(
 
 /// Releases all native QUIC, TLS, poller, and UDP socket resources without sending a close packet.
 pub fn Client.destroy(move c: Client) needs { Native, std.sys.Net, std.sys.Poll } {
-    let Client { sock, poller, tls, conn, .. } = move c
+    let Client { sock, poller, tls, conn, address_fd, .. } = move c
+    Native.address_close(address_fd)
     close_poller_quiet(mut poller)
     std.sys.Net.close_quiet(move sock)
     conn.destroy()
@@ -629,6 +768,7 @@ priv linear struct ServerPeer {
     connected_emitted: bool,
     emitted_closed: bool,
     tx_dirty: bool,
+    tx_backpressured: bool,
     events_dirty: bool,
 }
 
@@ -794,6 +934,28 @@ pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> {
     pop_bounded_event(mut s.events, mut s.event_head)
 }
 
+/// Borrow the UDP socket for readiness only, until the server is driven or closed.
+pub fn Server.wait_fd(s: view Server) -> std.os.BorrowedFd from { s } {
+    s.sock.borrow()
+}
+
+/// The first peer timer or pending work, in the same clock as `drive_once`.
+pub fn Server.next_wakeup_ns(s: view Server) -> Option<u64> needs { Native } {
+    if s.event_head < s.events.len() { return .Some(0) }
+    let deadline: Option<u64> = .None
+    for i in 0..s.peers.len() {
+        let p: view ServerPeer = s.peers[i]
+        if p.events_dirty || (p.tx_dirty && !p.tx_backpressured) { return .Some(0) }
+        deadline = earlier_deadline(deadline, p.conn.next_expiry_ns())
+    }
+    deadline
+}
+
+priv fn Server.want_tx(mut s: Server, slot: u64) {
+    s.peers[slot].tx_dirty = true
+    s.peers[slot].tx_backpressured = false
+}
+
 priv fn cid_in_list(list: Vec<ConnectionId>, target: ConnectionId) -> bool {
     for c in list {
         if c == target { return true }
@@ -848,7 +1010,7 @@ priv fn Server.drain_peer_events(mut s: Server, slot: u64) needs { Native } {
             .StreamOpened { id } => s.push_event(.StreamOpened { conn_id: cid, stream_id: id }),
             .StreamReadable { id, fin } => s.push_event(.StreamReadable { conn_id: cid, stream_id: id, fin }),
             .StreamWritable { id } => {
-                s.peers[slot].tx_dirty = true
+                s.want_tx(slot)
                 s.push_event(.StreamWritable { conn_id: cid, stream_id: id })
             }
             .StreamReset { id, error_code } => s.push_event(.StreamReset { conn_id: cid, stream_id: id, error_code }),
@@ -927,6 +1089,7 @@ priv fn Server.flush_slot(mut s: Server, slot: u64, now: u64) needs { Native, st
         if hit_backpressure || batch.packet_count < TX_BATCH_PACKETS { break }
     }
     s.peers[slot].tx_dirty = hit_backpressure
+    s.peers[slot].tx_backpressured = hit_backpressure
 }
 
 priv fn Server.remove_slot(mut s: Server, slot: u64, emit_closed: bool) needs { Native } {
@@ -1031,7 +1194,7 @@ priv fn server_ingest_packet(
         } catch { e => .Err(e) }
         match read_res {
             .Ok(true) => {
-                s.peers[slot].tx_dirty = true
+                s.want_tx(slot)
                 s.peers[slot].events_dirty = true
                 if conn_active_remote_addr(s.peers[slot].conn) is .Some(active) {
                     s.peers[slot].remote = active
@@ -1084,6 +1247,7 @@ priv fn server_ingest_packet(
                     connected_emitted: false,
                     emitted_closed: false,
                     tx_dirty: true,
+                    tx_backpressured: false,
                     events_dirty: true,
                 })
                 s.id_to_slot.insert(cid, slot)
@@ -1232,7 +1396,7 @@ pub fn Server.drive_once(
             .None => false,
         }
         if expired {
-            s.peers[i].tx_dirty = true
+            s.want_tx(i)
             s.peers[i].events_dirty = true
             let exp_res: Result<(), Error> = try {
                 s.peers[i].conn.handle_expiry(after)?
@@ -1258,14 +1422,14 @@ pub fn Server.drive_once(
 /// Opens a server-initiated bidirectional stream (`1, 5, 9, ...`) on `conn_id`.
 pub fn Server.open_bidi_stream(mut s: Server, conn_id: u64) -> StreamId needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
-    s.peers[slot].tx_dirty = true
+    s.want_tx(slot)
     s.peers[slot].conn.open_bidi_stream()?
 }
 
 /// Opens a server-initiated unidirectional stream (`3, 7, 11, ...`) on `conn_id`.
 pub fn Server.open_uni_stream(mut s: Server, conn_id: u64) -> StreamId needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
-    s.peers[slot].tx_dirty = true
+    s.want_tx(slot)
     s.peers[slot].conn.open_uni_stream()?
 }
 
@@ -1279,7 +1443,7 @@ pub fn Server.stream_write(
 ) -> u64 needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     let n = s.peers[slot].conn.stream_write(stream_id, data, fin)?
-    s.peers[slot].tx_dirty = true
+    if n > 0 || (fin && data.is_empty()) { s.want_tx(slot) }
     n
 }
 
@@ -1291,7 +1455,7 @@ pub fn Server.stream_finish(
 ) needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     s.peers[slot].conn.stream_finish(stream_id)?
-    s.peers[slot].tx_dirty = true
+    s.want_tx(slot)
 }
 
 /// Reads up to `max_bytes` from `stream_id` on `conn_id`, appending to `out`.
@@ -1304,7 +1468,7 @@ pub fn Server.stream_read(
 ) -> StreamRead needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     let r = s.peers[slot].conn.stream_read(stream_id, mut out, max_bytes)?
-    if r.bytes_read > 0 || r.fin { s.peers[slot].tx_dirty = true }
+    if r.bytes_read > 0 { s.want_tx(slot) }
     r
 }
 
@@ -1317,7 +1481,7 @@ pub fn Server.stream_reset(
 ) needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     s.peers[slot].conn.stream_reset(stream_id, app_error_code)?
-    s.peers[slot].tx_dirty = true
+    s.want_tx(slot)
 }
 
 /// Sends `STOP_SENDING(app_error_code)` on `stream_id` of `conn_id`.
@@ -1329,7 +1493,7 @@ pub fn Server.stream_stop_sending(
 ) needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     s.peers[slot].conn.stream_stop_sending(stream_id, app_error_code)?
-    s.peers[slot].tx_dirty = true
+    s.want_tx(slot)
 }
 
 /// Enqueues an RFC 9221 unreliable datagram on `conn_id`.
@@ -1340,7 +1504,7 @@ pub fn Server.send_datagram(
 ) needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     s.peers[slot].conn.send_datagram(data)?
-    s.peers[slot].tx_dirty = true
+    s.want_tx(slot)
 }
 
 /// Pops the next received RFC 9221 unreliable datagram from `conn_id` into `out`.

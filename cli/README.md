@@ -52,6 +52,10 @@ A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you 
 
 On the host, `shhd remove DEVICE_ID` revokes access first. It returns 255 if cleanup cannot be confirmed. Check `shhd devices` for `cleanup pending` and affected terminal IDs. **A process may still be running.** The daemon retries cleanup, including before binding on restart. A valid but unconfirmed registration stays blocked for the removed device and unrelated devices cannot attach to it. Other authorized devices can still do their own work. Corrupt or unreadable registration data prevents startup.
 
+Before switching host versions, run the **candidate** `shhd terminal-workers --json` under the same host account. Accept the inventory only on exit 0 with one complete `{"workers":[...]}` JSON document. Busy or oversized registry snapshots fail without an inventory; interrupted output is not an inventory. The command releases the registry lock before probing workers or writing output. Known live workers report control and record versions, the executable path and its filesystem device/inode, and whether the candidate understands both versions. A worker that cannot be positively identified is `unknown`, not stopped. Do not remove old files while a live worker uses them or an unknown worker might, or assume this snapshot includes terminals created after it was taken. The command sends no terminal input, marks nothing stopped and does not change any registration.
+
+The exact frozen Linux worker from `b147d58a` has no control declaration and is compatible as control `0`, saved records `1`. This release's worker declares control `1` and uses the same saved record format. A copy of another unversioned build is not sufficient evidence for compatibility. The private check `cli/check_worker_update.py FROZEN_BUILD CANDIDATE_BUILD` verifies the same frozen shell PID and state across a host switch.
+
 Never delete registrations, locks or receipts to clear a warning. Isolate the disposable environment and verify the remaining work locally. These records track cleanup under a trusted account. They cannot protect against code that already controls that account.
 
 Manual setup budget, not measured: one install per machine, start the host, issue one invitation, copy it, switch devices once, run pair, paste at one hidden prompt, open the terminal, enter a verification command. That is ten actions including the switch and prompt response, seven from running unpaired endpoints. No extra confirmation or configuration edit. A script can feed the invitation on private stdin instead of typing it.
@@ -86,6 +90,8 @@ A confirmed busy result means this attempt did not start. No queue will run it l
 
 An authenticated identity-store busy reply occurs before a work stream starts. SHH retries only that sign-in reply, at most twice. If it is still busy, try the operation again later. A pairing that stops on this reply does not spend the invitation, although the original alias remains reserved. Use the same still-valid invitation with a different name. Do not remove the reserved record to make an uncertain pairing look new.
 
+The client uses one 15-second sign-in budget, including saved-alias access, TLS and authentication retries. It does not impose a time limit on running work or carry the initial cutoff into recovery. On a sign-in timeout before a work request, it says nothing started; after a missing work reply, the result stays unknown. A pairing timeout is different: enrollment may already have committed, and the alias stays reserved. Check on the host before requesting another invitation.
+
 An active download holds a local lock. A second download to that file exits 255 without writing to it. Let the original finish or stop it deliberately before retrying. The guarded upload and download protocol requires compatible versions at both ends.
 
 A device may keep up to 32 loopback listeners and the daemon up to 64. An idle listener does not hold a handler. The host allows at most 256 forwarded connections, and no single device can occupy more than 128. This preview still grants **one forwarding target per device**; it does not grant a range of remote ports.
@@ -109,3 +115,12 @@ python3 -B cli/check_busy_recovery.py --seconds 60
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.
 
 The registry test checks ordinary exits, removal races, worker reaping, corrupted registrations and missing stop records. It also interrupts just the private daemon twice while a live worker is unreachable, checks that a second device can still connect, then restores the worker socket and waits for confirmed removal.
+
+To check a worker across a host update, use the `build/` directory from the exact published `b147d58a` test package and the candidate's `build/` directory:
+
+```sh
+unshare --map-current-user --net --pid --mount-proc --fork --keep-caps \
+  python3 -B cli/check_worker_update.py /path/to/frozen/build "$PWD/build"
+```
+
+For idle CPU and context switches, run `python3 -B cli/check_idle.py --protocol shh --case CASE`. Use `zero`, `terminal`, `forward`, `many` (32 listeners for one device and one for another), or `silent` (an open forwarded TCP connection without payload). The private OpenSSH control uses `--protocol ssh --nss /path/to/libnss_wrapper.so` with disposable account records, keys and a listener on the same private cable. For 33 listeners, OpenSSH uses one login with 33 `-L` options; SHH uses separate paired connections. Counters include all private process descendants, separately for each side, and report process, thread and transport counts. Context switches are a measure of scheduling activity, not a count of kernel wake events. `--seconds 3` is a fixture pilot; use the default 60-second interval for comparison.

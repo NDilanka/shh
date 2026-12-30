@@ -15,6 +15,19 @@ pub fn Pump.done(p: Pump) -> bool { p.delivered && p.sent }
 
 pub fn Pump.new() -> Pump { Pump {} }
 
+@derive(Copy)
+pub struct BridgeInterest {
+    pub read: bool
+    pub write: bool
+}
+
+pub fn Pump.interests(p: view Pump, io: view link.Stream) -> BridgeInterest {
+    BridgeInterest {
+        read: !p.sent && p.offset == p.outbound.len(),
+        write: !p.delivered && (io.pending() || !p.inbound.is_empty() || p.received),
+    }
+}
+
 priv fn Pump.deliver(mut p: Pump, mut io: link.Stream) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     if p.delivered { return false }
     if io.pending() { io.flush()? }

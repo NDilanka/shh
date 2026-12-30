@@ -43,7 +43,7 @@ priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuat
     .Done { status: 0 }
 }
 
-priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuation
+priv fn Feature.run(mut f: Feature, mut stream: link.Stream, reply: std.sync.Atomic<bool>) -> link.Continuation
     needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
         terminal.HostSys, std.os.ExitCleanup, winconsole.Native, std.tasks.Tasks } {
     let active = std.mem.replace(mut f, .Sessions(false))
@@ -54,7 +54,7 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
             show_sessions(mut stream, detached) ?? .Unknown
         },
         .Terminal(t) => {
-            let result = term.run(mut t, mut stream)
+            let result = term.run_observed(mut t, mut stream) { pending => reply.store(pending, .Release) }
             let old = std.mem.replace(mut f, .Terminal(move t))
             old.close()
             move result
@@ -77,7 +77,8 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
         },
         .Ports(p) => {
             if std.os.target() is .Windows { p.close(); return .Unknown }
-            let result = forward.run_ports(mut p, mut stream, -1) { _port => () }
+            let result = forward.run_ports_observed(mut p, mut stream, -1, { _port => () },
+                { pending => reply.store(pending, .Release) })
             let old = std.mem.replace(mut f, .Ports(move p))
             old.close()
             move result
@@ -86,15 +87,21 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
 }
 
 @derive(Copy)
-priv enum LinkReady { Ready, Busy, Failed }
+priv enum LinkReady { Ready, Busy, TimedOut, Failed }
 
 priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, local: std.sys.SocketAddr,
-    ready: std.sync.Channel<LinkReady>) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
+    ready: std.sync.Channel<LinkReady>, deadline: Option<u64>, reply: std.sync.Atomic<bool>)
+    -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
+        forward.Posix, winconsole.Native }
     fails { std.sys.IoError, quic.Error, handshake.Error } {
     errdefer { let _ = ready.try_send(.Failed) }
-    let session = handshake.dial(login, local) catch {
+    let session = handshake.dial_until(login, local, deadline) catch {
         handshake.Error.Busy => {
             let _ = ready.send(.Busy)
+            return .None
+        },
+        handshake.Error.TimedOut | quic.Error.Timeout => {
+            let _ = ready.send(.TimedOut)
             return .None
         },
         _ => ?,
@@ -103,10 +110,10 @@ priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, lo
     let id = session.open_bidi_stream()?
     let io = inbox.recv() catch { _ => fail handshake.Error.Unknown }
     let _ = ready.send(.Ready)
-    drive(move io, mut session, id)?
+    drive(move io, mut session, id, reply)?
 }
 
-priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>)
+priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>, deadline: Option<u64>)
     -> link.Continuation needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
         std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
         terminal.HostSys, std.os.ExitCleanup, winconsole.Native }
@@ -115,6 +122,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
     defer ready.release()
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
+    let reply = std.sync.Atomic.new(true)
     let (stream, io) = link.pair()?
     errdefer stream.close()
     io.set_nonblocking(true) catch { e => { io.close(); fail e } }
@@ -127,17 +135,19 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
     }
     scope {
         let wire = fork {
-            let transport: Option<Option<u64>> = try connect(inbox, login, local, ready)
+            let transport: Option<Option<u64>> = try connect(inbox, login, local, ready, deadline, reply)
             transport
         }
         let sign_in = ready.recv() ?? LinkReady.Failed
-        let answer: link.Continuation = if sign_in is .Busy {
+        let answer: link.Continuation = if deadline.is_some() && sign_in is .Busy {
             .Done { status: if f is .Sessions(true) { 255 } else { error("host identity store busy. Nothing started. Try again.") } }
+        } else if deadline.is_some() && sign_in is .TimedOut {
+            .Done { status: if f is .Sessions(true) { 255 } else { error("sign-in timed out. Nothing started. Try again.") } }
         } else if !(sign_in is .Ready) {
             .Unknown
         } else if (try stream.open(kind, params)).is_ok() {
             match (try stream.reply()) {
-                .Ok(.Accept) => f.run(mut stream),
+                .Ok(.Accept) => f.run(mut stream, reply),
                 .Ok(.Refuse { code: 503, .. }) => {
                     let tail = std.bytes.Bytes.new()
                     if (try stream.finish()).is_ok() && (try stream.read(mut tail, 1)) is .Ok(0) {
@@ -169,14 +179,15 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
     }
 }
 
-priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr) -> u8
+priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
         terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
     defer f.close()
     let (kind, params) = f.opener()
+    let initial_limit = Option.Some(deadline)
     loop {
-        let result = attempt(mut f, login, local, kind, params) ?? .Unknown
+        let result = attempt(mut f, login, local, kind, params, initial_limit) ?? .Unknown
         match move result {
             .Done { status } => return status,
             .Unknown => {
@@ -189,19 +200,21 @@ priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAd
                 if !(f is .Terminal(_) && next == "attach") && !(f is .Ports(_) && next == kind) { return 255 }
                 kind = move next
                 params = move more
+                // Recovery is a new sign-in, not part of the original connection budget.
+                initial_limit = .None
             }
         }
     }
 }
 
-priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr) -> u8
+priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
         terminal.HostSys, std.os.ExitCleanup, std.sys.Env, winconsole.Native } {
     let f: Feature = match cmd.action {
         .List => .Sessions(false),
         .Terminal | .Attach(_) => {
-            let _ = session(.Sessions(true), login, local)
+            let _ = session(.Sessions(true), login, local, deadline)
             let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
             let mode: term.Mode = if id.is_empty() { .Create } else { .Attach }
             let client = term.Client.start(mode, id) ?? return error("cannot open a terminal. Use an interactive console.")
@@ -219,5 +232,5 @@ priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr)
         }
         _ => return 255,
     }
-    session(move f, login, local)
+    session(move f, login, local, deadline)
 }

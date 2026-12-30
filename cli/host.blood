@@ -7,6 +7,8 @@ priv linear struct Lane {
     priv id: quic.StreamId
     priv pump: handshake.Pump
     priv finished: bool
+    priv ready: bool = true
+    priv hangup: bool = false
 }
 
 priv fn drop_lane(move lane: Lane) needs { std.sys.Net } {
@@ -63,8 +65,8 @@ priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, now: u64,
 }
 
 // A stalled worker must not block QUIC progress for other devices.
-priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>)
-    needs { std.os.Libc, std.sys.Fs, term.Sys } {
+priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>, wake: i32)
+    needs { std.os.Libc, std.os.EpollSys, std.sys.Fs, term.Sys } {
     loop {
         let removal = requests.recv() ?? return
         let result: Option<Vec<str>> = try { stop_terminals(root, removal) catch {
@@ -73,6 +75,7 @@ priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, resu
         } }
         let generation = if result.is_some() { removal.generation } else { 0 }
         let _ = results.send(generation)
+        notify_host(wake)
     }
 }
 
@@ -124,7 +127,13 @@ priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Se
         }
         if ev is .StreamClosed { conn_id, stream_id, .. } && stream_id.raw() == 4 {
             for i in 0..lanes.len() {
-                if lanes[i].peer == conn_id { lanes[i].finished = true }
+                if lanes[i].peer == conn_id { lanes[i].finished = true; lanes[i].ready = true }
+            }
+        }
+        if (ev is .StreamReadable { conn_id, stream_id, .. } | .StreamWritable { conn_id, stream_id }) &&
+            stream_id.raw() == 4 && opened.contains(conn_id) {
+            for i in 0..lanes.len() {
+                if lanes[i].peer == conn_id { lanes[i].ready = true }
             }
         }
         if ev is .StreamReadable { conn_id, stream_id, fin } {
@@ -175,8 +184,8 @@ priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Se
 }
 
 priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, shell: str, limit: i32,
-    children: std.sync.Channel<u32>, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>)
-    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll,
+    children: std.sync.Channel<u32>, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>, wake: i32)
+    needs { std.os.Libc, std.os.EpollSys, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll,
         Reaper, std.sys.Process, std.tasks.Tasks, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random }
     fails { handshake.Error, std.os.Errno, quic.Error } {
     let limits = Limits {}
@@ -185,9 +194,10 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
     defer writers.close()
     let claims = std.sync.Channel.new<ClaimQuery>(20)
     defer claims.release()
+    let completed = std.sync.Channel.new<u64>(224)
+    defer completed.release()
     let fenced: Map<u64, Fenced> = Map.new()
     let next_attempt: u64 = 1
-    let interests: Vec<forward.PortInterest> = []
     let peers: Map<u64, handshake.Peer> = Map.new()
     let active: Map<u64, link.Principal> = Map.new()
     let opened: Set<u64> = Set.new()
@@ -219,50 +229,47 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
     let lanes: Vec<Lane> = []
     defer std.Vec.drain_with(move lanes) { move lane => drop_lane(move lane) }
     let next_check: u64 = 0
-    let pending_cleanup = false
-    let progress = false
-    let ports = PortWork {}
+    let transport_ready = true
     loop {
         let now = std.sys.Clock.now()
+        while results.try_recv() is .Ok(generation) {
+            if generation == 0 { fail handshake.Error.Unknown }
+            retries.insert(generation, now + 1_000_000_000)
+        }
         if now >= next_check {
             reap(children, mut tracked)
-            while results.try_recv() is .Ok(generation) {
-                if generation == 0 { fail handshake.Error.Unknown }
-                retries.insert(generation, now + 1_000_000_000)
-            }
-            if cleanup(root, mut server, mut peers, active, requests, mut retries, now, mut limits.protected)? is .Some(pending) {
-                pending_cleanup = pending
-            }
+            let _ = cleanup(root, mut server, mut peers, active, requests, mut retries, now, mut limits.protected)?
             let seen = opened.items_view().to_vec()
             for id in seen {
                 if !peers.contains(id) { let _ = opened.remove(id) }
             }
             next_check = now + 200_000_000
         }
-        // An idle local forward has no host TCP work until its next UDP request.
-        let idle = lanes.len() == listeners.len() && opening.is_empty() && running.is_empty() &&
-            !pending_cleanup && !ports.connected
-        let now_poll = std.sys.Clock.now()
-        let next_deadline = std.num.min(next_check, ports.deadline ?? next_check)
-        let next_ms = (next_deadline - std.num.min(now_poll, next_deadline) + 999_999) / 1_000_000
-        let delay = if progress { 0 } else { std.num.min(next_ms, if idle { 100 } else { 2 }) }
-        if ports.connected && delay > 0 && !interests.is_empty() {
-            forward.wait_ports(interests, delay.to_i32()) catch { _ => fail handshake.Error.Unknown }
+        if transport_ready || (server.next_wakeup_ns() ?? std.u64.MAX) <= now {
             server.drive_once(0)?
-        } else {
-            server.drive_once(delay)?
         }
         now = std.sys.Clock.now()
-        progress = false
+        let deadline = Option.Some(next_check)
         let _ = server_events(root, machine, mut server, mut peers, mut active, mut opened, mut opening,
             mut lanes, mut limits, mut next_attempt, now)
+        let notices: Set<u64> = Set.new()
+        while completed.try_recv() is .Ok(attempt) { notices.insert(attempt) }
         let j: u64 = 0
         while j < running.len() {
             if !running[j].task.is_finished() {
+                if notices.contains(running[j].attempt) {
+                    // The notice is sent just before task outcome publication.
+                    running[j].join_check = now + 1_000_000
+                }
+                if running[j].join_check > now {
+                    deadline = nearest(deadline, .Some(running[j].join_check))
+                }
                 if running[j].deadline != 0 && now >= running[j].deadline {
                     let peer = running[j].peer
                     if peers.remove(peer).is_some() { server.close_conn(peer, 2, "reply timeout") ?? () }
+                    running[j].deadline = 0
                 }
+                if running[j].deadline != 0 { deadline = nearest(deadline, .Some(running[j].deadline)) }
                 j += 1
                 continue
             }
@@ -284,6 +291,9 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
             }
         }
         expire_claims(mut fenced, replies, now)
+        for id in fenced.keys_view() {
+            if fenced.lookup(id) is .Some(f) && !f.replied { deadline = nearest(deadline, .Some(f.deadline)) }
+        }
         if claims.try_recv() is .Ok(query) {
             let claim = query.request.claimant
             let authorized = if active.lookup(claim.connection) is .Some(who) {
@@ -304,12 +314,13 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                 confirm(mut server, peers, active, running, mut lanes, writers, mut fenced, query)
             } else { .Some(files.CancelResult.Unconfirmed) }
             if response is .Some(answer) { reply_claim(replies, query, answer) }
-            progress = true
+            deadline = .Some(0)
         }
         let i: u64 = 0
         while i < lanes.len() {
             let peer = lanes[i].peer
             let id = lanes[i].id
+            if !lanes[i].ready && peers.contains(peer) { i += 1; continue }
             let advanced: Option<bool> = if peers.contains(peer) {
                 try lanes[i].pump.host(mut lanes[i].stream, mut server, peer, id)
             } else { .None }
@@ -323,18 +334,30 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                     .Err(_) => break,
                 }
             } else {
-                progress = progress || (advanced ?? false)
+                lanes[i].ready = advanced ?? false
+                if lanes[i].ready { deadline = .Some(0) }
                 i += 1
             }
         }
         let k: u64 = 0
         while k < opening.len() {
             let peer = opening[k].peer
+            let open_end = opening[k].reader.deadline_ns()
+            if !opening[k].ready && now < open_end && peers.contains(peer) {
+                deadline = nearest(deadline, .Some(open_end))
+                k += 1
+                continue
+            }
+            opening[k].ready = false
             let step: Option<link.RequestStep> = if peers.contains(peer) {
                 let who = opening[k].principal.clone()
                 try opening[k].reader.step(mut opening[k].stream, who, now)
             } else { .None }
-            if step is .Some(.Pending) { k += 1; continue }
+            if step is .Some(.Pending) {
+                deadline = nearest(deadline, .Some(open_end))
+                k += 1
+                continue
+            }
             let .Ok(item) = move (try opening.remove(k)) else { break }
             let Opening { stream, attempt, principal, id, .. } = move item
             let _ = release_job(mut limits.reading, attempt)
@@ -385,23 +408,29 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                     continue
                 }
             }
-            let deadline = if kind is .Refusal { now + 2_000_000_000 } else { 0 }
+            let reply_end = if kind is .Refusal { now + 2_000_000_000 } else { 0 }
+            if reply_end != 0 { deadline = nearest(deadline, .Some(reply_end)) }
             while replies[slot].try_recv() is .Ok(_) { }
             let stream_id = id.raw()
             let conflict_only = kind is .Handover
-            let task = fork { dispatch(mail[slot], peer, attempt, owner, root, shell, limit, children, writers,
-                claims, replies[slot], slot, stream_id, conflict_only) }
-            running.push(Running { peer, attempt, stream: id, kind, deadline, slot, task: move task })
+            let task = fork {
+                let result = dispatch(mail[slot], peer, attempt, owner, root, shell, limit, children, writers,
+                    claims, replies[slot], slot, stream_id, conflict_only, wake)
+                let _ = completed.try_send(attempt)
+                notify_host(wake)
+                move result
+            }
+            running.push(Running { peer, attempt, stream: id, kind, deadline: reply_end, slot, task: move task })
         }
-        interests.clear()
-        ports = drive_listeners(root, mut listeners, peers, mut active, mut limits, now, mut interests)
-        progress = progress || ports.progress
+        drive_listeners(root, mut listeners, peers, mut active, mut limits, now)
+        deadline = nearest(deadline, server.next_wakeup_ns())
+        transport_ready = host_wait(server, wake, mut lanes, mut opening, mut listeners, deadline)?
     }
     }
 }
 
 priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
-    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock,
+    needs { std.os.Libc, std.os.EpollSys, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock,
         std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks, std.sys.Stdio,
         std.sys.Fs, std.sys.Random, files.Native, term.Sys, Reaper }
     fails { handshake.Error, std.os.Errno, quic.Error, std.sys.IoError } {
@@ -445,10 +474,13 @@ priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
     defer requests.release()
     let results = std.sync.Channel.new<u64>(32)
     defer results.release()
+    let signal = std.os.from_raw(std.os.EpollSys.eventfd(0, std.os.EFD_NONBLOCK_CLOEXEC)?)
+    defer std.os.close_quiet(move signal)
+    let wake = signal.borrow().raw_fd()
     let owner = std.perf.thread_id()
     scope {
         let cleaner = fork {
-            if std.perf.thread_id() != owner { maintenance(root, requests, results) }
+            if std.perf.thread_id() != owner { maintenance(root, requests, results, wake) }
         }
         defer {
             children.close(); requests.close(); results.close()
@@ -456,6 +488,6 @@ priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
         }
         if cleaner.is_finished() { fail handshake.Error.Unknown }
         std.sys.Stdio.eprintln("shhd: listening on $ip:$bound")
-        serve(root, machine, mut server, shell, limit, children, requests, results)?
+        serve(root, machine, mut server, shell, limit, children, requests, results, wake)?
     }
 }
