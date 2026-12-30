@@ -98,7 +98,7 @@ pub fn open_source(path: LocalPath) -> LocalSource needs { Native, std.os.Libc }
     // Export the agreed private mode, not a translation of the source DACL.
     let metadata = LocalMetadata { size: std.sys.stat_size(st).to_u64(), mode: 0o600,
         times: std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) } }
-    validate_metadata(metadata, metadata.size)?
+    validate_metadata(metadata)?
     LocalSource { file: move file, leaf: path.leaf.clone(), metadata, version,
         exclude: excluded, before: move observed, parent: path.identity }
 }

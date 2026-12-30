@@ -68,8 +68,10 @@ uint32_t shh_copy_child(uint64_t parent, const WCHAR *leaf, uint32_t units,
     }
     HANDLE h = NULL;
     IO_STATUS_BLOCK io;
+    ULONG sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    if (!directory && !create) sharing |= FILE_SHARE_DELETE;
     NTSTATUS status = NtCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &object, &io, NULL,
-        FILE_ATTRIBUTE_NORMAL, directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : 7,
+        FILE_ATTRIBUTE_NORMAL, sharing,
         create ? FILE_CREATE : FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
         (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE), NULL, 0);
     if (status == 0) *result = (uint64_t)(uintptr_t)h;

@@ -9,8 +9,8 @@ priv fn valid_time(t: std.os.Timespec) -> bool {
     t.sec >= 0 && t.sec <= 253402300799 && t.nsec >= 0 && t.nsec < 1000000000
 }
 
-pub fn validate_metadata(metadata: LocalMetadata, size: u64) fails { Error } {
-    if metadata.size != size || size > FILE_LIMIT { fail .Unsupported }
+pub fn validate_metadata(metadata: LocalMetadata) fails { Error } {
+    if metadata.size > FILE_LIMIT { fail .Unsupported }
     if metadata.mode != 0o600 || !valid_time(metadata.times.access) || !valid_time(metadata.times.modified) {
         fail .Metadata
     }
@@ -55,9 +55,13 @@ priv fn recheck(path: LocalPath, stage: LocalStage) needs { Native, std.os.Libc 
         || !same_stat(held.info, partial.fstatat_bytes(stage.leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
 }
 
-priv fn denied_rename(rc: u32) -> Option<Error> {
+priv fn in_use(stage: LocalStage) -> Error {
+    if stage.resume.is_some() { .InUse } else { .InUseNoResume }
+}
+
+priv fn denied_rename(rc: u32, stage: LocalStage) -> Option<Error> {
     match rc {
-        0xc0000043 | 0xc0000243 => .Some(.InUse),
+        0xc0000043 | 0xc0000243 => .Some(in_use(stage)),
         0xc0000035 => .Some(.Changed),
         0xc0000022 | 0xc0000121 => .Some(.Denied),
         _ => .None,
@@ -68,15 +72,18 @@ priv fn denied_rename(rc: u32) -> Option<Error> {
 /// All handles and the writer lock remain owned by the caller.
 pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     -> Publication needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
-    validate_metadata(metadata, stage.size)?
+    validate_metadata(metadata)?
+    if metadata.size != stage.size { fail .Changed }
     recheck(path, stage)?
     if std.sys.stat_size(stage.file.fstat()?).to_u64() != stage.size { fail .Changed }
-    if !ea(stage.file, TOKEN, stage.token, false)? || !ea(stage.file, BINDING, stage.binding, false)? { fail .Changed }
+    if stage.resume is .Some(proof) {
+        if !ea(stage.file, TOKEN, proof.token, false)? || !ea(stage.file, BINDING, proof.binding, false)? { fail .Changed }
+    }
     // Acquire the source DELETE access before removing resume evidence.
     let handle = std.os.with_win32_handle(stage.file.borrow()) { h =>
         let next = Native.reopen(h, 0x110080, SHARE_ALL, OPEN_REPARSE)
         if next == INVALID {
-            if Native.error() == 32 { fail Error.InUse }
+            if Native.error() == 32 { fail in_use(stage) }
             fail Error.Denied
         }
         next
@@ -84,8 +91,10 @@ pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     defer { let _ = Native.close(handle) }
     if file_id(handle)? != stage.id { fail .Changed }
     set_times(stage.file, metadata.times)?
-    let _ = ea(stage.file, TOKEN, [], true)?
-    let _ = ea(stage.file, BINDING, [], true)?
+    if stage.resume.is_some() {
+        let _ = ea(stage.file, TOKEN, [], true)?
+        let _ = ea(stage.file, BINDING, [], true)?
+    }
     std.os.sync(stage.file)?
 
     let name = std.utf16.utf8_to_utf16(stage.leaf)
@@ -96,9 +105,9 @@ pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     let len = 20 + frame.length
     let rc = Native.rename(handle, mut reply, mut frame, len, 65)
     if rc == 0 { return .Installed }
-    if denied_rename(rc) is .Some(cause) {
+    if denied_rename(rc, stage) is .Some(cause) {
         // Only a definite rejection permits restoring the marker.
-        mark(stage.file, stage.token, stage.binding)?
+        if stage.resume is .Some(proof) { mark(stage.file, proof.token, proof.binding)? }
         fail cause
     }
     .Unknown

@@ -1,7 +1,10 @@
 namespace winfiles
 
-@derive(Copy, Eq)
-pub enum Error { Name, CaseAlias, Unsupported, Metadata, Unsafe, Busy, Changed, Denied, InUse, Unknown }
+@derive(Eq)
+pub enum Error {
+    Name, CaseAlias, Unsupported, Metadata, Unsafe, Busy, Changed, Denied, InUse, InUseNoResume, Unknown,
+    LocalPartial { path: str },
+}
 
 pub fn message(e: Error) -> str {
     match e {
@@ -14,6 +17,8 @@ pub fn message(e: Error) -> str {
         .Changed => "Source or destination changed. Check both files.",
         .Denied => "Windows refused access to the file or folder.",
         .InUse => "The file is in use. Nothing was replaced. Run the same command again to reuse what was copied.",
+        .InUseNoResume => "The file is in use. Nothing was replaced. This partial cannot be resumed.",
+        .LocalPartial { .. } => "The existing partial cannot be resumed.",
         .Unknown => "Copy not confirmed. The destination may already be complete.",
     }
 }

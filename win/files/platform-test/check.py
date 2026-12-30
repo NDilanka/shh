@@ -66,6 +66,11 @@ class TestCopyPlatform(unittest.TestCase):
         _, err = p.communicate(input=b"x", timeout=5)
         self.assertEqual(p.returncode, expected, err)
 
+    def partial_refusal(self, operation, *, dest=None, partial=None):
+        result = self.call(operation, 30, path=dest)
+        expected = self.partial if partial is None else partial
+        self.assertEqual(result.stderr.decode("utf-8").splitlines(), [str(expected)])
+
     def test_preflight_names_and_scope(self):
         self.call("path", path=str(self.dest).replace("\\", "/"))
         self.call("path", path=r".\target.bin")
@@ -168,12 +173,15 @@ class TestCopyPlatform(unittest.TestCase):
         with self.held("hold") as owner:
             result = self.call("publish", 24)
             self.assertIn(b"changed nothing", result.stderr)
+            self.call("different-grant", 24)
             owner.kill()
             self.assertNotEqual(owner.wait(timeout=5), 0)
         self.assertEqual(self.partial.read_bytes(), PAYLOAD[:6])
         self.assertEqual(self.dest.read_bytes(), b"old")
-        self.call("different-grant", 25)
-        self.call("different-source", 25)
+        self.partial_refusal("different-grant")
+        self.partial_refusal("different-source")
+        self.partial_refusal("publish-clean")
+        self.assertEqual(self.partial.read_bytes(), PAYLOAD[:6])
         self.call("publish")
         self.assertFalse(self.partial.exists())
         self.assertEqual(self.dest.read_bytes(), PAYLOAD)
@@ -183,7 +191,7 @@ class TestCopyPlatform(unittest.TestCase):
         self.call("stage")
         moved = self.partial.with_name("elsewhere")
         self.partial.rename(moved)
-        self.call("stage", 25, path=self.root / "elsewhere")
+        self.partial_refusal("stage", dest=self.root / "elsewhere", partial=moved)
         # A newly substituted file has no evidence, even at the original name.
         self.partial.write_bytes(b"")
         self.call("stage", 23)
@@ -192,8 +200,47 @@ class TestCopyPlatform(unittest.TestCase):
     def test_changed_old_destination_refused(self):
         self.call("stage")
         self.dest.write_bytes(b"new")
-        self.call("publish", 25)
+        self.partial_refusal("publish")
         self.assertEqual(self.dest.read_bytes(), b"new")
+
+    def test_create_only_publishes_without_a_binding(self):
+        self.call("publish-clean")
+        self.assertFalse(self.partial.exists())
+        self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+
+    def test_empty_binding_never_opens_even_an_empty_existing_partial(self):
+        self.call("stage-clean")
+        before = self.partial.stat()
+        with handle(self.partial, 0x80000000, 0):
+            self.partial_refusal("publish-clean")
+        self.assertTrue(self.partial.is_file())
+        self.assertEqual(self.partial.read_bytes(), b"")
+        self.assertEqual(self.partial.stat().st_ino, before.st_ino)
+        self.assertEqual(self.partial.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(self.dest.read_bytes(), b"old")
+
+    def test_fixed_partial_name_also_refuses_an_existing_directory(self):
+        self.call("stage-clean")
+        self.partial.rename(self.partial.with_name("moved.bin"))
+        self.partial.mkdir()
+        self.partial_refusal("publish-clean")
+        self.assertTrue(self.partial.is_dir())
+        self.assertEqual(self.dest.read_bytes(), b"old")
+
+    def test_unbound_partial_is_not_adopted_with_a_binding(self):
+        self.call("stage-clean")
+        self.partial.write_bytes(PAYLOAD[:6])
+        before = self.partial.stat()
+        self.partial_refusal("publish")
+        self.assertEqual(self.partial.read_bytes(), PAYLOAD[:6])
+        self.assertEqual(self.partial.stat().st_ino, before.st_ino)
+        self.assertEqual(self.partial.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(self.dest.read_bytes(), b"old")
+
+    def test_malformed_binding_or_source_version_refused_before_stage(self):
+        self.call("bad-binding", 22)
+        self.call("bad-source-version", 22)
+        self.assertFalse(self.partial.parent.exists())
 
     def test_replace_open_reader_with_delete_sharing(self):
         with handle(self.dest, 0x80000000, 7) as h:
@@ -211,6 +258,16 @@ class TestCopyPlatform(unittest.TestCase):
             self.assertEqual(self.partial.read_bytes(), PAYLOAD)
         self.call("publish")
         self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+
+    def test_unbound_rename_refusal_does_not_create_resume_evidence(self):
+        with handle(self.dest, 0x80000000, 3):
+            result = self.call("publish-clean", 31)
+            self.assertIn(b"Nothing was replaced.", result.stderr)
+            self.assertNotIn(b"reuse", result.stderr)
+        self.partial_refusal("publish-clean")
+        self.partial_refusal("publish")
+        self.assertEqual(self.dest.read_bytes(), b"old")
+        self.assertEqual(self.partial.read_bytes(), PAYLOAD)
 
     def test_late_destination_created_before_publish(self):
         absent = self.root / "absent"
