@@ -108,7 +108,18 @@ priv fn respond(body: str) -> str needs { std.sys.Fs, std.sys.Clock, crypto.Cryp
     if f.len() != 4 { fail shh.Unavailable {} }
     if f[0] == "P1" { return shh.sign(dashboard(f[3])?)? }
     if f[0] == "S1" && f[3] == "all" { return shh.sign(dashboard(f[2])?)? }
-    if f[0] == "S1" { return shh.sign(snapshot(f[3], f[2])?)? }
+    if f[0] == "S1" {
+        let id = shh.receipt_id(f[3])
+        if id == "" { return shh.sign(snapshot(f[3], f[2])?)? }
+        let run = optional("index/$id")
+        let frame = if run == "" { "" } else {
+            let q = optional("$run/question")
+            if shh.digest(q) != id { "" } else {
+                shh.receipt_lookup(f[1], shh.ReceiptClaim { question: q, answer: optional("$run/claim"), state: optional("$run/result") })
+            }
+        }
+        return shh.sign(if frame == "" { "R0!${f[2]}" } else { frame })?
+    }
     if f[0] != "A1" || (f[2] != "approve" && f[2] != "deny") { fail shh.Unavailable {} }
     let status = answer(text, f[3])?
     shh.sign("R1!$status!${f[3]}!$text")?

@@ -36,10 +36,10 @@ async function verify(pin, proof) {
   return text;
 }
 
-async function post(body) {
+async function post(body, signal = AbortSignal.timeout(35000)) {
   const response = await fetch('/api', {
     method:'POST', headers:{'X-SHH':'1'}, body, redirect:'error', referrerPolicy:'no-referrer',
-    signal:AbortSignal.timeout(35000),
+    signal,
   });
   if (!response.ok) throw Error('Not accepted');
   return response.text();
@@ -58,6 +58,7 @@ export async function connect(api, mount) {
   const capacity = 2*1024*1024;
   const input = api.blood_alloc(capacity, 16);
   const output = api.blood_alloc(capacity, 16);
+  let reachable = false;
   let row, selected = '', recognized = '', view = 'home', pairing = fragment;
   function lastReply() {
     if (!row.verifiedAt) return 'No reply yet';
@@ -96,10 +97,65 @@ export async function connect(api, mount) {
     if (step('snapshot', nonce, snapshot) !== 'ok') throw Error('Invalid snapshot');
     await save({snapshot, signedSnapshot, pending:false, verifiedAt:Date.now()});
     pairing = '';
+    reachable = true;
+  }
+  let checking = false, outgoing;
+  async function accept(current, proof) {
+    const receipt = await verify(current.pin, proof);
+    if (!receipt.startsWith('R1!')) return;
+    const saved = await navigator.locks.request('shh-device', async () => {
+      const latest = await transfer();
+      if (latest?.queued?.signed !== current.queued.signed || latest.pin !== current.pin) return false;
+      row = latest;
+      row.snapshot = await verify(row.pin, row.signedSnapshot);
+      if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');
+      const receipts = [...(row.receipts || []), {proof,answer:row.queued.signed}];
+      await save({proof,receipt,receipts,queued:null,verifiedAt:Date.now()});
+      view = 'last';
+      selected = '';
+      window.scrollTo(0,0);
+      draw();
+      return true;
+    });
+    if (saved) dispatch('status').catch(()=>{});
+  }
+  async function answer(current) {
+    const abort = new AbortController();
+    let retry;
+    const timer = setTimeout(function poll() {
+      if (!outgoing) return;
+      dispatch('recover').catch(()=>{});
+      if (outgoing === abort) retry = setTimeout(poll, 4000);
+    },2500);
+    outgoing = abort;
+    try {
+      await accept(current, await post(current.queued.signed, AbortSignal.any([abort.signal, AbortSignal.timeout(35000)])));
+    } catch {
+      dispatch('recover').catch(()=>{});
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(retry);
+      if (outgoing === abort) outgoing = null;
+    }
+  }
+  async function recover(current) {
+    if (checking) return;
+    checking = true;
+    try {
+      const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+      const q = current.queued.body.split('!')[3];
+      const id = hex(await crypto.subtle.digest('SHA-256', enc.encode(q)));
+      const poll = `S1!${current.key}!${nonce}!receipt:${id}`;
+      const proof = await post(await sign(current, poll), AbortSignal.timeout(3500));
+      await accept(current, proof);
+      if (!row.queued) outgoing?.abort();
+    } finally {
+      checking = false;
+    }
   }
   async function dispatch(action) {
     const reviewed = selected;
-    return navigator.locks.request('shh-device', async () => {
+    const work = await navigator.locks.request('shh-device', async () => {
       try { row = await transfer(); }
       catch { storageFailed(); return; }
       const enrolling = !row || row.pending;
@@ -135,23 +191,26 @@ export async function connect(api, mount) {
         // A second tab may have replaced the request while this tab was reading.
         if (!reviewed || reviewed !== selected || row.queued) return draw();
         const body = step(action);
-        await save({queued:{body, signed:await sign(row, body)}});
+        await save({queued:{body, signed:await sign(row, body), started:false}});
       }
+      if (action === 'recover' && !row.queued) return;
       draw();
-      // A tailnet or loopback host can be reachable even when Chrome reports offline.
-      if (row.queued && action !== 'status') {
-        const proof = await post(row.queued.signed);
-        const receipt = await verify(row.pin, proof);
-        if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');
-        const receipts = [...(row.receipts || []), {proof,answer:row.queued.signed}];
-        await save({proof,receipt,receipts,queued:null,verifiedAt:Date.now()});
-        view = 'last';
-        selected = '';
-        window.scrollTo(0,0);
+      if (row.queued) {
+        // Once armed, a crash or network error cannot prove that the answer was not sent.
+        if (row.queued.started === false && action !== 'status' && action !== 'recover') {
+          if (!reachable) await refresh();
+          await save({queued:{...row.queued, started:true}});
+          return {send:row};
+        }
+        if (row.queued.started !== false && (!outgoing || action === 'recover' || action === 'status'))
+          return {poll:row};
+        return;
       }
       if (view !== 'question' && !enrolling) await refresh();
       draw();
     });
+    if (work?.send) void answer(work.send);
+    if (work?.poll) await recover(work.poll);
   }
   function failed() {
     if (row?.pending) {
@@ -189,10 +248,11 @@ export async function connect(api, mount) {
     } else dispatch(action).catch(failed);
   });
   window.addEventListener('popstate', home);
-  for (const event of ['online','offline','focus'])
+  window.addEventListener('offline', () => { reachable = false; });
+  for (const event of ['online','focus'])
     window.addEventListener(event, () => dispatch('refresh').catch(failed));
   setInterval(() => {
-    if (row?.queued) dispatch('retry').catch(failed);
+    if (row?.queued && !outgoing && !checking) dispatch('refresh').catch(()=>{});
   }, 4000);
   await dispatch('pair').catch(failed);
 }

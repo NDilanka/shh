@@ -92,6 +92,51 @@ pub fn authenticate(body: str) -> str
     return text.clone()
 }
 
+pub fn receipt_id(query: str) -> str {
+    if query.len() != 72 || !query.starts_with("receipt:") { return "" }
+    let id = query[8..72].clone()
+    let hex: Option<Vec<u8>> = try std.enc.hex_decode_vec(id)
+    if hex is .Some(bytes) && std.enc.hex_str(bytes) == id { return id }
+    ""
+}
+
+pub struct ReceiptClaim {
+    pub question: str
+    pub answer: str
+    pub state: str
+}
+
+pub fn receipt_lookup(key: str, record: ReceiptClaim) -> str {
+    let q = record.question
+    let claim = record.answer
+    let state = record.state
+    if q == "" || !(state == "applied" || state == "held" || state == "stale" || state == "unavailable") {
+        return ""
+    }
+    let f = claim.split("!")
+    if f.len() == 4 && f[0] == "A1" && f[1] == key && f[3] == q && (f[2] == "approve" || f[2] == "deny") {
+        return "R1!$state!$q!$claim"
+    }
+    ""
+}
+
+priv fn saved_receipt(key: str, nonce: str, id: str) -> str needs { std.sys.Fs, crypto.Crypto }
+    fails { std.sys.IoError, std.Malformed, crypto.Error } {
+    for run in [".", "next"] {
+        if !std.sys.Fs.exists("$run/question")? { continue }
+        let q = std.sys.Fs.read_text("$run/question")?
+        if digest(q) != id { continue }
+        let claim = saved(run)?
+        if claim.starts_with("claim!") {
+            let frame = receipt_lookup(key, ReceiptClaim { question: q.clone(), answer: claim[6..claim.len()].clone(),
+                state: result(run)?.split("!")[0].clone() })
+            if frame != "" { return sign(frame)? }
+        }
+        break
+    }
+    sign("R0!$nonce")?
+}
+
 priv fn respond(body: str) -> str
     needs { std.sys.Fs, crypto.Crypto, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, crypto.Error } {
@@ -101,6 +146,10 @@ priv fn respond(body: str) -> str
     if f.len() != 4 { fail std.Malformed { at: 0 } }
     if f[0] == "P1" { return snapshot(f[3])? }
     if f[0] == "S1" && (f[3] == "01" || f[3] == "all") { return snapshot(f[2])? }
+    if f[0] == "S1" {
+        let id = receipt_id(f[3])
+        if id != "" { return saved_receipt(f[1], f[2], id)? }
+    }
     if f[0] != "A1" || (f[2] != "approve" && f[2] != "deny") { fail std.Malformed { at: 0 } }
     let first = std.sys.Fs.read_text("question")?
     let run = if f[3] == first { "." } else if std.sys.Fs.exists("next/question")? &&
@@ -120,4 +169,13 @@ priv fn respond(body: str) -> str
     }
     let status = result(run)?.split("!")[0]
     sign("R1!$status!$q!$text")?
+}
+
+test "receipt lookup only echoes the authorized exact terminal claim" {
+    let claim = ReceiptClaim { question: "question", answer: "A1!device!approve!question", state: "applied" }
+    assert receipt_lookup("device", claim) == "R1!applied!question!A1!device!approve!question"
+    assert receipt_lookup("other", claim) == ""
+    assert receipt_lookup("device", ReceiptClaim { question: "different", answer: claim.answer.clone(), state: "applied" }) == ""
+    assert receipt_lookup("device", ReceiptClaim { question: claim.question.clone(), answer: claim.answer.clone(), state: "unknown" }) == ""
+    assert receipt_id("receipt:../../index") == ""
 }
