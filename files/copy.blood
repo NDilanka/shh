@@ -73,7 +73,7 @@ priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: 
     if sending {
         send_tree(mut s, parent, name, source) catch {
             Error.Changed => {
-                s.send([CHANGED]) ?? ()
+                signal_copy_changed(mut s)
                 fail Error.Changed
             },
             _ => ?
@@ -81,12 +81,17 @@ priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: 
     } else {
         receive_tree(mut s, parent, name, writers, upload) catch {
             Error.Changed => {
-                s.send([CHANGED]) ?? ()
+                signal_copy_changed(mut s)
                 fail Error.Changed
             },
             _ => ?
         }
     }
+}
+
+/// Notify a live peer of a source or destination change, if the stream is still writable.
+pub fn signal_copy_changed(mut s: link.Stream) needs { std.sys.Net } {
+    s.send([CHANGED]) ?? ()
 }
 
 pub fn params(p: Plan) -> Vec<u8> {

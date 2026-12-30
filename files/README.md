@@ -144,43 +144,44 @@ its `cp --check` test dispatcher independently of the paired CLI build.
 ## Windows client integration
 
 The CLI still refuses Windows `cp` and `cp --check`. The file package offers
-`parse_windows` and `run_windows` for a future paired regular-file copy on
-local, case-insensitive NTFS. The Windows CLI must use `parse_windows` for
-alias selection and pass that same plan to `params` and `run_windows`.
+`parse_windows` and protocol helpers for a future paired regular-file copy
+on local, case-insensitive NTFS. The Windows CLI must use `parse_windows`
+for alias selection and pass that same plan to `params` and the helpers.
 Drive-absolute `C:\work\file` and `C:/work/file` are local. Drive-relative
 paths and one-letter drive-shaped aliases such as `C:`, as well as UNC,
 device and verbatim paths, are refused. The local provider owns validation
 of actual Windows names and filesystem objects.
 
-After an authenticated stream has accepted the `file` opener, call
-`run_windows(plan, login.der, mut stream)` with the pinned certificate DER
-from the login used to authenticate this stream. `run_windows` never takes
-the pin from the file stream. With a pin it binds the download stage to
-that host and the exact remote operand from `params`; the alias and
-network address are not part of the binding. The provider also checks the
-source version and local destination, and the file layer verifies every
-reused block. The binding is not specific to a grant generation: the host
-must still authorize the current operation before any stage may be adopted.
-Pass an empty pin only for clean-only copies; the provider then refuses any
-existing stage. It reports `LocalPartial { path }` with the exact partial
-path when it cannot adopt a leftover. Do not retry or remove the leftover
-automatically.
+After accepting the `file` opener, use ordinary provider functions with
+Libc and the platform's native service. Use `plan.local_operand()` and
+`plan.local_direction()` to resolve and pin the local path. Keep each
+descriptor and its guards owned by the provider through success or failure;
+the protocol helpers only borrow them.
 
-The per-attempt `LocalFile` layer owns each pinned path, source and stage
-through its local cookie. Construct the sealed values through `local_path`,
-`local_source` and `local_stage`. The descriptor constructors consume the
-open file and close it on error. The provider must release any separate
-guards or cookie entries on failure. On a normal close, consume the wrapper
-with `LocalPath.into_cookie`, `LocalSource.into_parts` or
-`LocalStage.into_parts` and release the resources returned. The constructors
-check the portable source header and regular-file lengths, but not Windows
-name validity, guard ownership, locks, identity or resume evidence. The
-provider validates those and validates metadata before acquiring a stage.
-The files layer verifies the payload and requires source `COMMIT` and FIN
-before calling `publish`. The provider must retain all guards through one
-replace and distinguish a known pre-replace refusal from `.Unknown`. The
-file layer never retries replacement. A successful file flush on Windows
-does not prove persistence of the new directory entry after power loss.
+- **Upload:** `windows_send_payload` sends the file and waits for `DONE`.
+  Recheck the pinned source with the provider before calling
+  `windows_commit_upload`, which sends `COMMIT` and FIN and verifies the
+  final reply and FIN. On a known change, call `signal_copy_changed`.
+- **Download:** `windows_read_offer(plan, login.der, mut stream)` reads the
+  regular-file header and derives its binding from the certificate DER
+  used to authenticate the stream and the exact requested path, not the
+  alias, network address, or a peer-supplied file field. Validate the offered
+  metadata before acquiring the stage. An empty binding is clean-only;
+  otherwise, require the bound partial and matching source version. Call
+  `windows_receive_payload` on the locked stage. It checks every reused
+  block and requires source `COMMIT` and FIN before setting the final length.
+  Then publish once with the provider and pass its result to
+  `windows_confirm_download`. An uncertain replacement never gets a
+  successful confirmation.
+
+The host still checks the current grant. The provider owns Windows name,
+path, lock and stage validation, and reports `LocalPartial { path }`
+with the exact leftover when it cannot adopt one. Do not remove the partial
+or retry a replacement automatically. I/O failure or disconnection on an
+accepted stream can leave the result unknown. A successful Windows file
+flush does not prove persistence of the renamed directory entry after
+power loss.
+
 There is no Windows tree copy, destination takeover or prior-target block
 reuse through this interface. Native Windows-to-Linux and Linux-to-Windows
 paired tests are required before enabling the CLI.

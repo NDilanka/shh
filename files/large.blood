@@ -16,10 +16,8 @@ priv fn send_file(mut s: link.Stream, dir: std.os.DirFd, e: Entry, st: std.sys.C
     let file = open_regular(dir, e.name, st)?
     defer std.os.close_quiet(move file)
     provide { OpenSslBlocks } {
-        send_regular_header(mut s, e, version(st)?, source)?
-        send_blocks(mut s, file, e.size)?
+        send_until_done(mut s, file, e, version(st)?, source)?
     }
-    expect(mut s, DONE)?
     if !same(st, file.fstat()?) { fail .Changed }
     verify(dir, e.name, st)?
     s.send([COMMIT])?
@@ -31,6 +29,14 @@ priv service BlockHash {
 
 priv layer OpenSslBlocks: BlockHash needs { Native } {
     fn sum(data: [u8]) -> std.bytes.Bytes fails { Error } { digest(data)? }
+}
+
+priv fn send_until_done(mut s: link.Stream, file: std.os.Fd, e: Entry, token: [u8], source: [u8])
+    needs { std.sys.Net, std.os.Libc, BlockHash, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    send_regular_header(mut s, e, token, source)?
+    send_blocks(mut s, file, e.size)?
+    expect(mut s, DONE)?
 }
 
 priv fn send_regular_header(mut s: link.Stream, e: Entry, token: [u8], source: [u8])
