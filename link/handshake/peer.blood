@@ -31,7 +31,14 @@ pub fn Peer.readable(mut p: Peer, mut server: quic.Server, stream: quic.StreamId
     let binding = server.channel(p.id)?
     let verified = credentials(p.opener, machine.der, binding) catch { _ => fail Error.Refused }
     p.opener.truncate_zeroize(0)
-    let device = authorize(root, verified)?
+    let device = authorize(root, verified) catch {
+        Error.Busy => {
+            answer(mut server, p.id, BUSY_REPLY)?
+            p.authenticated = true
+            return .None
+        },
+        _ => ?,
+    }
     confirm(mut server, p.id)?
     p.authenticated = true
     if device is .Some(d) { p.identity = .Some(d.principal()) }
