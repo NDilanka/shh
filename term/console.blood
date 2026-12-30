@@ -9,7 +9,7 @@ priv struct LocalConsole {
 }
 
 priv fn console_open(mode: Mode) -> LocalConsole
-    needs { Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } fails { std.sys.IoError } {
+    needs { Tty, std.os.Libc, winconsole.Native } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
         if mode == .History { return LocalConsole {} }
         let host = winconsole.Console.open()?
@@ -22,14 +22,11 @@ priv fn console_open(mode: Mode) -> LocalConsole
     LocalConsole { tty, track_resize: mode == .Create || mode == .Attach }
 }
 
-priv fn console_close(move c: LocalConsole) -> bool needs { Sys, Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn console_close(move c: LocalConsole) -> bool needs { Sys, Tty, std.os.Libc, winconsole.Native } {
     let LocalConsole { tty, windows, .. } = move c
     let ok = true
     for host in move windows {
-        // Host.close owns alternate-screen exit. Reset the remote modes
-        // individually: DECSTR also discards conhost's saved main cursor.
-        let reset = "\x18\x1b[?2026l\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[0m\x1b[?25h\x1b[0 q"
-        if !winconsole.Console.close(move host, reset) { ok = false }
+        if !winconsole.Console.close(move host, []) { ok = false }
     }
     if !(std.os.target() is .Windows) && tty != 1 {
         let restored = Tty.restore()
@@ -83,7 +80,7 @@ priv fn console_read(mut c: LocalConsole, mut data: std.bytes.Bytes) -> i32 need
 }
 
 priv fn console_write(mut c: LocalConsole, mut data: std.bytes.Bytes) -> bool
-    needs { Sys, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    needs { Sys, std.sys.Stdio, std.os.Libc, winconsole.Native } {
     if std.os.target() is .Windows {
         if c.windows.is_empty() {
             if (try std.sys.Stdio.write_out(data.view_of())).is_err() { return false }

@@ -20,7 +20,8 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
         let cancel = mode.ends_with("cancel")
         let expected = if cancel { "\x03" } else if alt { "a" } else { "a\x03✓" }
         record(mut data, 16, 0, "0123456789abcdefjob")
-        let screen = if alt { "\x1b[2J\x1b[H\x1b[31mR\x1b[0m" } else { "\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m" }
+        let alternate = if alt { "\x1b[?1049h" } else { "\x1b[?1049l" }
+        let screen = "$alternate\x1b[2J\x1b[H\x1b[31mR\x1b[0m"
         record(mut data, 17, 0, screen)
         stream.send(data.view_of())?
         data.clear()
@@ -82,7 +83,7 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
     true
 }
 
-priv fn exercise(mut c: term.Client, mode: str) -> u8
+priv fn exercise(mut c: term.Client, mode: str, progress: std.sync.Atomic<u64>) -> u8
     needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks, term.Sys, terminal.HostSys,
         std.os.Libc, std.os.ExitCleanup, winconsole.Native } fails { std.sys.IoError } {
     let (a, b) = link.pair()?
@@ -98,16 +99,22 @@ priv fn exercise(mut c: term.Client, mode: str) -> u8
         .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); a.close(); return 41 },
     }
     let (kind, params) = c.opener()
-    if kind != "attach" || params.len() != 18 { a.close(); return 42 }
+    let resumed = mode == "modes-reattach"
+    if kind != "attach" || params.len() != (if resumed { 34 } else { 18 }) { a.close(); return 42 }
+    if resumed && (params[5] != 6 || !params.view_of()[18..].eq(b"0123456789abcdef")) { a.close(); return 42 }
     let size = std.bytes.load_u64_be(params, 6)
     scope {
         let task = fork {
             if (try queue.recv()) is .Ok(s) {
-                peer(move s, mode, size) catch {
-                    std.sys.IoError { path, .. } => {
-                        std.sys.Stdio.eprintln("console peer I/O failed: $path")
-                        false
-                    },
+                if mode == "modes" || resumed {
+                    modes_peer(move s, resumed, progress) ?? false
+                } else {
+                    peer(move s, mode, size) catch {
+                        std.sys.IoError { path, .. } => {
+                            std.sys.Stdio.eprintln("console peer I/O failed: $path")
+                            false
+                        },
+                    }
                 }
             } else { false }
         }
@@ -116,8 +123,25 @@ priv fn exercise(mut c: term.Client, mode: str) -> u8
         if !task.join_ok() { return 43 }
         match result {
             .Done { status } => status,
-            .Resume { kind: next, .. } if mode == "alt-reset" && next == "attach" => 19,
+            .Resume { kind: next, .. } if (mode == "alt-reset" || mode == "modes") && next == "attach" => 19,
             _ => 44,
+        }
+    }
+}
+
+priv fn abnormal() -> u8 needs { std.os.Libc, winconsole.Native, std.sys.Stdio } {
+    let c = winconsole.Console.open() ?? return 10
+    defer { let _ = c.close([]) }
+    if !c.write(b"\x1b[?1049h\x1b[?1004h\x1b[?2004h") { return 66 }
+    std.sys.Stdio.eprintln("armed")
+    let end = std.perf.now_ns() + 12000000000
+    loop {
+        if std.perf.now_ns() >= end { return 66 }
+        let wake = c.wait([], [], true, .Some(end)) ?? return 66
+        if wake.input {
+            let keys = std.bytes.Bytes.new()
+            let _ = c.read(mut keys)
+            for key in keys.view_of() { assert key != 'x' }
         }
     }
 }
@@ -127,9 +151,12 @@ pub fn main() -> u8 {
         winstream.WinSock, winstream.Local, term.Sys, term.Tty, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() != 1 { return 64 }
+        if args[0] == "abnormal" { return abnormal() }
         let mode = if args[0] == "history" { term.Mode.History } else { term.Mode.Attach }
         let c = term.Client.start(mode, "job") ?? return 10
         defer c.close()
-        exercise(mut c, args[0]) ?? 45
+        let progress = std.sync.Atomic.new(0u64)
+        let first = exercise(mut c, args[0], progress) ?? 45
+        if args[0] == "modes" && first == 19 { exercise(mut c, "modes-reattach", progress) ?? 45 } else { first }
     }
 }

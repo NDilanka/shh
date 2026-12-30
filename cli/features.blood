@@ -8,7 +8,7 @@ priv enum Feature {
 }
 
 priv fn Feature.close(move f: Feature)
-    needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix, std.os.Libc, winconsole.Native } {
     match move f {
         .Terminal(t) => t.close(),
         .Ports(p) => p.close(),
@@ -227,7 +227,7 @@ priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAd
 priv fn feature(move cmd: Command, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, std.sys.Env, winconsole.Native, winfiles.Native, std.sys.FsSys } {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys } {
     let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
     let f: Feature = match move cmd.action {
         .List => .Sessions(false),

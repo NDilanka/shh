@@ -5,7 +5,9 @@ Package {
     ffi: Ffi {
         symbols: ["WSAPoll", "WSACreateEvent", "WSACloseEvent", "WSAEventSelect",
             "WSAEnumNetworkEvents", "ioctlsocket", "WaitForMultipleObjects", "WaitForSingleObject",
-            "SetHandleInformation", "GetStdHandle"]
+            "SetHandleInformation", "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "GetConsoleCP",
+            "GetConsoleOutputCP", "SetConsoleCP", "SetConsoleOutputCP",
+            "GetNumberOfConsoleInputEvents", "ReadConsoleInputW", "FlushConsoleInputBuffer"]
         windows: Link { libs: ["ws2_32"] }
     }
 }

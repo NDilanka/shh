@@ -42,4 +42,4 @@ jobs:
           blood check
           blood lint
           blood build consoleprobe.main -o "$trial\consoleprobe.exe"
-          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\consoleprobe.exe"
+          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\consoleprobe.exe" --standalone
