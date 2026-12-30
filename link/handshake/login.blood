@@ -14,17 +14,7 @@ pub struct Login {
 }
 
 priv fn private_address(host: str, port: u16) -> std.sys.SocketAddr fails { Error } {
-    let addr = std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail Error.Refused }
-    let private = match addr {
-        .V4 { ip, .. } => {
-            let b = ip.octets()
-            b[0] == 127 || b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
-                (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
-        },
-        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST || ip.octets()[0] & 254 == 252,
-    }
-    if !private { fail .Refused }
-    addr
+    pairing.private_address(host, port) catch { _ => fail Error.Refused }
 }
 
 priv fn parse_invite(text: str) -> Login needs { OpenSSL } fails { Error, cbor.Error } {
@@ -47,12 +37,7 @@ priv fn parse_invite(text: str) -> Login needs { OpenSSL } fails { Error, cbor.E
 }
 
 priv fn check_alias(alias: str) fails { Error } {
-    if alias.is_empty() || alias.len() > 128 || alias.starts_with("-") || alias.starts_with(".") { fail .Refused }
-    for i in 0..alias.len() {
-        let c = alias.byte(i)
-        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-            c == '-' || c == '_' || c == '.') { fail .Refused }
-    }
+    if !pairing.valid_alias(alias) { fail .Refused }
 }
 
 pub fn invitation_host(invitation: str) -> str needs { OpenSSL } fails { Error } {
@@ -65,36 +50,16 @@ pub fn prepare(root: str, alias: str, invitation: str) -> Login needs { ClientSt
     let login = parse_invite(invitation) catch { _ => fail Error.Refused }
     login.seed = random_key()?.into_vec()
     // The durable schema has no invitation field, even on first contact.
-    let e = cbor.Encoder.new()
-    e.array(6)
-    e.u64(1)
-    e.text(alias)
-    e.text(login.host)
-    e.u64(login.port.to_u64())
-    e.bytes(login.der)
-    e.bytes(login.seed)
-    ClientStore.reserve(root, alias, e.finish())?
+    ClientStore.reserve(root, alias, pairing.encode_client(alias, login.host, login.port, login.der, login.seed))?
     move login
-}
-
-priv fn decode_login(alias: str, data: [u8]) -> Login fails { Error, cbor.Error } {
-    if data.is_empty() || data.len() > 16384 { fail .Refused }
-    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
-    if d.array(data)? != .Some(6) || d.u64(data)? != 1 || d.text(data)? != alias { fail .Refused }
-    let host = d.text(data)?
-    let port = d.u64(data)?
-    let der = d.bytes(data)?
-    let seed = d.bytes(data)?
-    d.expect_end()?
-    if port == 0 || port > 65535 || der.is_empty() || der.len() > 8192 || seed.len() != 32 { fail .Refused }
-    let _ = private_address(host, port.to_u16())?
-    Login { host, port: port.to_u16(), der, seed, invite: [] }
 }
 
 pub fn lookup(root: str, alias: str) -> Login needs { ClientStore } fails { Error } {
     check_alias(alias)?
     let data = ClientStore.read(root, alias)?
-    decode_login(alias, data) catch { _ => fail Error.Refused }
+    let record = pairing.decode_client(alias, data) catch { _ => fail Error.Refused }
+    let pairing.ClientRecord { host, port, der, seed } = move record
+    Login { host, port, der, seed, invite: [] }
 }
 
 pub fn dial(login: Login, local: std.sys.SocketAddr) -> quic.Client

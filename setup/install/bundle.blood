@@ -1,0 +1,70 @@
+namespace shh_install
+
+priv fn hexadecimal(s: str, len: u64) -> bool {
+    if s.len() != len { return false }
+    for c in s.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+priv fn checksums(text: str) -> Vec<str> fails { Failure } {
+    let values: Vec<str> = ["", "", ""]
+    let lines = text.lines()
+    if lines.len() != BINARIES.len { fail .Bundle }
+    for line in lines {
+        if line.len() < 67 || !line.is_char_boundary(64) || !line.is_char_boundary(66) || line[64..66] != "  " {
+            fail .Bundle
+        }
+        let sha = line[..64].clone()
+        if !hexadecimal(sha, 64) { fail .Bundle }
+        let index = BINARIES.len
+        for i in 0..BINARIES.len { if line[66..] == BINARIES[i] { index = i; break } }
+        if index == BINARIES.len || !values[index].is_empty() { fail .Bundle }
+        values[index] = move sha
+    }
+    move values
+}
+
+priv const MAX_PROGRAM_BYTES: u64 = 33554432
+
+priv fn copy_program(src: std.os.BorrowedDirFd, dst: std.os.BorrowedDirFd, name: str, uid: u32)
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let input = secure_file(src, name, uid, 0)?
+    defer std.os.close_quiet(move input)
+    let size = std.sys.stat_size(input.fstat()?)
+    if size <= 0 || size.to_u64() > MAX_PROGRAM_BYTES { fail .Bundle }
+    let out = dst.open_at_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o500)?
+    defer std.os.close_quiet(move out)
+    let chunk = std.bytes.Bytes.zeroed(65536)
+    let copied: u64 = 0
+    loop {
+        let n = input.read(mut chunk.slice_mut(0, 65536))?
+        if n == 0 { break }
+        copied += n
+        if copied > size.to_u64() { fail .Bundle }
+        std.os.write_all(out, chunk.view_of()[0..n])?
+    }
+    if copied != size.to_u64() { fail .Bundle }
+    std.os.fchmod(out.borrow().raw_fd(), 0o500)?
+    std.os.sync(out)?
+}
+
+priv fn verify_version(dir: std.os.BorrowedDirFd, uid: u32, values: Vec<str>)
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let chunk = std.bytes.Bytes.zeroed(65536)
+    for i in 0..BINARIES.len {
+        let fd = secure_file(dir, BINARIES[i], uid, 0o500)?
+        defer std.os.close_quiet(move fd)
+        let size = std.sys.stat_size(fd.fstat()?)
+        if size <= 0 || size.to_u64() > MAX_PROGRAM_BYTES { fail .Checksum }
+        let digest = std.crypto.Sha256.new()
+        let read: u64 = 0
+        loop {
+            let n = fd.read(mut chunk.slice_mut(0, 65536))?
+            if n == 0 { break }
+            read += n
+            if read > size.to_u64() { fail .Checksum }
+            digest.update(chunk.view_of()[0..n])
+        }
+        if read != size.to_u64() || std.enc.hex_str(digest.finish()) != values[i] { fail .Checksum }
+    }
+}

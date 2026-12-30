@@ -1,0 +1,16 @@
+namespace shh_install
+
+test "installer manifest names only the three executable files and takes one digest for each" {
+    let c = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let good = "$c  shhd\n$c  shh-term-worker\n$c  shh\n"
+    assert checksums(good)? == [c.clone(), c.clone(), c.clone()]
+    for bad in [
+        "$c  shh\n$c  shh\n$c  shhd\n",
+        "$c  shh\n$c  shhd\n$c  ../shh-term-worker\n",
+        "$c  shh\n$c  shhd\n$c  shh-term-worker\n$c  ../config\n",
+        "xyz  shh\n$c  shhd\n$c  shh-term-worker\n",
+        "$c  shh\0\n$c  shhd\n$c  shh-term-worker\n",
+    ] {
+        assert (try checksums(bad)).is_err()
+    }
+}
