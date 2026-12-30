@@ -32,6 +32,8 @@ priv fn explanation(why: Failure) -> str {
         .Workers => "there may be terminal workers. Nothing was switched or removed. Check them before changing the installed programs.",
         .Missing => "no usable installation found. Use install with a verified local bundle.",
         .Resume => "the previous install was interrupted. Run install with the same bundle to finish. No programs were switched.",
+        .HostRegistry => "did not recognize the host pairing record at ~/.shhd/host.json. Nothing was deleted. Use plain remove to keep pairings.",
+        .HostEpoch => "cannot forget the newer host pairing record marked by ~/.shhd.epoch. Nothing was deleted. Use plain remove to keep pairings.",
         .Unknown => "could not confirm the whole change. Run shh-install verify before trying again.",
     }
 }
@@ -88,6 +90,8 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
         Failure.Workers => return fail_install(explanation(.Workers)),
         Failure.Missing => return fail_install(explanation(.Missing)),
         Failure.Resume => return fail_install(explanation(.Resume)),
+        Failure.HostRegistry => return fail_install(explanation(.HostRegistry)),
+        Failure.HostEpoch => return fail_install(explanation(.HostEpoch)),
         Failure.Unknown | std.os.Errno { .. } => return fail_install(explanation(.Unknown)),
     }
     std.sys.Stdio.write_out("$message\n") ?? return 255

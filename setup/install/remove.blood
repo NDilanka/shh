@@ -79,6 +79,24 @@ priv fn forget_client(base: std.os.BorrowedDirFd, uid: u32)
     if !pinned.list_dir()?.is_empty() { fail .Unknown }
 }
 
+priv fn check_legacy_host(state: std.os.BorrowedDirFd, uid: u32) needs { std.os.Libc } fails { Failure } {
+    // Newer daemons can use the same path for a different registry format.
+    let data = small_text(state, "host.json", uid, 0o600, 4_194_304) catch { _ => fail Failure.HostRegistry }
+    let doc = std.json.Doc.parse(data) catch { _ => fail Failure.HostRegistry }
+    let root = doc.root()
+    if !root.is_object() || root.len() != 5 { fail .HostRegistry }
+    let machine = root.get("machine") ?? fail Failure.HostRegistry
+    let host = root.get("host") ?? fail Failure.HostRegistry
+    let port = root.get("port") ?? fail Failure.HostRegistry
+    let devices = root.get("devices") ?? fail Failure.HostRegistry
+    let offers = root.get("offers") ?? fail Failure.HostRegistry
+    if !machine.is_object() || machine.len() != 2 || !host.is_str() ||
+        (port.as_u64() ?? 65536) > 65535 || !devices.is_array() || !offers.is_array() { fail .HostRegistry }
+    let seed = machine.get("seed") ?? fail Failure.HostRegistry
+    let der = machine.get("der") ?? fail Failure.HostRegistry
+    if !seed.is_array() || !der.is_array() { fail .HostRegistry }
+}
+
 priv fn forget_pairings(base: std.os.BorrowedDirFd, home: str, uid: u32)
     needs { std.os.Libc } fails { Failure, std.os.Errno } {
     let .Some(state) = dir_at(base, ".shhd", uid, false, true)? else { fail .Unsafe }
@@ -86,8 +104,6 @@ priv fn forget_pairings(base: std.os.BorrowedDirFd, home: str, uid: u32)
     let present = false
     for row in state.list_dir()? {
         if row.name == "host.json" {
-            let fd = secure_file(state.borrow_dir(), "host.json", uid, 0o600)?
-            std.os.close_quiet(move fd)
             present = true
         } else if !(row.name is "shhd.lock" | "identity.lock" | "registry.lock" | "commands" | "sessions" | "terminal-ids") {
             fail .Unsafe
@@ -96,6 +112,8 @@ priv fn forget_pairings(base: std.os.BorrowedDirFd, home: str, uid: u32)
     let host_identity: Option<std.os.Fd> = if present { .Some(private_lock("$home/.shhd/identity.lock", uid)?) }
         else { .None }
     defer { match move host_identity { .Some(fd) => std.os.close_quiet(move fd), .None => () } }
+    if (stat_at(base, ".shhd.epoch")?).is_some() { fail .HostEpoch }
+    if present { check_legacy_host(state.borrow_dir(), uid)? }
     forget_client(base, uid)?
     if present {
         state.unlink_at("host.json", 0)?

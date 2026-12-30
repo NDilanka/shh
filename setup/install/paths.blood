@@ -12,6 +12,8 @@ priv enum Failure {
     Workers
     Missing
     Resume
+    HostRegistry
+    HostEpoch
     Unknown
 }
 

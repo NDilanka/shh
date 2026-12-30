@@ -275,6 +275,31 @@ assert directory_hashes(client_state) == client_before_refusal
 assert directory_hashes(state) == server_pairings
 exact_generation(first)
 foreign_pairing_note.unlink()
+host_registry = state / "host.json"
+legacy_registry = host_registry.read_bytes()
+host_registry.write_bytes(b"[2,{}]")
+newer_pairings = directory_hashes(state)
+status, transcript = confirm_forget()
+assert status == 255 and b".shhd/host.json" in transcript and b"Nothing was deleted" in transcript, transcript
+assert directory_hashes(state) == newer_pairings and directory_hashes(client_state) == client_pairings
+exact_generation(first)
+
+epoch = home / ".shhd.epoch"
+epoch.write_bytes(b'{"number":1,"policy_id":"synthetic"}')
+host_registry.write_bytes(legacy_registry)
+status, transcript = confirm_forget()
+assert status == 255 and b".shhd.epoch" in transcript and b"Nothing was deleted" in transcript, transcript
+assert directory_hashes(state) == server_pairings and directory_hashes(client_state) == client_pairings
+exact_generation(first)
+
+host_registry.write_bytes(b"[2,{}]")
+epoch_hash = digest(epoch)
+run("remove")
+assert directory_hashes(state) == newer_pairings and directory_hashes(client_state) == client_pairings
+assert digest(epoch) == epoch_hash
+run("install", first)
+host_registry.write_bytes(legacy_registry)
+epoch.unlink()
 status, transcript = confirm_forget()
 assert status == 0 and b"Removed the programs and local pairing records" in transcript, transcript
 assert not shim.is_symlink() and not current.is_symlink()
