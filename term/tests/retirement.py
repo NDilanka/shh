@@ -264,19 +264,19 @@ def fault_matrix(folder):
             recording = True
         if recording:
             points.append((syscall, counts[syscall]))
-        if syscall == "fsync" and len(points) in (5, 10):
+        if syscall == "fsync" and len(points) in (5, 10, 15):
             recording = False
-    assert [s for s, n in points] == ["openat", "write", "fsync", "renameat", "fsync"] * 2
+    assert [s for s, n in points] == ["openat", "write", "fsync", "renameat", "fsync"] * 3
     for i, point in enumerate(points):
         attempt = folder / f"step-{i}"
         execute(attempt, point)
         published = (attempt / "socket.stopped").is_file()
         assert stopped(attempt) == published, point
-        if i < 8:
+        if i < 13:
             assert not published
-        if i == 9:
+        if i == 14:
             assert published
-    print("ok: 10 real SIGKILL points, from temp open to directory sync")
+    print("ok: 15 real SIGKILL points across launch, control metadata and stopped receipt")
 
 
 if __name__ == "__main__":

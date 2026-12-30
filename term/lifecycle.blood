@@ -3,8 +3,10 @@ namespace term
 priv fn invalid_record() -> std.os.Errno { std.os.Errno { code: std.os.EINVAL } }
 
 priv fn record_dir(w: link.Worker) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    if w.kind != "terminal" || !valid_id(w.id) || !valid_id(w.owner) || w.generation == 0 ||
-        !w.socket.starts_with("/") || w.socket.len() >= 108 { fail invalid_record() }
+    if !(w.kind is "terminal" | "one-shot") || !valid_id(w.id) || !valid_id(w.owner) || w.generation == 0 ||
+        !w.socket.starts_with("/") || (if w.kind == "terminal" { w.socket.len() >= 108 } else { w.socket.len() > 768 }) {
+        fail invalid_record()
+    }
     let parts = w.socket.split("/")
     let dir = std.os.DirFd.open_dir_nofollow("/")?
     errdefer dir.close_quiet()
@@ -122,8 +124,11 @@ priv fn launch_text(w: link.Worker, boot: str, nonce: str) -> str {
 priv fn launch(dir: std.os.DirFd, w: link.Worker) -> str needs { std.os.Libc } fails { std.os.Errno } {
     let text = read_record(dir, "${leaf(w)}.launch")?
     let fields = text.split("\n")
-    if fields.len() < 3 || !valid_boot(fields[0]) || !valid_hex(fields[1], 32) ||
-        text != launch_text(w, fields[0], fields[1]) { fail invalid_record() }
+    if fields.len() < 3 || !valid_boot(fields[0]) || !valid_hex(fields[1], 32) { fail invalid_record() }
+    if w.kind == "one-shot" {
+        if fields.len() < 9 || !valid_command_request(fields[7]) ||
+            text != command_launch_text(w, fields[0], fields[1], fields[7]) { fail invalid_record() }
+    } else if text != launch_text(w, fields[0], fields[1]) { fail invalid_record() }
     move text
 }
 
@@ -149,6 +154,10 @@ priv fn commit_stop(w: link.Worker, expected: str) needs { std.os.Libc } fails {
 
 priv fn confirmed(dir: std.os.DirFd, w: link.Worker) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let text = launch(dir, w)?
+    matched_stop(dir, w, text)?
+}
+
+priv fn matched_stop(dir: std.os.DirFd, w: link.Worker, text: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     // Boot IDs can be virtualized or restored. Only the worker receipt counts.
     if read_record(dir, "${leaf(w)}.stopped")? != "stopped\n$text" { return false }
     // A concurrent reader may have observed rename before the writer's fsync.
@@ -165,10 +174,14 @@ pub fn stopped(worker: link.Worker) -> bool needs { std.os.Libc } {
 /// Only after the registration has been durably removed. Worker IDs are
 /// single-use; a crash here can leave evidence but cannot restart the job.
 pub fn forget(worker: link.Worker) needs { std.os.Libc } {
+    if worker.kind != "terminal" { return }
     let dir = record_dir(worker) catch { std.os.Errno { .. } => return }
     defer dir.close_quiet()
     if !(confirmed(dir, worker) ?? false) { return }
     let base = leaf(worker)
+    if !absent(dir, "$base.control") {
+        if (try dir.unlink_at("$base.control", 0)).is_err() || (try dir.sync()).is_err() { return }
+    }
     if !absent(dir, "$base.stopped") {
         if (try dir.unlink_at("$base.stopped", 0)).is_err() || (try dir.sync()).is_err() { return }
     }

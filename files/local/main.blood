@@ -44,7 +44,12 @@ priv fn exercise(source: [u8], target: [u8]) -> u8
         defer host.close()
         let principal = link.Principal { device: "fixture", generation: 1, rights: ["file.write", "file.read"] }
         let request = host.request(principal)?
-        provide { Fixture } { files.serve(mut host, request, .None)? }
+        provide { Fixture } {
+            files.serve(mut host, request, .None) catch {
+                std.sys.IoError { .. } | files.Error.Disconnected => return 255,
+                _ => ?
+            }
+        }
         return 0
     }
     host.close()

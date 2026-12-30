@@ -8,6 +8,7 @@ import random
 import signal
 import stat
 import subprocess as sp
+import sys
 import tempfile
 import time
 
@@ -161,7 +162,9 @@ def cuts():
         dst.write_bytes(b"old")
         p = pause(paths, dst, 1)
         try:
-            copy(*paths, ok=False)
+            denied = copy(*paths, ok=False)
+            if up:
+                assert b"Another copy to this file is still open. This attempt changed nothing." in denied, denied
         finally:
             os.killpg(p.pid, signal.SIGCONT)
         assert p.wait(timeout=180) == 0
@@ -196,13 +199,29 @@ def disk():
     with Path("fill").open("wb") as f:
         f.write(os.urandom(4 << 20))
     # Only the child namespace can see the small scratch filesystem.
-    sp.run(["unshare", "-Urm", "--propagation", "private", "sh", "-ec", """
-        mount -t tmpfs -o size=1m tmpfs host
-        printf old >host/kept
-        if "$1" fill box:kept; then exit 1; fi
-        test "$(cat host/kept)" = old
-        test "$(df --output=avail host | tail -1)" -lt 256
-    """, "disk-case", binary], check=True, timeout=20)
+    mount = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.mount(b"tmpfs", b"host", b"tmpfs", 0, b"size=1m"):
+    raise OSError(ctypes.get_errno(), "private scratch mount")
+os.execv("/usr/bin/setpriv", ["setpriv", "--ambient-caps=-all", "--inh-caps=-all",
+                             "--bounding-set=-all", "--no-new-privs", *sys.argv[1:]])
+"""
+    probe = """
+from pathlib import Path
+import os, shutil, subprocess, sys
+assert os.geteuid() != 0
+assert not any(int(line.split()[1], 16) for line in Path("/proc/self/status").read_text().splitlines()
+               if line.startswith("Cap"))
+old = Path("host/kept")
+old.write_bytes(b"old")
+assert subprocess.run([sys.argv[1], "fill", "box:kept"]).returncode != 0
+assert old.read_bytes() == b"old"
+assert shutil.disk_usage("host").free < 256 * 1024
+"""
+    sp.run(["unshare", "-cm", "--keep-caps", "--propagation", "private", sys.executable,
+            "-I", "-c", mount, sys.executable, "-I", "-c", probe, binary],
+           check=True, timeout=20)
 
 
 if os.geteuid() == 0:

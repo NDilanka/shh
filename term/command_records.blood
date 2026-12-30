@@ -1,0 +1,120 @@
+namespace term
+
+priv struct CommandRecord {
+    priv worker: link.Worker
+    priv text: str
+    priv nonce: str
+}
+
+pub linear struct CommandReservation { priv record: CommandRecord }
+
+priv fn valid_command_request(request: str) -> bool { request == "-" || valid_hex(request, 32) }
+
+priv fn command_launch_text(w: link.Worker, boot: str, nonce: str, request: str) -> str {
+    let path = std.enc.hex_str(w.socket)
+    let body = "$boot\n$nonce\nshh-one-shot-v1\n${w.id}\n${w.owner}\n${w.generation}\n${w.kind}\n$request\n$path\n"
+    "$body${std.hash.crc32(body)}\n"
+}
+
+/// Caller holds its registry lock and has checked the exact current principal.
+/// The request ID identifies the result ledger, when there is one, not the process.
+pub fn reserve_command(directory: str, principal: link.Principal, request: Option<str>) -> CommandReservation
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let request_id = request ?? "-"
+    if !valid_command_request(request_id) || !valid_hex(principal.device, 64) { fail invalid_record() }
+    let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let worker = link.Worker {
+        id: id.clone(), kind: "one-shot", owner: principal.device.clone(), generation: principal.generation,
+        socket: "$directory/$id",
+    }
+    let dir = record_dir(worker)?
+    defer dir.close_quiet()
+    if !absent(dir, id) || !absent(dir, "$id.stopped") || !absent(dir, "$id.stopped.tmp") { fail invalid_record() }
+    let text = command_launch_text(worker, boot_id()?, nonce, request_id)
+    publish(dir, "$id.launch", text)?
+    CommandReservation { record: CommandRecord { worker: move worker, text: move text, nonce: move nonce } }
+}
+
+priv fn command_at(path: str) -> Option<CommandRecord> needs { std.os.Libc } fails { std.os.Errno } {
+    let parent = std.path.parent(path) ?? fail invalid_record()
+    let names = path.split("/")
+    let id = names[names.len() - 1]
+    if !valid_hex(id, 32) { fail invalid_record() }
+    let probe = link.Worker { id: id.clone(), kind: "one-shot", owner: "probe", generation: 1, socket: path.clone() }
+    let dir = record_dir(probe)?
+    defer dir.close_quiet()
+    let name = "$id.launch"
+    let text = read_record(dir, name) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        e => fail e,
+    }
+    let fields = text.split("\n")
+    if fields.len() < 10 || !valid_boot(fields[0]) || !valid_hex(fields[1], 32) ||
+        !valid_hex(fields[4], 64) || !valid_command_request(fields[7]) { fail invalid_record() }
+    let generation = std.num.parse_u64(fields[5]) ?? 0
+    if generation == 0 { fail invalid_record() }
+    let worker = link.Worker {
+        id: id.clone(), kind: "one-shot", owner: fields[4].clone(), generation, socket: "$parent/$id",
+    }
+    if text != command_launch_text(worker, fields[0], fields[1], fields[7]) { fail invalid_record() }
+    .Some(CommandRecord { worker: move worker, text: move text, nonce: fields[1].clone() })
+}
+
+priv fn command_records(directory: str) -> Vec<CommandRecord> needs { std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let runs: Vec<CommandRecord> = []
+    for entry in std.sys.Fs.list(directory)? {
+        if !entry.name.ends_with(".launch") { continue }
+        let id = entry.name[0..entry.name.len() - 7]
+        if command_at("$directory/$id")? is .Some(record) { runs.push(move record) }
+    }
+    move runs
+}
+
+/// One-shot launches live outside the attachable terminal registry.
+pub fn command_runs(directory: str) -> Vec<link.Worker> needs { std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let workers: Vec<link.Worker> = []
+    for run in command_records(directory)? { workers.push(run.worker.clone()) }
+    move workers
+}
+
+priv fn command_confirmed(dir: std.os.DirFd, record: CommandRecord) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    launch(dir, record.worker)? == record.text && matched_stop(dir, record.worker, record.text)?
+}
+
+priv fn command_proof(record: CommandRecord) -> bool needs { std.os.Libc } {
+    let dir = record_dir(record.worker) ?? return false
+    defer dir.close_quiet()
+    command_confirmed(dir, record) ?? false
+}
+
+/// A durable receipt must remain until removal of this exact launch is durable.
+priv fn retire_command(record: CommandRecord) -> bool needs { std.os.Libc } {
+    let dir = record_dir(record.worker) ?? return false
+    defer dir.close_quiet()
+    let base = leaf(record.worker)
+    if !(command_confirmed(dir, record) ?? false) { return false }
+    if (try dir.unlink_at("$base.launch", 0)).is_err() || (try dir.sync()).is_err() { return false }
+    if (try dir.unlink_at("$base.stopped", 0)).is_ok() { let _ = (try dir.sync()).is_ok() }
+    true
+}
+
+/// Run as part of removal retry. Never infer a stop from a missing worker or
+/// from the optional result-ledger identifier.
+pub fn pending_command_runs(directory: str, removal: link.Revocation) -> Vec<str>
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let pending: Vec<str> = []
+    for run in command_records(directory)? {
+        if removal.owns(run.worker) && !retire_command(run) { pending.push(run.worker.id.clone()) }
+    }
+    std.os.sync_dir(directory)?
+    move pending
+}
+
+pub fn sweep_command_runs(directory: str) needs { std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    for run in command_records(directory)? { let _ = retire_command(run) }
+    std.os.sync_dir(directory)?
+}

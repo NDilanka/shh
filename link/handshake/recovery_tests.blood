@@ -1,0 +1,133 @@
+namespace handshake
+
+priv fn tick(mut peer: quic.Connection, now: u64) needs { quic.Native } fails { quic.Error } {
+    if peer.next_expiry_ns() is .Some(exp) && exp <= now { peer.handle_expiry(now)? }
+}
+
+priv fn transfer(mut a: quic.Connection, mut b: quic.Connection,
+    source: std.sys.SocketAddr, target: std.sys.SocketAddr, now: u64) needs { quic.Native } fails { quic.Error } {
+    let data = std.bytes.Bytes.new()
+    while a.write_packet(mut data, now)? > 0 {
+        b.read_packet(data, target, source, now)?
+        data.clear()
+    }
+}
+
+priv fn backed_off(finish: str) needs { quic.Native, OpenSSL } fails { quic.Error, Error } {
+    let seed = random_key()?
+    let der = leaf(seed)?
+    let local = std.sys.SocketAddr.localhost(1234)
+    let remote = std.sys.SocketAddr.localhost(5678)
+    let config = quic.TransportConfig { max_idle_timeout_ms: 180000, keep_alive_ms: 5000 }
+    let cli = quic.ClientTlsCtx.new(quic.ClientConfig {
+        server_name: "shhd.invalid", alpn: ["shh/1"], ca_pem: .Some(pem(false, der)?), transport: config.clone(),
+    })?
+    defer cli.close()
+    let host = quic.ServerTlsCtx.new(quic.ServerConfig {
+        cert_pem: pem(false, der)?, key_pem: pem(true, seed)?, alpn: ["shh/1"], transport: config.clone(),
+    })?
+    defer host.close()
+    let now = 1_000_000_000u64
+    let a = quic.Connection.client_with_tls(cli, "shhd.invalid", config, local, remote, now)?
+    defer a.destroy()
+    let initial = std.bytes.Bytes.new()
+    assert a.write_packet(mut initial, now)? > 0
+    let b = quic.Connection.server_with_tls(host, initial, config, remote, local, now)?
+    defer b.destroy()
+    for _ in 0..200 {
+        now += 1_000_000
+        tick(mut a, now)?
+        tick(mut b, now)?
+        transfer(mut a, mut b, local, remote, now)?
+        transfer(mut b, mut a, remote, local, now)?
+    }
+    assert a.is_handshake_completed() && b.is_handshake_completed()
+    let id = a.open_bidi_stream()?
+    assert a.stream_write(id, b"one", false)? == 3
+    transfer(mut a, mut b, local, remote, now)?
+    assert b.stream_write(id, b"reply", false)? == 5
+    let saved = std.bytes.Bytes.new()
+    assert b.write_packet(mut saved, now)? > 0
+    a.read_packet(saved, local, remote, now)?
+    assert a.last_authenticated_rx_ns() == .Some(now)
+    for _ in 0..100 {
+        now += 1_000_000
+        tick(mut a, now)?
+        tick(mut b, now)?
+        transfer(mut a, mut b, local, remote, now)?
+        transfer(mut b, mut a, remote, local, now)?
+    }
+    let stamp = a.last_authenticated_rx_ns()
+    let bulk = std.bytes.Bytes.zeroed(1_048_576)
+    assert a.stream_write(id, bulk, false)? == bulk.len()
+    let packets = std.bytes.Bytes.new()
+    let lens: Vec<u32> = []
+    let start = now
+    while now < start + 10_000_000_000 {
+        tick(mut a, now)?
+        let batch = a.write_packets_batch(mut packets, mut lens, 64, now)?
+        if now > start + 2_000_000_000 && batch.packet_count > 0 {
+            assert batch.packet_count == 1
+            break
+        }
+        packets.clear()
+        now += 1_000_000
+    }
+    assert now < start + 10_000_000_000
+    assert a.stats().bytes_in_flight >= a.stats().cwnd
+    now += 100_000_000
+    tick(mut a, now)?
+    let out = std.bytes.Bytes.new()
+    assert a.write_packet(mut out, now)? == 0
+    if finish == "close" {
+        assert a.close(0, "done", mut out, now)? > 0
+        assert a.is_closed() && a.write_packet(mut out, now)? == 0
+        return
+    }
+    if finish == "ack" {
+        b.read_packet(packets, remote, local, now)?
+        now += 30_000_000
+        tick(mut b, now)?
+        transfer(mut b, mut a, remote, local, now)?
+        assert a.last_authenticated_rx_ns() == .Some(now)
+        assert a.stats().pkt_lost > 0 && a.stats().bytes_in_flight < a.stats().cwnd
+        let batch = a.write_packets_batch(mut out, mut lens, 64, now)?
+        assert batch.packet_count > 0 && a.stats().bytes_in_flight <= a.stats().cwnd
+        return
+    }
+    a.read_packet(saved, local, remote, now)?
+    a.read_packet(initial, local, remote, now)?
+    assert a.last_authenticated_rx_ns() == stamp
+    assert a.write_packet(mut out, now)? == 0
+    assert b.stream_write(id, b"feedback", false)? == 8
+    let fresh = std.bytes.Bytes.new()
+    assert b.write_packet(mut fresh, now)? > 0
+    let damaged = fresh.clone()
+    let last = damaged.len() - 1
+    damaged.set(last, damaged.byte(last) ^ 1)
+    a.read_packet(damaged, local, remote, now)?
+    a.read_packet(fresh, local, remote.with_port(5679), now)?
+    assert a.last_authenticated_rx_ns() == stamp
+    assert a.write_packet(mut out, now)? == 0
+    a.read_packet(fresh, local, remote, now)?
+    assert a.last_authenticated_rx_ns() == .Some(now)
+    let prior = a.stats()
+    assert prior.bytes_in_flight >= prior.cwnd
+    assert a.write_packet(mut out, now)? > 0
+    assert a.stats().bytes_in_flight > prior.bytes_in_flight
+    assert a.write_packet(mut out, now)? == 0
+    let flight = a.stats().bytes_in_flight
+    a.read_packet(fresh, local, remote, now + 1)?
+    assert a.last_authenticated_rx_ns() == .Some(now)
+    // A pending ACK-only packet is permitted; no further probe is.
+    let _ = a.write_packet(mut out, now + 1)?
+    assert a.stats().bytes_in_flight == flight
+}
+
+test "a backed-off full window can use only its second probe on authenticated feedback" {
+    provide { quic.Native, OpenSSL } {
+        backed_off("close")?
+        backed_off("ack")?
+        backed_off("non-ack")?
+    }
+}

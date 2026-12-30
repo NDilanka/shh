@@ -53,12 +53,16 @@ priv fn exact(mut s: Stream, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fa
     move data
 }
 
+priv fn body_size(header: [u8]) -> u64 fails { std.sys.IoError } {
+    let n = std.bytes.load_u32_be(header, 0).to_u64()
+    if n == 0 || n > CHUNK { fail invalid() }
+    n
+}
+
 priv fn frame(mut s: Stream) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
     if s.nonblocking { fail invalid() }
     let header = exact(mut s, 4)?
-    let n = std.bytes.load_u32_be(header.view_of(), 0).to_u64()
-    if n == 0 || n > CHUNK { fail invalid() }
-    exact(mut s, n)?
+    exact(mut s, body_size(header.view_of())?)?
 }
 
 /// Send a v1 opener. Only send payload after reply returns Accept.
@@ -93,19 +97,80 @@ pub fn parse_opener(data: [u8]) -> Option<(str, Vec<u8>)> fails { cbor.Error } {
     .Some((move kind, move params))
 }
 
+priv fn checked_request(data: [u8], principal: Principal) -> Request fails { std.sys.IoError } {
+    let .Some((kind, params)) = (parse_opener(data) ?? .None) else { fail invalid() }
+    if !allowed(principal, kind) { fail std.sys.io(.Denied, "stream kind") }
+    Request { kind: move kind, params: move params, principal: principal.clone(), checked: true }
+}
+
+priv fn denial(kind: std.sys.IoKind) -> (u64, str) {
+    if kind is .Denied { (403, "not permitted") } else { (400, "invalid opener") }
+}
+
 /// Host only: use a currently authenticated principal, never fields from the opener.
 /// Check the operation and resource scope before accepting, and again before effects.
 pub fn Stream.request(mut s: Stream, principal: Principal) -> Request needs { std.sys.Net } fails { std.sys.IoError } {
     let data = frame(mut s)?
-    let .Some((kind, params)) = (parse_opener(data.view_of()) ?? .None) else {
-        s.refuse(400, "invalid opener")?
-        fail invalid()
+    checked_request(data.view_of(), principal) catch {
+        std.sys.IoError { kind, path } => {
+            let (code, message) = denial(kind)
+            s.refuse(code, message)?
+            fail std.sys.io(kind, path)
+        }
     }
-    if !allowed(principal, kind) {
-        s.refuse(403, "not permitted")?
-        fail std.sys.io(.Denied, "stream kind")
+}
+
+pub struct Incoming {
+    priv started: u64
+    priv size: u64
+    priv data: std.bytes.Bytes
+    priv done: bool
+}
+
+pub enum RequestStep {
+    Pending
+    Ready(Request)
+    Refuse { code: u64, message: str }
+}
+
+/// One reader per authenticated stream. Pass monotonic nanoseconds, starting
+/// when the stream opens. The ten-second budget never resets on progress.
+pub fn Incoming.new(now_ns: u64) -> Incoming {
+    Incoming { started: now_ns, size: 0, data: std.bytes.Bytes.new(), done: false }
+}
+
+/// Read no more than one fragment from a nonblocking stream. Step periodically
+/// even without a readiness event. Hand off Ready or Refuse to a bounded
+/// worker, restoring blocking mode before accept or refuse. Never wait for
+/// the peer's FIN on the admission loop. Close on error or deadline expiry.
+pub fn Incoming.step(mut r: Incoming, mut s: Stream, principal: Principal, now_ns: u64)
+    -> RequestStep needs { std.sys.Net } fails { std.sys.IoError } {
+    if r.done || !s.nonblocking { fail invalid() }
+    errdefer { r.done = true }
+    if now_ns < r.started || now_ns - r.started >= 10_000_000_000 {
+        fail std.sys.io(.TimedOut, "stream open")
     }
-    Request { kind: move kind, params: move params, principal: principal.clone(), checked: true }
+    let target: u64 = if r.size == 0 { 4 } else { r.size }
+    let need = target - r.data.len()
+    let n = s.read(mut r.data, need) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Pending,
+        e => fail e,
+    }
+    if n == 0 { fail std.sys.io(.UnexpectedEof, "stream open") }
+    if r.data.len() < target { return .Pending }
+    if r.size == 0 {
+        r.size = body_size(r.data.view_of())?
+        r.data.clear()
+        return .Pending
+    }
+    r.done = true
+    let request = checked_request(r.data.view_of(), principal) catch {
+        std.sys.IoError { kind, .. } => {
+            let (code, message) = denial(kind)
+            return .Refuse { code, message: move message }
+        }
+    }
+    .Ready(move request)
 }
 
 pub fn Stream.accept(mut s: Stream) needs { std.sys.Net } fails { std.sys.IoError } {

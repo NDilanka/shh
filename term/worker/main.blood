@@ -3,7 +3,11 @@ namespace term.worker
 pub fn main() -> u8 {
     provide { std.sys.Host, term.Sys, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
-        if args.is_empty() || args[0] != "worker" { return 255 }
-        term.worker_main(args)
+        if args.is_empty() { return 255 }
+        match args[0] {
+            "worker" => term.worker_main(args),
+            "command-pty" | "recorded-pty" => term.command_worker_main(args),
+            _ => 255,
+        }
     }
 }

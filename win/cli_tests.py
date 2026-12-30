@@ -19,11 +19,14 @@ def invoke(*args, expected=255):
 
 
 with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
-    assert b"shh pair NAME" in invoke("--help", expected=0).stdout
+    help_text = invoke("--help", expected=0).stdout
+    assert b"shh pair NAME" in help_text and b"shh attach NAME ID" in help_text
+    assert b"Windows preview" in help_text and b"shh cp FROM" not in help_text
     assert b"not paired" in invoke("lab").stderr
-    assert b"not paired" in invoke("cp", r"C:\fixture.bin", "lab:file").stderr
-    assert b"not paired" in invoke("cp", "lab:file", "D:/folder/file").stderr
-    assert b"invalid arguments" in invoke("cp", "alpha:file", "beta:file").stderr
+    for args in [("cp", r"C:\fixture.bin", "lab:file"), ("cp", "lab:file", "D:/folder/file"),
+                 ("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab")]:
+        disabled = invoke(*args)
+        assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr
     assert b"descriptor" in invoke("--result-fd", "2147483647", "lab", "true").stderr
     invalid = invoke("--request", "a" * 32, "--result-fd", "999", "lab", "--", "echo", "test")
@@ -56,4 +59,4 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     job = json.loads(receipt)
     assert re.fullmatch("[0-9a-f]{32}", job["id"]) and job["state"] == "connection"
     assert json.loads(invoke("status", "lab", job["id"]).stdout) == job
-    print("Native help, Windows copy paths, refusals and result descriptor passed")
+    print("Native help, disabled file and forwarding modes, refusals and result descriptor passed")

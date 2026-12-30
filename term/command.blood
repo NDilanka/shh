@@ -1,0 +1,139 @@
+namespace term
+
+priv fn next_worker_frame(mut recv: std.bytes.Bytes, mut out: std.bytes.Bytes) -> CommandOutcome {
+    if recv.len() < HEADER || !out.is_empty() { return .Unknown }
+    let h = header(recv.view_of())
+    if h.kind != OUTPUT { return command_result(h) }
+    if h.length > CHUNK || recv.len() < HEADER + h.length { return .Unknown }
+    out.push_bytes(recv.view_of()[0..HEADER + h.length])
+    recv.consume(HEADER + h.length)
+    .Unknown
+}
+
+priv fn command_relay(mut stream: link.Stream, worker: i32, cancel: i32) -> CommandOutcome
+    needs { Sys, std.sys.Net } fails { std.sys.IoError } {
+    let fd = stream.borrow().raw_fd()
+    stream.set_nonblocking(true)?
+    let recv = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    defer { keys.zeroize() }
+    let eof = false
+    let writing = true
+    loop {
+        let result = next_worker_frame(mut recv, mut out)
+        if result != .Unknown && !stream.pending() { return result }
+        if eof && out.is_empty() && !stream.pending() { return .Unknown }
+        let mask: u32 = POLL_HANGUP | 16
+        if writing && keys.len() < CHUNK { mask |= 1 }
+        if !out.is_empty() || stream.pending() { mask |= 2 }
+        if !eof && recv.len() < 2 * CHUNK && out.is_empty() && result == .Unknown {
+            mask |= 4
+        }
+        if !keys.is_empty() && !eof && writing { mask |= 8 }
+        let poll = Sys.poll([fd, if mask & 12 != 0 { worker } else { -1 }, cancel], mask, -1)
+        if poll < 0 || poll & (POLL_HANGUP | 16).to_i32() != 0 { return .Unknown }
+        if poll & 4 != 0 && mask & 4 != 0 {
+            let n = receive(worker, mut recv)
+            if n == 0 || n == -1 { eof = true }
+        }
+        if poll & 8 != 0 || poll & 4 != 0 && mask & 4 == 0 {
+            if !flush(worker, mut keys) {
+                keys.truncate_zeroize(0)
+                writing = false
+            }
+        }
+        if poll & 1 != 0 && !pull(mut stream, mut keys)? { return .Unknown }
+        if poll & 2 != 0 { push(mut stream, mut out)? }
+    }
+}
+
+/// Run once on an accepted tracked exec stream. Caller validates rights,
+/// reserves the request ID before calling, and provides a level-triggered
+/// cancellation fd (-1 for none). `record` persists the observed outcome
+/// before it is sent. Unknown is never a reason to run again.
+pub fn serve_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
+    record: CommandOutcome -> bool) -> CommandCompletion needs { Sys, std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let (result, _) = command_flow(mut stream, launch, cancel, .None, { => true }, record)
+    result
+}
+
+/// Durable mode for an authenticated host, after registry-backed admission.
+pub fn serve_reserved_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
+    move reservation: CommandReservation, record: CommandOutcome -> bool) -> CommandCompletion
+    needs { Sys, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let CommandReservation { record: saved } = move reservation
+    let (result, launched) = command_flow(mut stream, launch, cancel, .Some(saved.clone()), { => command_proof(saved) }, record)
+    if !launched && (try commit_stop(saved.worker, saved.text)).is_err() {
+        return CommandCompletion {}
+    }
+    if result.stopped { let _ = retire_command(saved) }
+    result
+}
+
+priv fn command_flow(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
+    reservation: Option<CommandRecord>, confirm: () -> bool, record: CommandOutcome -> bool) -> (CommandCompletion, bool)
+    needs { Sys, std.sys.Net, std.sys.Fs } {
+    let unstarted = (CommandCompletion { stopped: true }, false)
+    if !(std.os.target() is .Linux) || !valid_size(launch.size) || launch.program.is_empty() { return unstarted }
+    if Sys.poll([cancel], 1, 0) != 0 || Sys.hungup(stream.borrow().raw_fd()) != 0 { return unstarted }
+    let exe = std.sys.Fs.read_link("/proc/self/exe") ?? return unstarted
+    let dir = std.path.parent(exe) ?? return unstarted
+    let argv = std.bytes.Bytes.new()
+    defer { argv.zeroize() }
+    argv.push_str("$dir/shh-term-worker")
+    argv.push_byte(0)
+    let count = 4 + launch.args.len()
+    if reservation is .Some(r) {
+        for arg in ["recorded-pty", r.worker.socket.clone(), r.nonce.clone()] {
+            argv.push_str(arg)
+            argv.push_byte(0)
+        }
+        count += 2
+    } else {
+        argv.push_str("command-pty")
+        argv.push_byte(0)
+    }
+    for arg in ["${launch.size}", launch.program.clone()] {
+        argv.push_str(arg)
+        argv.push_byte(0)
+    }
+    for arg in launch.args {
+        argv.push_str(arg)
+        argv.push_byte(0)
+    }
+    let channel = [-1i32]
+    let pid = Sys.spawn_channel(argv.view_of(), count, mut channel)
+    if pid < 0 { return unstarted }
+    let worker = channel[0]
+    let released = false
+    let stopped = false
+    // Close the channel before reaping with task cancellation masked. The
+    // worker must not be killed while it is responsible for a running job.
+    let result: CommandOutcome = {
+        defer {
+            let _ = Sys.close(worker)
+            let status = Sys.wait_worker(pid)
+            stopped = status == COMMAND_STOPPED.to_i32() || (!released && reservation.is_none())
+        }
+        if Sys.poll([cancel], 1, 0) == 0 && Sys.hungup(stream.borrow().raw_fd()) == 0 && Sys.write(worker, b"\x01") == 1 {
+            released = true
+            command_relay(mut stream, worker, cancel) ?? .Unknown
+        } else { .Unknown }
+    }
+    stopped = stopped && confirm()
+    if !stopped || result == .Unknown || !record(result) { return (CommandCompletion { stopped }, true) }
+    let completion = CommandCompletion { outcome: result, stopped }
+    let tail = std.bytes.Bytes.new()
+    match result {
+        .Exit(n) => notice(mut tail, COMMAND_EXIT, n.to_u64()),
+        .Signal(n) => notice(mut tail, COMMAND_SIGNAL, n.to_u64()),
+        .Unknown => return (completion, true),
+    }
+    while !tail.is_empty() || stream.pending() {
+        let poll = Sys.poll([stream.borrow().raw_fd(), cancel], 6 | POLL_HANGUP, 10000)
+        if poll != 2 || (try push(mut stream, mut tail)).is_err() { return (completion, true) }
+    }
+    let _ = (try finish(mut stream, true) { fd, events => Sys.poll([fd.raw_fd()], events, 10000) }).is_ok()
+    (completion, true)
+}

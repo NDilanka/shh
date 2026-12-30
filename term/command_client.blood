@@ -1,0 +1,137 @@
+namespace term
+
+pub struct CommandClient {
+    priv console: LocalConsole
+    priv redirected: bool
+    priv input: i32
+    priv initial: u64
+}
+
+/// Caller selects ordinary exec before opening a stream if -t has no input
+/// tty. Use force for -tt. On Linux an input tty with captured stdout uses an
+/// input-only raw guard; other forced calls use the original stdin and stdout.
+pub fn CommandClient.open(force: bool) -> CommandClient
+    needs { Sys, Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+    fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let console = console_open(.Attach)?
+        let initial = command_console_size(console)
+        return CommandClient { console: move console, initial, input: -1, redirected: false }
+    }
+    let tty = Sys.isatty(0) != 0
+    if !tty && !force { fail std.sys.io(.Invalid, "command PTY requires a terminal or -tt") }
+    if tty && Sys.isatty(1) != 0 {
+        let console = console_open(.Attach)?
+        let initial = command_console_size(console)
+        return CommandClient { console: move console, initial, input: -1, redirected: false }
+    }
+    let input = if tty { Tty.raw_input() } else { 0 }
+    if input < 0 { fail std.sys.io(.Invalid, "command PTY input") }
+    let console = LocalConsole { tty: if tty { input } else { 1 }, track_resize: tty }
+    let initial = if tty { command_console_size(console) } else { 24 * 65536 + 80 }
+    CommandClient { console: move console, initial, input, redirected: true }
+}
+
+priv fn command_console_size(c: LocalConsole) -> u64 needs { Sys, terminal.HostSys, std.os.Libc } {
+    let size = console_size(c)
+    if valid_size(size) { size } else { 24 * 65536 + 80 }
+}
+
+/// Encode this initial size in the tracked exec opener, before running.
+pub fn CommandClient.size(c: CommandClient) -> u64 { c.initial }
+
+pub fn CommandClient.close(move c: CommandClient) -> bool
+    needs { Sys, Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let CommandClient { console, .. } = move c
+    console_close(move console)
+}
+
+priv fn command_poll(mut c: CommandClient, fd: std.os.BorrowedFd, mask: u32) -> i32
+    needs { Sys, winconsole.Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if std.os.target() is .Windows || !c.redirected { return console_poll(mut c.console, fd, mask) }
+    let resize = if c.console.track_resize { Sys.resize_fd() } else { -1 }
+    // Keep watching for loss of the reader even when there is no output.
+    let gone = POLL_HANGUP << 2
+    let raw = Sys.poll([fd.raw_fd(), if mask & 4 != 0 { c.input } else { -1 }, 1, resize],
+        (mask & 7) | ((mask & 8) << 2) | gone | (if resize >= 0 { 64u32 } else { 0u32 }),
+        if c.console.track_resize && resize < 0 { 80 } else { -1 })
+    if raw < 0 || raw & gone.to_i32() != 0 { return -1 }
+    if raw & 64 != 0 { drain_wake(resize) }
+    (raw & 7) | ((raw & 32) >> 2)
+}
+
+priv fn command_output(mut c: CommandClient, mut out: std.bytes.Bytes) -> bool
+    needs { Sys, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if std.os.target() is .Windows || !c.redirected { return console_write(mut c.console, mut out) }
+    stdout_output(mut out)
+}
+
+priv fn command_drive(mut c: CommandClient, mut stream: link.Stream) -> CommandOutcome
+    needs { Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native }
+    fails { std.sys.IoError } {
+    stream.set_nonblocking(true)?
+    let size = c.initial
+    let input_closed = false
+    let incoming = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let outgoing = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    defer { outgoing.zeroize(); keys.zeroize() }
+    loop {
+        if out.is_empty() && incoming.len() >= HEADER {
+            let h = header(incoming.view_of())
+            if h.kind == OUTPUT {
+                if h.length == 0 || h.length > CHUNK || h.number != 0 { return .Unknown }
+                if incoming.len() >= HEADER + h.length {
+                    out.push_bytes(incoming.view_of()[HEADER..HEADER + h.length])
+                    incoming.consume(HEADER + h.length)
+                }
+            } else if incoming.len() == HEADER {
+                return command_result(h)
+            } else { return .Unknown }
+        }
+        let mask: u32 = 0
+        if out.is_empty() && incoming.len() < CHUNK + HEADER { mask |= 1 }
+        if stream.pending() || !outgoing.is_empty() { mask |= 2 }
+        if !input_closed && outgoing.len() < CHUNK { mask |= 4 }
+        if !out.is_empty() { mask |= 8 }
+        let poll = command_poll(mut c, stream.borrow(), mask)
+        if poll < 0 { return .Unknown }
+        if poll & 8 != 0 && !command_output(mut c, mut out) { return .Unknown }
+        if poll & 1 != 0 && mask & 1 != 0 && !pull(mut stream, mut incoming)? { return .Unknown }
+        if poll & 2 != 0 { push(mut stream, mut outgoing)? }
+        // A resize during poll must reach the PTY before newly read keys.
+        if outgoing.len() < CHUNK && (!c.redirected || c.input != 0) {
+            let current = console_size(c.console)
+            if valid_size(current) && current != size {
+                size = current
+                notice(mut outgoing, SIZE, size)
+            }
+        }
+        if poll & 4 != 0 && mask & 4 != 0 {
+            let n = if c.redirected { receive(c.input, mut keys) } else { console_read(mut c.console, mut keys) }
+            if n == -1 { return .Unknown }
+            if n == 0 { input_closed = true }
+            let at: u64 = 0
+            while at < keys.len() {
+                let end = std.num.min(at + MAX_INPUT, keys.len())
+                frame(mut outgoing, INPUT, 0, keys.view_of()[at..end])
+                at = end
+            }
+            keys.truncate_zeroize(0)
+        }
+    }
+    .Unknown
+}
+
+/// Run on the accepted exec stream. No terminal ID or continuation can be
+/// used to reattach. A transient outage is the transport's responsibility;
+/// a lost final frame or FIN remains Unknown here.
+pub fn run_command(mut c: CommandClient, mut stream: link.Stream) -> CommandOutcome
+    needs { Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native } {
+    let result = command_drive(mut c, mut stream) ?? .Unknown
+    if result == .Unknown { return result }
+    let output = if c.redirected { 1 } else { c.console.tty }
+    let done = try finish(mut stream, true) { fd, events => finish_poll(fd, events, output) }
+    if done.is_ok() { result } else { .Unknown }
+}

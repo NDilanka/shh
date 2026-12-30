@@ -34,4 +34,4 @@ jobs:
           blood lint link/testpairs/
           $test = blood --json test --engine native link/testpairs/ | ConvertFrom-Json
           $test | Select-Object executed, passed, failed, refused
-          if (!$test.ok -or $test.executed -ne 4 -or $test.passed -ne 4) { throw 'Expected all four stream tests' }
+          if (!$test.ok -or $test.executed -ne 8 -or $test.passed -ne 8) { throw 'Expected all eight stream tests' }

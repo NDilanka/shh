@@ -1,0 +1,135 @@
+namespace remote
+
+@derive(Copy)
+priv enum Class { Work, Status, List, Forward, Handover, Refusal }
+
+priv struct Limits {
+    priv protected: Set<u64> = Set.new()
+    priv work: Quota = regular_quota()
+    priv status: Quota = control_quota()
+    priv list: Quota = control_quota()
+    priv forward: Quota = new_quota(32, 32, 2)
+    priv setup: Quota = new_quota(4, 8, 1)
+    priv handover: Quota = new_quota(1, 4, 1)
+    priv refusal: Quota = new_quota(16, 16, 1)
+    priv reading: Quota = new_quota(48, 64, 4)
+}
+
+priv fn admit(mut limits: Limits, kind: Class, number: u64, generation: u64) -> bool {
+    match kind {
+        .Work => reserve_job(mut limits.work, number, generation, limits.protected),
+        .Status => reserve_job(mut limits.status, number, generation, limits.protected),
+        .List => reserve_job(mut limits.list, number, generation, limits.protected),
+        .Forward => {
+            if !reserve_job(mut limits.forward, number, generation, limits.protected) { return false }
+            if reserve_job(mut limits.setup, number, generation, limits.protected) { return true }
+            let _ = release_job(mut limits.forward, number)
+            false
+        },
+        .Handover => reserve_job(mut limits.handover, number, generation, limits.protected),
+        .Refusal => reserve_job(mut limits.refusal, number, generation, limits.protected),
+    }
+}
+
+priv fn release(mut limits: Limits, kind: Class, number: u64) {
+    let _ = match kind {
+        .Work => release_job(mut limits.work, number),
+        .Status => release_job(mut limits.status, number),
+        .List => release_job(mut limits.list, number),
+        .Forward => {
+            let _ = release_job(mut limits.setup, number)
+            release_job(mut limits.forward, number)
+        },
+        .Handover => release_job(mut limits.handover, number),
+        .Refusal => release_job(mut limits.refusal, number),
+    }
+}
+
+priv fn classify(request: link.Request) -> Class {
+    if forward.is_status(request) { return .Status }
+    if request.kind == "attach" && request.params.view_of().eq(b"list-v1") { return .List }
+    if request.kind == "forward-local" { return .Forward }
+    .Work
+}
+
+priv linear struct Opening {
+    priv peer: u64
+    priv attempt: u64
+    priv id: quic.StreamId
+    priv stream: link.Stream
+    priv principal: link.Principal
+    priv reader: link.Incoming
+}
+
+priv fn abandon(move opening: Opening) needs { std.sys.Net } {
+    let Opening { stream, .. } = move opening
+    stream.close()
+}
+
+priv enum Decision {
+    Request(link.Request)
+    Deny { code: u64, message: str }
+}
+
+priv linear struct Dispatch {
+    priv stream: link.Stream
+    priv decision: Decision
+}
+
+priv fn discard_job(move job: Dispatch) needs { std.sys.Net } {
+    let Dispatch { stream, .. } = move job
+    stream.close()
+}
+
+priv linear struct Running {
+    priv peer: u64
+    priv attempt: u64
+    priv stream: quic.StreamId
+    priv kind: Class
+    priv deadline: u64
+    priv slot: u64
+    priv task: std.tasks.Task<Option<Listener>, std.tasks.NoError>
+}
+
+priv fn enqueue(ch: std.sync.Channel<Dispatch>, move stream: link.Stream, move decision: Decision)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    stream.set_nonblocking(false) catch { e => { stream.close(); fail e } }
+    let job = Dispatch { stream: move stream, decision: move decision }
+    match move ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+            discard_job(move extra)
+            fail std.sys.io(.Invalid, "handoff")
+        }
+    }
+}
+
+priv fn dispatch(channel: std.sync.Channel<Dispatch>, peer: u64, attempt: u64, owner: u64, root: str,
+    shell: str, limit: i32, children: std.sync.Channel<u32>, writers: files.Writers,
+    claims: std.sync.Channel<ClaimQuery>, reply: std.sync.Channel<ClaimReply>, slot: u64,
+    stream_id: u64, conflict_only: bool) -> Option<Listener>
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let job = channel.recv() ?? return .None
+    let Dispatch { stream, decision } = move job
+    // PoolTasks may fall back to running inline if a carrier cannot start.
+    if std.perf.thread_id() == owner {
+        stream.refuse(503, "host busy; this attempt did not start") ?? ()
+        stream.close()
+        return .None
+    }
+    if decision is .Request(request) && request.kind == "forward-local" {
+        return setup_listener(move stream, request, peer, attempt, root) ?? .None
+    }
+    defer stream.close()
+    match decision {
+        .Request(request) => {
+            let handle_id = files.Attempt { connection: peer, stream: stream_id, handler: attempt }
+            provide { UploadHandover(claims, reply, slot) } {
+                handle(mut stream, request, root, shell, limit, children, writers, handle_id, conflict_only) ?? ()
+            }
+        },
+        .Deny { code: 503, .. } => forward.refuse_busy(mut stream) ?? (),
+        .Deny { code, message } => stream.refuse(code, message) ?? (),
+    }
+    .None
+}

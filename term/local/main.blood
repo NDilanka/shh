@@ -88,6 +88,9 @@ priv fn run_fixture() -> u8 needs { term.Sys, term.Tty, std.sys.Fs, std.sys.Stdi
     let args = std.os.args()
     if args.len() < 2 { return 255 }
     let folder = args[1]
+    if args[0] is "command-host" | "command-client" | "recorded-command-host" {
+        return command_probe(args) ?? 255
+    }
     if args[0] == "overlap" {
         let pid = overlap(folder) ?? return 255
         return if (try std.sys.Stdio.write_out("$pid\n")).is_ok() { 0 } else { 255 }

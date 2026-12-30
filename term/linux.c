@@ -4,7 +4,9 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
@@ -18,6 +20,34 @@
 
 int32_t shh_term_adopt(void) {
     return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+}
+
+static int child_pipe[2] = {-1, -1};
+
+static void on_child_exit(int sig) {
+    (void)sig;
+    int saved = errno;
+    const uint8_t pulse = 1;
+    ssize_t ignored = write(child_pipe[1], &pulse, 1);
+    (void)ignored;
+    errno = saved;
+}
+
+// Only the dedicated subreaper owns this process-wide handler. Install it
+// before spawning the PTY; no signal may be lost between waitpid and poll.
+int32_t shh_term_watch_children(void) {
+    if (pipe2(child_pipe, O_NONBLOCK | O_CLOEXEC)) return -1;
+    struct sigaction action = {.sa_handler = on_child_exit, .sa_flags = SA_NOCLDSTOP};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD, &action, NULL) < 0) {
+        close(child_pipe[0]);
+        close(child_pipe[1]);
+        return -1;
+    }
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    return pthread_sigmask(SIG_UNBLOCK, &signals, NULL) == 0 ? child_pipe[0] : -1;
 }
 
 // Only the dedicated worker calls this, after the PTY package has reaped
@@ -61,6 +91,85 @@ static int same_user(int fd) {
         len == sizeof who && who.uid == geteuid()) return fd;
     close(fd);
     return -1;
+}
+
+// Blood 0.0.26's IoChild doesn't expose pipe readiness. Keep spawn,
+// close-on-exec setup and the private duplex socket together here.
+int32_t shh_term_spawn_channel(const uint8_t *packed, uint64_t len, uint64_t argc,
+                               int32_t *channel, uint64_t n) {
+    if (n != 1 || !argc || argc > len || argc >= SIZE_MAX / sizeof(char *)) return -1;
+    char *args = malloc(len);
+    char **argv = calloc(argc + 1, sizeof(*argv));
+    if (!args || !argv) {
+        free(args);
+        free(argv);
+        return -1;
+    }
+    memcpy(args, packed, len);
+    char *at = args, *end = args + len;
+    pid_t pid = -1;
+    for (uint64_t i = 0; i < argc; i++) {
+        char *nul = memchr(at, 0, end - at);
+        if (!nul) goto done;
+        argv[i] = at;
+        at = nul + 1;
+    }
+    int fds[2];
+    if (at != end || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds)) goto done;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions)) goto close_pair;
+    if (posix_spawnattr_init(&attr)) goto free_actions;
+    sigset_t reset;
+    sigemptyset(&reset);
+    sigaddset(&reset, SIGPIPE);
+    if (!posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF) &&
+        !posix_spawnattr_setsigdefault(&attr, &reset) &&
+        !posix_spawn_file_actions_adddup2(&actions, fds[1], STDIN_FILENO) &&
+        !posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO) &&
+        !posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) &&
+        !posix_spawn_file_actions_addclosefrom_np(&actions, 3)) {
+        pid_t child;
+        if (posix_spawn(&child, argv[0], &actions, &attr, argv, environ) == 0) {
+            pid = child;
+            *channel = fds[0];
+        }
+    }
+    posix_spawnattr_destroy(&attr);
+free_actions:
+    posix_spawn_file_actions_destroy(&actions);
+close_pair:
+    close(fds[1]);
+    if (pid < 0) close(fds[0]);
+done:
+    free(argv);
+    free(args);
+    return pid;
+}
+
+int32_t shh_term_wait_worker(int32_t pid) {
+    if (pid <= 0) return -1;
+    int status;
+    pid_t done;
+    do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    return done == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+int32_t shh_term_peer_pid(int32_t fd) {
+    struct ucred who;
+    socklen_t len = sizeof who;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len) ||
+        len != sizeof who || who.uid != geteuid()) return -1;
+    return who.pid;
+}
+
+int32_t shh_term_pin_process(int32_t pid) {
+    return pid > 0 ? pidfd_open(pid, 0) : -1;
+}
+
+int32_t shh_term_peer_live(int32_t fd, int32_t pin) {
+    struct pollfd fds[] = {{.fd = fd, .events = POLLIN | POLLRDHUP}, {.fd = pin, .events = POLLIN}};
+    return poll(fds, 2, 0);
 }
 
 int32_t shh_term_session(uint32_t pid) {
@@ -113,6 +222,15 @@ int32_t shh_term_nonblock(int32_t fd) {
 int32_t shh_term_close(int32_t fd) { return close(fd); }
 int32_t shh_term_end(int32_t fd) { return shutdown(fd, SHUT_WR); }
 
+int32_t shh_term_hungup(int32_t fd) {
+    struct pollfd p = {.fd = fd, .events = POLLRDHUP};
+    int rc = poll(&p, 1, 0);
+    if (rc < 0) return errno != EINTR;
+    return (p.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) != 0;
+}
+
+int32_t shh_term_isatty(int32_t fd) { return isatty(fd); }
+
 static int result(ssize_t n) {
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return -2;
     return (int)n;
@@ -134,7 +252,8 @@ int32_t shh_term_poll(const int32_t *fds, uint64_t n, uint32_t events, int32_t m
     for (unsigned i = 0; i < n; i++) {
         p[i].fd = fds[i];
         p[i].events = ((events >> (2*i)) & 1 ? POLLIN : 0) |
-                      ((events >> (2*i)) & 2 ? POLLOUT : 0);
+                      ((events >> (2*i)) & 2 ? POLLOUT : 0) |
+                      ((events >> (16+i)) & 1 ? POLLRDHUP : 0);
     }
     int rc = poll(p, n, ms);
     if (rc < 0) return errno == EINTR ? 0 : -1;
@@ -142,6 +261,8 @@ int32_t shh_term_poll(const int32_t *fds, uint64_t n, uint32_t events, int32_t m
     for (unsigned i = 0; i < n; i++) {
         if (p[i].revents & (POLLIN|POLLERR|POLLHUP|POLLNVAL)) mask |= 1 << (2*i);
         if (p[i].revents & POLLOUT) mask |= 2 << (2*i);
+        if ((events & (1U << (16+i))) && (p[i].revents & (POLLRDHUP|POLLERR|POLLHUP|POLLNVAL)))
+            mask |= 1 << (16+i);
     }
     return mask;
 }
@@ -185,9 +306,9 @@ static void start_resize_watch(void) {
 // A guard retains only the tty and a pipe: even SIGKILL closes the write end.
 static int guard_pipe = -1;
 static pid_t guard;
-int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
-    if (!isatty(0) || !isatty(1) || guard_pipe >= 0) return -1;
-    int tty = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+static int raw_tty(const char *path, const uint8_t *reset, uint64_t len) {
+    if (guard_pipe >= 0) return -1;
+    int tty = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     struct termios saved;
     int fds[2];
     if (tty < 0) return -1;
@@ -218,6 +339,17 @@ int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
     guard_pipe = fds[1];
     start_resize_watch();
     return tty;
+}
+
+int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
+    if (!isatty(0) || !isatty(1)) return -1;
+    return raw_tty("/dev/tty", reset, len);
+}
+
+// Ansible can supply a tty as stdin without a controlling terminal or tty stdout.
+int32_t shh_term_raw_input(void) {
+    if (!isatty(0)) return -1;
+    return raw_tty("/proc/self/fd/0", (const uint8_t *)"", 0);
 }
 
 int32_t shh_term_restore(void) {

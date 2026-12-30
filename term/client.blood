@@ -201,7 +201,7 @@ pub fn run(mut client: Client, mut stream: link.Stream) -> link.Continuation
     let outcome = pump(mut client.state, mut client.console, mut stream) ?? .Reconnect
     match outcome {
         .Exit(status) => {
-            let done = try finish(mut stream, true) { fd, events => socket_poll(fd, events, 10000) }
+            let done = try finish(mut stream, true) { fd, events => finish_poll(fd, events, client.console.tty) }
             if done.is_ok() { .Done { status } } else { .Unknown }
         },
         .Reconnect if !client.state.lease.is_empty() => {
