@@ -1,5 +1,30 @@
 namespace roam
 
+priv fn ready(udp: i32, address: i32, control: bool, deadline: u64) -> bool
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(udp, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: address, events: std.os.POLLIN, revents: 0 }
+    fds.items[2] = std.os.PollFd { fd: if control { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
+    let now = std.sys.Clock.now()
+    let remaining = deadline - std.num.min(now, deadline)
+    let millis = (remaining + 999_999) / 1_000_000
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(3), millis.to_i32()) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINTR { fail std.os.Errno { code } }
+            0i32
+        },
+    }
+    fds.items[2].revents != 0
+}
+
+priv fn client_wait(c: view quic.Client, control: bool, stop: u64) -> bool
+    needs { std.os.Libc, std.sys.Clock, quic.Native } fails { std.os.Errno } {
+    let udp = c.wait_fd()
+    let address = c.address_wait_fd()
+    let address_fd = if address is .Some(fd) { fd.raw_fd() } else { -1 }
+    ready(udp.raw_fd(), address_fd, control, std.num.min(c.next_wakeup_ns() ?? stop, stop))?
+}
+
 priv fn server(root: str) needs { std.os.Libc, std.sys.Stdio, handshake.OpenSSL, quic.Native,
     std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError, handshake.Error, quic.Error, std.Malformed } {
     let host = "10.77.0.2"
@@ -19,7 +44,11 @@ priv fn server(root: str) needs { std.os.Libc, std.sys.Stdio, handshake.OpenSSL,
     let handshakes: u64 = 0
     let deadline = std.sys.Clock.now() + 150_000_000_000
     while std.sys.Clock.now() < deadline {
-        s.drive_once(10)?
+        {
+            let udp = s.wait_fd()
+            let _ = ready(udp.raw_fd(), -1, false, std.num.min(s.next_wakeup_ns() ?? deadline, deadline))?
+        }
+        s.drive_once(0)?
         while s.next_event() is .Some(ev) {
             if ev is .PeerConnected { conn_id, .. } {
                 handshakes += 1
@@ -67,8 +96,8 @@ priv fn line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malfo
     fail handshake.Error.Protocol
 }
 
-priv fn client(root: str) needs { std.sys.Stdio, handshake.OpenSSL, handshake.ClientStore, quic.Native,
-    std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, handshake.Error, quic.Error, std.Malformed } {
+priv fn client(root: str, measure: bool) needs { std.sys.Stdio, handshake.OpenSSL, handshake.ClientStore, quic.Native,
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError, handshake.Error, quic.Error, std.Malformed } {
     let initial = std.sys.SocketAddr.parse_ip("10.77.0.1", 0)?
     let changed = std.sys.SocketAddr.parse_ip("10.77.0.3", 0)?
     let pair = handshake.dial(handshake.prepare(root, "box", line()?)?, initial)?
@@ -79,18 +108,39 @@ priv fn client(root: str) needs { std.sys.Stdio, handshake.OpenSSL, handshake.Cl
     let binding = c.channel(login.der)?
     let id = c.open_bidi_stream()?
     for i in 0u64..4u64 {
-        if i != 0 && line()? != "send" { fail handshake.Error.Protocol }
+        if i != 0 {
+            let stop = std.sys.Clock.now() + 90_000_000_000
+            let old = c.local_addr()
+            let moved = false
+            while true {
+                if std.sys.Clock.now() >= stop { fail handshake.Error.Unknown }
+                let control = client_wait(c, true, stop)?
+                c.drive_once(0)?
+                while c.next_event().is_some() {}
+                if measure && !moved && c.local_addr().ip() != old.ip() {
+                    moved = true
+                    let source = if c.address_wait_fd().is_some() { "notified" } else { "timer" }
+                    std.sys.Stdio.write_out("migrated $source\n")?
+                }
+                if control { break }
+            }
+            if line()? != "send" { fail handshake.Error.Protocol }
+        }
         let message = [i.to_u8()]
-        c.stream_write_all(id, message, false)?
+        c.set_address_check_active(true)
+        if c.stream_write(id, message, false)? != 1 { fail handshake.Error.Protocol }
         if i == 2 { std.sys.Stdio.write_out("queued 2\n")? }
         let reply = std.bytes.Bytes.new()
         let deadline = std.sys.Clock.now() + 85_000_000_000
         while reply.is_empty() {
             if std.sys.Clock.now() >= deadline { fail handshake.Error.Unknown }
-            c.drive_once(10)?
+            let _ = client_wait(c, false, deadline)?
+            c.drive_once(0)?
+            while c.next_event().is_some() {}
             let r = c.stream_read(id, mut reply, 16)?
             if r.fin { fail handshake.Error.Unknown }
         }
+        c.set_address_check_active(false)
         if !reply.view_of().eq(message) || !binding.view_of().eq(c.channel(login.der)?) {
             fail handshake.Error.Protocol
         }
@@ -107,7 +157,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() != 2 { return 2 }
         try {
-            if args[0] == "server" { server(args[1])? } else { client(args[1])? }
+            if args[0] == "server" { server(args[1])? } else { client(args[1], args[0] == "measure")? }
             0u8
         } catch {
             quic.Error.IoError { detail } => { std.sys.Stdio.eprintln("network: $detail"); 1u8 },

@@ -46,11 +46,21 @@ Grant only the rights you need. `exec` and `terminal` are not confined to `--roo
 
 A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
 
+## Git and rsync on Linux
+
+Use the explicit `--tool` mode on a paired alias with an `exec` grant. For ordinary Git, set `GIT_SSH_COMMAND='shh --tool'`. For rsync, use `rsync -s -e 'shh --tool' SOURCE mybox:DESTINATION`. [`git-remote-shh`, `git shh-push` and `shh-sync`](../files/git/README.md) are available in `build/` after `cli/check.sh`. They do not read SSH configuration or fall back to SSH.
+
+An accepted `ConnectTimeout` limits sign-in, not the running command. Unsupported routing, authentication and control options are refused before sending a command. Tool-mode commands are not tracked across invocations. If a reply is missing, check the host before repeating the command. The Windows preview does not offer tool mode.
+
 ## Terminal cleanup
 
 `shh list mybox` reports `exited` when a matching durable stop record lets it retire the registration. `state unknown` means the worker did not answer and cleanup is not proved. A missing socket, a process exit, a reboot or an old worker without a receipt cannot establish that the worker and its jobs are gone. A worker ID is never reused. Keep the whole host state together, including the empty files in `terminal-ids`.
 
 On the host, `shhd remove DEVICE_ID` revokes access first. It returns 255 if cleanup cannot be confirmed. Check `shhd devices` for `cleanup pending` and affected terminal IDs. **A process may still be running.** The daemon retries cleanup, including before binding on restart. A valid but unconfirmed registration stays blocked for the removed device and unrelated devices cannot attach to it. Other authorized devices can still do their own work. Corrupt or unreadable registration data prevents startup.
+
+Before switching host versions, run the **candidate** `shhd terminal-workers --json` under the same host account. Accept the inventory only on exit 0 with one complete `{"workers":[...]}` JSON document. Busy or oversized registry snapshots fail without an inventory; interrupted output is not an inventory. The command releases the registry lock before probing workers or writing output. Known live workers report control and record versions, the executable path and its filesystem device/inode, and whether the candidate understands both versions. A worker that cannot be positively identified is `unknown`, not stopped. Do not remove old files while a live worker uses them or an unknown worker might, or assume this snapshot includes terminals created after it was taken. The command sends no terminal input, marks nothing stopped and does not change any registration.
+
+The exact frozen Linux worker from `b147d58a` has no control declaration and is compatible as control `0`, saved records `1`. This release's worker declares control `1` and uses the same saved record format. A copy of another unversioned build is not sufficient evidence for compatibility. The private check `cli/check_worker_update.py FROZEN_BUILD CANDIDATE_BUILD` verifies the same frozen shell PID and state across a host switch.
 
 Never delete registrations, locks or receipts to clear a warning. Isolate the disposable environment and verify the remaining work locally. These records track cleanup under a trusted account. They cannot protect against code that already controls that account.
 
@@ -113,3 +123,12 @@ python3 -B cli/check_busy_recovery.py --seconds 60
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.
 
 The registry test checks ordinary exits, removal races, worker reaping, corrupted registrations and missing stop records. It also interrupts just the private daemon twice while a live worker is unreachable, checks that a second device can still connect, then restores the worker socket and waits for confirmed removal.
+
+To check a worker across a host update, use the `build/` directory from the exact published `b147d58a` test package and the candidate's `build/` directory:
+
+```sh
+unshare --map-current-user --net --pid --mount-proc --fork --keep-caps \
+  python3 -B cli/check_worker_update.py /path/to/frozen/build "$PWD/build"
+```
+
+For idle CPU and context switches, run `python3 -B cli/check_idle.py --protocol shh --case CASE`. Use `zero`, `terminal`, `forward`, `many` (32 listeners for one device and one for another), or `silent` (an open forwarded TCP connection without payload). The private OpenSSH control uses `--protocol ssh --nss /path/to/libnss_wrapper.so` with disposable account records, keys and a listener on the same private cable. The 33-listener control runs 33 separate SSH connections; it does not measure a multiplexed connection. Counters include the private process descendants, separately for the client and host. Context switches are a measure of scheduling activity, not a count of kernel wake events. `--seconds 3` is a fixture pilot; use the default 60-second interval for comparison.

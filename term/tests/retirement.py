@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -40,8 +41,10 @@ def login(folder, body):
 
 
 @contextlib.contextmanager
-def session(folder):
-    cmd = login(folder, "export PS1='test> '\nexec /bin/bash --noprofile --norc -i")
+def session(folder, body="export PS1='test> '\nexec /bin/bash --noprofile --norc -i", trace=False):
+    cmd = login(folder, body)
+    if trace:
+        cmd = ["strace", "-qq", "-ff", "-ttt", "-e", "trace=execve,poll", "-o", str(folder / "trace"), *cmd]
     env = {"HOME": str(folder), "PATH": os.environ["PATH"], "TERM": "xterm-256color"}
     p = sp.Popen(cmd, env=env)
     try:
@@ -138,7 +141,7 @@ def forced(folder):
     check_receipt(folder)
 
 
-def escaped(folder, force, keep_tty=False):
+def escaped(folder, force, keep_tty=False, trace=False):
     script = folder / "descendant.py"
     script.write_text(
         "import fcntl, os, time\n"
@@ -151,7 +154,8 @@ def escaped(folder, force, keep_tty=False):
         " until=time.monotonic()+15\n"
         " while not os.path.exists('end') and time.monotonic()<until: time.sleep(.02)\n"
     )
-    with session(folder) as (p, t):
+    sample = None
+    with session(folder, trace=trace) as (p, t):
         t.send(b"python3 descendant.py\r" if keep_tty else
                b"nohup python3 descendant.py </dev/null >/dev/null 2>&1\r")
         wait(lambda: (folder / "ready").exists())
@@ -162,6 +166,8 @@ def escaped(folder, force, keep_tty=False):
             assert p.poll() is None
             assert not stopped(folder)
             wait(lambda: b"jobs still running" in call("list", folder).stdout)
+            if trace:
+                sample = idle_window(folder, p)
             with (folder / "lease").open("a") as lease:
                 try:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -181,6 +187,69 @@ def escaped(folder, force, keep_tty=False):
     with (folder / "lease").open("a") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
     check_receipt(folder)
+    return sample
+
+
+def release_fifo(path):
+    deadline = time.monotonic() + 4
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+        else:
+            with os.fdopen(fd, "w") as gate:
+                gate.write("release\n")
+            return
+
+
+def idle_window(folder, worker):
+    assert worker.poll() is None and not stopped(folder)
+    start = time.time()
+    time.sleep(1)
+    end = time.time()
+    assert worker.poll() is None and not stopped(folder)
+    return start, end
+
+
+def after_pty_eof(folder):
+    os.mkfifo(folder / "close-tty")
+    os.mkfifo(folder / "exit-leader")
+    (folder / "leader.py").write_text(
+        "import os\n"
+        "os.write(1, b'test> ')\n"
+        "with open('close-tty') as gate: gate.readline()\n"
+        "for fd in (0, 1, 2): os.close(fd)\n"
+        "open('pty-closed', 'w').close()\n"
+        "with open('exit-leader') as gate: gate.readline()\n"
+        "raise SystemExit(17)\n"
+    )
+    with session(folder, "exec python3 leader.py", trace=True) as (p, t):
+        release_fifo(folder / "close-tty")
+        wait(lambda: (folder / "pty-closed").exists())
+        window = idle_window(folder, p)
+        assert t.proc.poll() is None
+        release_fifo(folder / "exit-leader")
+        assert t.proc.wait(timeout=4) == 17
+        assert p.wait(timeout=4) == 0
+    check_receipt(folder)
+    return window
+
+
+def expired_polls(folder, window):
+    start, end = window
+    count = None
+    for path in folder.glob("trace.*"):
+        log = path.read_text()
+        if '"serve"' in log:
+            assert count is None
+            count = sum(start < float(ts) < end for ts in re.findall(
+                r"^(\d+\.\d+)\s+poll\(.*, [1-9]\d*\) += 0 \(Timeout\)$", log, re.M
+            ))
+    assert count is not None
+    return count
 
 
 def killed(folder):
@@ -264,25 +333,26 @@ def fault_matrix(folder):
             recording = True
         if recording:
             points.append((syscall, counts[syscall]))
-        if syscall == "fsync" and len(points) in (5, 10):
+        if syscall == "fsync" and len(points) in (5, 10, 15):
             recording = False
-    assert [s for s, n in points] == ["openat", "write", "fsync", "renameat", "fsync"] * 2
+    assert [s for s, n in points] == ["openat", "write", "fsync", "renameat", "fsync"] * 3
     for i, point in enumerate(points):
         attempt = folder / f"step-{i}"
         execute(attempt, point)
         published = (attempt / "socket.stopped").is_file()
         assert stopped(attempt) == published, point
-        if i < 8:
+        if i < 13:
             assert not published
-        if i == 9:
+        if i == 14:
             assert published
-    print("ok: 10 real SIGKILL points, from temp open to directory sync")
+    print("ok: 15 real SIGKILL points across launch, control metadata and stopped receipt")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--faults", action="store_true")
+    parser.add_argument("--child-trace", choices=("baseline", "readiness"))
     args = parser.parse_args()
     exe = args.fixture.resolve(strict=True)
     with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
@@ -291,6 +361,16 @@ if __name__ == "__main__":
             path = base / name
             path.mkdir(mode=0o700)
             return path
+        if args.child_trace:
+            eof, residual = new("eof"), new("residual")
+            leader_polls = expired_polls(eof, after_pty_eof(eof))
+            residual_polls = expired_polls(residual, escaped(residual, False, trace=True))
+            if args.child_trace == "baseline":
+                assert leader_polls >= 30 and residual_polls >= 3, (leader_polls, residual_polls)
+            else:
+                assert leader_polls == residual_polls == 0, (leader_polls, residual_polls)
+            print(f"idle 1s: after PTY EOF {leader_polls}, residual jobs {residual_polls} expired polls; both receipts verified")
+            raise SystemExit(0)
         clean = new("clean")
         assert call("invalid", clean).returncode == 2 and not list(clean.iterdir())
         normal(clean, 0)

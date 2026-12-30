@@ -9,13 +9,13 @@ priv fn relay_tool(inbox: std.sync.Channel<link.Stream>, job: forward.ToolComman
 
 priv fn execute_tool(mut session: quic.Client, job: forward.ToolCommand) -> u8
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
-        quic.Native, std.tasks.Tasks, std.sys.Process, forward.Posix } {
+        quic.Native, std.tasks.Tasks, std.sys.Process, forward.Posix, winconsole.Native } {
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
     let (id, io) = work_stream(mut session, inbox) ?? return error("could not open a stream. No command sent.")
     scope {
         let worker = fork { relay_tool(inbox, job) }
-        let transport: Option<Option<u64>> = try drive(move io, mut session, id)
+        let transport: Option<Option<u64>> = try drive(move io, mut session, id, std.sync.Atomic.new(true))
         let result = worker.join_ok()
         if result is .Some(exit) && transport is .Some(.None) { return exit.status() }
         error("result unknown. Check the host before repeating the command.")
@@ -24,7 +24,8 @@ priv fn execute_tool(mut session: quic.Client, job: forward.ToolCommand) -> u8
 
 priv fn tool_client(args: Vec<str>, start: u64) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
-        handshake.ClientStore, handshake.OpenSSL, quic.Native, std.tasks.Tasks, std.sys.Process, forward.Posix } {
+        handshake.ClientStore, handshake.OpenSSL, quic.Native, std.tasks.Tasks, std.sys.Process, forward.Posix,
+        winconsole.Native } {
     let call = forward.parse_tool(args) catch {
         forward.ToolError.Unsupported(option) => return error("unsupported or invalid $option; no command sent"),
     }

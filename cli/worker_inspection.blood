@@ -1,0 +1,67 @@
+namespace remote
+
+@derive(std.Json)
+priv struct WorkerRow {
+    priv terminal: str
+    priv state: str
+    priv control: Option<u32> = .None
+    priv records: Option<u32> = .None
+    priv program: Option<str> = .None
+    priv file_device: Option<u64> = .None
+    priv file_inode: Option<u64> = .None
+    priv compatible: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct WorkerInventory {
+    priv workers: Vec<WorkerRow>
+}
+
+priv fn worker_snapshot(root: str) -> Vec<(str, Option<link.Worker>)> needs { std.os.Libc, std.sys.Clock }
+    fails { std.os.Errno, std.sys.IoError } {
+    let lock = std.os.open("$root/registry.lock", std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move lock)
+    let st = lock.fstat()?
+    if std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail std.sys.io(.Invalid, "terminal registry lock")
+    }
+    std.os.flock(lock, .SharedNonBlocking)?
+    let timer = std.time.Timer.start()
+    let dir = std.os.DirFd.open_dir_nofollow("$root/sessions")?
+    defer dir.close_quiet()
+    let entries: Vec<(str, Option<link.Worker>)> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if timer.elapsed_ms() >= 250 { fail std.sys.io(.WouldBlock, "terminal worker snapshot took too long") }
+        let .Some(entry) = cursor.next(dir, mut buf, 4096)? else { break }
+        if entries.len() >= 4096 { fail std.sys.io(.Invalid, "too many registered terminals") }
+        let id = std.text.from_utf8_slice(buf.view_of()[entry.name_off..entry.name_off + entry.name_len]) ?? ""
+        if !hex_id(id, 32) { fail std.sys.io(.Invalid, "terminal ID") }
+        let worker: Option<link.Worker> = try registered(root, id)
+        entries.push((id.clone(), move worker))
+    }
+    if timer.elapsed_ms() >= 250 { fail std.sys.io(.WouldBlock, "terminal worker snapshot took too long") }
+    move entries
+}
+
+priv fn inspect_registered_workers(root: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, term.Sys }
+    fails { std.os.Errno, std.sys.IoError } {
+    // Probes and stdout may stall. Neither belongs in the registry critical section.
+    let entries = worker_snapshot(root)?
+    let rows: Vec<WorkerRow> = []
+    for (id, worker) in entries {
+        let info: term.WorkerInspection = if worker is .Some(w) { term.inspect_worker(w) } else { .Unknown { records: .None } }
+        let row: WorkerRow = match info {
+            .Live { versions, program, file_device, file_inode } => WorkerRow {
+                terminal: id.clone(), state: "live", control: .Some(versions.control), records: .Some(versions.records),
+                program: .Some(program.clone()), file_device: .Some(file_device), file_inode: .Some(file_inode),
+                compatible: .Some(term.worker_compatible(versions)),
+            },
+            .Unknown { records } => WorkerRow { terminal: id.clone(), state: "unknown", records },
+        }
+        rows.push(move row)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(WorkerInventory { workers: move rows })}\n")?
+}

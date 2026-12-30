@@ -2,10 +2,10 @@ name: Windows terminal client
 
 on:
   push:
-    branches: [terminal-windows]
-    paths: ['term/**', '.github/workflows/windows-term-client.yml']
-  pull_request:
+    branches: [terminal-windows, droid/windows-joint-wait]
     paths: ['term/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
+  pull_request:
+    paths: ['term/**', 'win/stream/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
 
 permissions:
   contents: read
@@ -17,6 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 831de48c47a58cd657d463387f60e4b40ebf49db
+          path: console
+          sparse-checkout: win/terminal
           persist-credentials: false
       - name: Exercise term.Client with a scripted peer in private consoles
         shell: pwsh
@@ -38,12 +44,32 @@ jobs:
           Copy-Item term/*.blood,term/linux.c "$trial\term"
           Copy-Item -Recurse win/stream $trial
           Copy-Item -Recurse term/tests/windows $trial
+          Copy-Item -Recurse win/terminal/probe,win/terminal/wait-probe $trial
           Copy-Item term/tests/windows.lock "$trial\package.lock"
-          'Workspace { members: ["adapter", "stream", "windows", "link", "term"] }' | Set-Content "$trial\workspace.blood"
+          'Workspace { members: ["adapter", "stream", "windows", "link", "term", "probe", "wait-probe"] }' | Set-Content "$trial\workspace.blood"
           Set-Location $trial
           blood pkg fetch
           blood check
           blood lint
           blood build termprobe.main -o "$trial\termprobe.exe"
+          blood build waitprobe.main -o "$trial\waitprobe.exe"
+          blood build consoleprobe.main -o "$trial\idle-after.exe"
+          $baseline = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          New-Item -ItemType Directory "$baseline\adapter"
+          Copy-Item "$env:GITHUB_WORKSPACE\console\win\terminal\*.blood" "$baseline\adapter"
+          Copy-Item -Recurse "$trial\link","$trial\stream","$trial\probe" $baseline
+          Copy-Item "$env:GITHUB_WORKSPACE\console\win\terminal\probe.lock" "$baseline\package.lock"
+          'Workspace { members: ["adapter", "stream", "probe", "link"] }' | Set-Content "$baseline\workspace.blood"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\term-baseline-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\term-baseline-cache"
+          Set-Location $baseline
+          blood pkg fetch
+          blood build consoleprobe.main -o "$baseline\idle-before.exe"
+          $waitFailure = $null
+          try {
+            python "$env:GITHUB_WORKSPACE\win\terminal\wait-check.py" "$trial\waitprobe.exe" "$baseline\idle-before.exe" "$trial\idle-after.exe"
+          } catch { $waitFailure = $_ }
+          Set-Location $trial
           python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\termprobe.exe"
           python -c "import subprocess; assert subprocess.check_output(['termprobe.exe','history'],timeout=10) == b'a\x00b\r\n'; print('Binary history works without a console')"
+          if ($waitFailure) { throw $waitFailure }

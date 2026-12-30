@@ -137,7 +137,7 @@ priv fn queue_input(mut c: ClientState, mut p: Pump) {
     }
 }
 
-priv fn pump(mut c: ClientState, mut console: LocalConsole, mut stream: link.Stream) -> Outcome
+priv fn pump(mut c: ClientState, mut console: LocalConsole, mut stream: link.Stream, pending: bool -> ()) -> Outcome
     needs { Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native }
     fails { std.sys.IoError } {
     let p = Pump { size: console_size(console) }
@@ -158,6 +158,7 @@ priv fn pump(mut c: ClientState, mut console: LocalConsole, mut stream: link.Str
             }
             queue_input(mut c, mut p)
         }
+        pending(!p.shown || c.sent != c.acknowledged)
         let interests: u32 = 0
         if p.output.is_empty() && p.outgoing.len() < CHUNK { interests |= 1 }
         if stream.pending() || !p.outgoing.is_empty() { interests |= 2 }
@@ -198,7 +199,13 @@ pub fn create_params(rows: u16, cols: u16) -> Vec<u8> {
 /// A lost create reply never starts a second job.
 pub fn run(mut client: Client, mut stream: link.Stream) -> link.Continuation
     needs { Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native } {
-    let outcome = pump(mut client.state, mut client.console, mut stream) ?? .Reconnect
+    run_observed(mut client, mut stream) { _pending => () }
+}
+
+/// Report whether the first picture or an input receipt is still pending.
+pub fn run_observed(mut client: Client, mut stream: link.Stream, pending: bool -> ()) -> link.Continuation
+    needs { Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native } {
+    let outcome = pump(mut client.state, mut client.console, mut stream, pending) ?? .Reconnect
     match outcome {
         .Exit(status) => {
             let done = try finish(mut stream, true) { fd, events => socket_poll(fd, events, 10000) }

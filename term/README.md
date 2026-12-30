@@ -35,7 +35,11 @@ The Linux client waits for socket, tty or SIGWINCH readiness. Writers fall back 
 
 The worker becomes a Linux child subreaper before PTY creation. It retains status and removal service for jobs that outlive the shell. Explicit removal may kill adopted children; a PID from `/proc` must be pinned with a pidfd and verified as a child first. Only the dedicated worker waits on all children, after closing the PTY. It needs kernel `ECHILD`, listener closure and socket unlink before publishing the stopped receipt and acknowledging removal. This covers descendants, not work handed off to an unrelated service.
 
+After PTY EOF and while adopted jobs remain, child-exit notifications wake the worker alongside IPC readiness. A notification does not prove cleanup; the worker still obtains the exact leader status and checks kernel `ECHILD`. Opener, idle-expiry and revoke deadlines remain in force. `term/tests/retirement.py build/term-local --child-trace readiness` traces the two waits and verifies both cleanup receipts.
+
 The private `.launch` and `.stopped` files beside the socket bind the same worker identity, socket, boot ID and random launch nonce. Each is a single-link 0600 file published by exclusive temporary creation, file sync, rename and directory sync. Missing or damaged evidence means unknown, including after a worker crash or reboot. These records are accounting, not protection against the same account modifying its own files.
+
+The worker publishes `.control` before opening its socket. It binds the declared control version and worker PID to the launch record. Update-time inspection checks that declaration against the live process on the socket; a missing declaration is recognized only for the exact archived worker executable. Change the declared version whenever the control protocol becomes incompatible. An inventory result never substitutes for the stopped receipt.
 
 ## Protocol
 
