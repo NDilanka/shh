@@ -45,7 +45,7 @@ priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuat
 
 priv fn Feature.run(mut f: Feature, mut stream: link.Stream, reply: std.sync.Atomic<bool>) -> link.Continuation
     needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, std.tasks.Tasks } {
     let active = std.mem.replace(mut f, .Sessions(false))
     match move active {
         .Sessions(detached) => {
