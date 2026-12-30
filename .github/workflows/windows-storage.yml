@@ -4,6 +4,8 @@ on:
   push:
     branches: [droid/windows-storage]
     paths: ['win/store/**', '.github/workflows/windows-storage.yml']
+  pull_request:
+    paths: ['link/handshake/**', 'win/store/**', '.github/workflows/windows-storage.yml', 'workspace.blood', 'package.lock']
 
 permissions:
   contents: read
