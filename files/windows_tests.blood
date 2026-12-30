@@ -32,64 +32,38 @@ test "Windows download binding distinguishes the pinned host and exact remote op
     assert std.bytes.eq(actual, download_binding(b"host-A", second.remote)?)
 }
 
-priv layer ProbeLocal(name: str, mode: u64, progress: std.sync.Atomic<u64>): LocalFile needs { std.os.Libc } {
-    fn resolve(local: [u8], direction: LocalDirection) -> LocalPath fails { Error } {
-        if mode >= 8 { assert std.bytes.eq(local, b"C:\\source") && direction is .Send }
-        else { assert std.bytes.eq(local, b"C:\\destination") && direction is .Receive }
-        local_path(1)
-    }
-    fn open_source(path: LocalPath) -> LocalSource fails { Error } {
-        assert mode >= 8 && path.cookie == 1
-        let file = std.os.open_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => fail Error.Unsafe }
+priv fn protocol_fixture(p: Plan, name: str, mode: u64, progress: std.sync.Atomic<u64>, mut s: link.Stream)
+    -> link.Continuation needs { std.os.Libc, std.sys.Net } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if mode >= 8 {
+        assert std.bytes.eq(p.local_operand(), b"C:\\source") && p.local_direction() is .Send
+        let file = std.os.open_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer { std.os.close_quiet(move file); progress.store(5, .Release) }
         let t = std.os.Timespec { sec: 0, nsec: 0 }
         let meta = LocalMetadata { size: 3, mode: 0o600, times: std.os.FileTimes { access: t, modified: t } }
         progress.store(2, .Release)
-        local_source(move file, bytes(b"item"), meta, [13u8; 32], 2)?
-    }
-    fn verify_source(path: LocalPath, source: LocalSource) fails { Error } {
-        assert path.cookie == 1 && source.cookie == 2 && progress.load(.Acquire) == 2
+        windows_send_payload(p, file, b"item", meta, [13u8; 32], mut s)?
         progress.store(3, .Release)
         if mode == 9 { fail .Changed }
+        return windows_commit_upload(mut s)?
     }
-    fn validate_metadata(metadata: LocalMetadata) fails { Error } {
-        assert progress.load(.Acquire) == 0 && metadata.size == 3
-        if metadata.mode != 0o600 { fail .Denied }
-        progress.store(1, .Release)
-    }
-    fn acquire(path: LocalPath, leaf: [u8], size: u64, version: [u8], binding: [u8]) -> LocalStage fails { Error } {
-        assert path.cookie == 1 && progress.load(.Acquire) == 1
-        assert std.bytes.eq(leaf, b"item") && size == 3 && std.bytes.eq(version, b"01234567890123456789012345678901")
-        if mode == 0 { assert binding.len() == 0 }
-        else { assert std.enc.hex_str(binding) == "a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391" }
-        if mode == 6 { fail Error.LocalPartial { path: "C:\\.shh-partials\\destination" } }
-        let file = std.os.open_bytes(name, std.os.O_RDWR | std.os.O_CLOEXEC, 0) catch { _ => fail Error.Unsafe }
-        progress.store(2, .Release)
-        local_stage(move file, if mode is 1 | 2 { 3 } else { 0 }, size, 2)?
-    }
-    fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata) -> Publication fails { Error } {
-        assert path.cookie == 1 && stage.cookie == 2 && metadata.size == 3
-        assert progress.load(.Acquire) == 2
-        let data = read_block(stage.file, 0, 3) catch { _ => fail Error.Mismatch }
-        assert std.bytes.eq(data, b"abc")
-        progress.store(3, .Release)
-        if mode == 4 { .Unknown } else { .Installed }
-    }
-    fn close_path(move path: LocalPath) {
-        let cookie = path.into_cookie()
-        assert cookie == 1 && progress.load(.Acquire) != 2 && progress.load(.Acquire) != 3
-    }
-    fn close_source(move source: LocalSource) {
-        let (file, _) = source.into_parts()
-        std.os.close_quiet(move file)
-        assert progress.load(.Acquire) == 3
-        progress.store(5, .Release)
-    }
-    fn close_stage(move stage: LocalStage) {
-        assert stage.cookie == 2
-        let (file, _) = stage.into_parts()
-        std.os.close_quiet(move file)
-        progress.store(progress.load(.Acquire) + 2, .Release)
-    }
+    assert std.bytes.eq(p.local_operand(), b"C:\\destination") && p.local_direction() is .Receive
+    let pin = if mode == 0 { buffer(0) } else { bytes(b"host-A") }
+    let offer = windows_read_offer(p, pin, mut s)?
+    assert offer.metadata.size == 3 && std.bytes.eq(offer.leaf_name, b"item")
+    assert std.bytes.eq(offer.source_version, b"01234567890123456789012345678901")
+    if offer.metadata.mode != 0o600 { fail .Denied }
+    progress.store(1, .Release)
+    if mode == 0 { assert offer.binding.len() == 0 }
+    else { assert std.enc.hex_str(offer.binding) == "a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391" }
+    if mode == 6 { fail Error.LocalPartial { path: "C:\\.shh-partials\\destination" } }
+    let file = std.os.open_bytes(name, std.os.O_RDWR | std.os.O_CLOEXEC, 0)?
+    defer { std.os.close_quiet(move file); progress.store(progress.load(.Acquire) + 2, .Release) }
+    progress.store(2, .Release)
+    windows_receive_payload(offer, mut file, if mode is 1 | 2 { 3 } else { 0 }, 3, mut s)?
+    assert std.bytes.eq(read_block(file, 0, 3)?, b"abc")
+    progress.store(3, .Release)
+    windows_confirm_download(if mode == 4 { .Unknown } else { .Installed }, mut s)
 }
 
 priv fn local_copy_worker(queue: std.sync.Channel<link.Stream>, name: str, mode: u64, progress: std.sync.Atomic<u64>)
@@ -97,24 +71,22 @@ priv fn local_copy_worker(queue: std.sync.Channel<link.Stream>, name: str, mode:
 {
     let s = queue.recv() catch { _ => fail Error.Disconnected }
     defer s.close()
-    provide { ProbeLocal(name, mode, progress) } {
-        let p = if mode >= 8 { parse_windows(b"C:\\source", b"alias:dir/item")? }
-            else { parse_windows(b"alias:dir/item", b"C:\\destination")? }
-        let pin: std.bytes.Bytes = if mode == 0 { buffer(0) } else { bytes(b"host-A") }
-        let result = run_local_file(p, pin, mut s) catch {
-            std.os.Errno { .. } => fail Error.Unsafe,
-            Error.Invalid => return 3,
-            Error.Changed => return 9,
-            Error.Denied => return 5,
-            Error.LocalPartial { path } => {
-                assert message(.LocalPartial { path: path.clone() }) == "This unfinished file belongs to a different copy: 'C:\\.shh-partials\\destination'. This attempt changed nothing."
-                return 6
-            },
-            Error.Mismatch => return 7,
-            _ => ?,
-        }
-        if result is .Done { status: 0 } { 0 } else { 4 }
+    let p = if mode >= 8 { parse_windows(b"C:\\source", b"alias:dir/item")? }
+        else { parse_windows(b"alias:dir/item", b"C:\\destination")? }
+    let result = protocol_fixture(p, name, mode, progress, mut s) catch {
+        std.os.Errno { .. } => fail Error.Unsafe,
+        std.sys.IoError { .. } | Error.Disconnected => return 4,
+        Error.Invalid => return 3,
+        Error.Changed => { signal_copy_changed(mut s); return 9 },
+        Error.Denied => return 5,
+        Error.LocalPartial { path } => {
+            assert message(.LocalPartial { path: path.clone() }) == "This unfinished file belongs to a different copy: 'C:\\.shh-partials\\destination'. This attempt changed nothing."
+            return 6
+        },
+        Error.Mismatch => return 7,
+        _ => ?,
     }
+    if result is .Done { status: 0 } { 0 } else { 4 }
 }
 
 priv fn offer_download(mut s: link.Stream, mode: u64, progress: std.sync.Atomic<u64>)
