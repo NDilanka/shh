@@ -27,13 +27,14 @@ priv fn command_probe(args: Vec<str>) -> u8
     let (stream, unused) = provide { ProbePair } { link.pair()? }
     unused.close()
     defer stream.close()
-    if args[0] == "command-host" && args.len() == 3 {
+    if args[0] == "command-host" && (args.len() == 3 || args.len() == 4) {
+        let cancel = if args.len() == 4 { (std.num.parse_u64(args[3]) ?? 0).to_i32() } else { -1 }
         let principal = link.Principal { device: "fixture", generation: 1, rights: ["exec", "terminal"] }
         let req = stream.request(principal)?
         if req.kind != "exec" || req.params.len() != 8 { return 255 }
         let size = std.bytes.load_u64_be(req.params, 0)
         stream.accept()?
-        let r = term.serve_command(mut stream, term.CommandLaunch { program: "/bin/sh", args: ["-c", args[2].clone()], size }, -1) { outcome =>
+        let r = term.serve_command(mut stream, term.CommandLaunch { program: "/bin/sh", args: ["-c", args[2].clone()], size }, cancel) { outcome =>
             std.sys.Stdio.eprintln("record")
             let _ = show_result(outcome)
             true

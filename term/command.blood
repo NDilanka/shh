@@ -10,7 +10,7 @@ priv fn next_worker_frame(mut recv: std.bytes.Bytes, mut out: std.bytes.Bytes) -
     .Unknown
 }
 
-priv fn command_relay(mut stream: link.Stream, mut worker: std.sys.IoChild, cancel: i32) -> CommandOutcome
+priv fn command_relay(mut stream: link.Stream, worker: i32, cancel: i32) -> CommandOutcome
     needs { Sys, std.sys.Net } fails { std.sys.IoError } {
     let fd = stream.borrow().raw_fd()
     stream.set_nonblocking(true)?
@@ -19,33 +19,30 @@ priv fn command_relay(mut stream: link.Stream, mut worker: std.sys.IoChild, canc
     let keys = std.bytes.Bytes.new()
     defer { keys.zeroize() }
     let eof = false
+    let writing = true
     loop {
         let result = next_worker_frame(mut recv, mut out)
         if result != .Unknown && !stream.pending() { return result }
         if eof && out.is_empty() && !stream.pending() { return .Unknown }
-        let changed = false
-        if !eof && recv.len() < 2 * CHUNK && out.is_empty() && result == .Unknown {
-            let n: Option<u64> = try { .Some(worker.read_stdout_within(mut recv, 0)?) } catch {
-                std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => .None,
-                e => fail e,
-            }
-            if n == .Some(0) { eof = true }
-            changed = n.is_some()
-        }
-        if !keys.is_empty() && !eof {
-            let n = worker.write_some(keys.view_of()) catch {
-                std.sys.IoError { kind: .WouldBlock, .. } => 0,
-                std.sys.IoError { kind: .BrokenPipe, .. } => { keys.truncate_zeroize(0); 0 },
-                e => fail e,
-            }
-            keys.consume(n)
-            changed = changed || n > 0
-        }
-        let mask: u32 = 4
-        if keys.len() < CHUNK { mask |= 1 }
+        let mask: u32 = POLL_HANGUP | 16
+        if writing && keys.len() < CHUNK { mask |= 1 }
         if !out.is_empty() || stream.pending() { mask |= 2 }
-        let poll = Sys.poll([fd, cancel], mask, if changed { 0 } else { 10 })
-        if poll < 0 || poll & 4 != 0 || Sys.hungup(fd) != 0 { return .Unknown }
+        if !eof && recv.len() < 2 * CHUNK && out.is_empty() && result == .Unknown {
+            mask |= 4
+        }
+        if !keys.is_empty() && !eof && writing { mask |= 8 }
+        let poll = Sys.poll([fd, if mask & 12 != 0 { worker } else { -1 }, cancel], mask, -1)
+        if poll < 0 || poll & (POLL_HANGUP | 16).to_i32() != 0 { return .Unknown }
+        if poll & 4 != 0 && mask & 4 != 0 {
+            let n = receive(worker, mut recv)
+            if n == 0 || n == -1 { eof = true }
+        }
+        if poll & 8 != 0 || poll & 4 != 0 && mask & 4 == 0 {
+            if !flush(worker, mut keys) {
+                keys.truncate_zeroize(0)
+                writing = false
+            }
+        }
         if poll & 1 != 0 && !pull(mut stream, mut keys)? { return .Unknown }
         if poll & 2 != 0 { push(mut stream, mut out)? }
     }
@@ -61,23 +58,33 @@ pub fn serve_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32
     if Sys.poll([cancel], 1, 0) != 0 || Sys.hungup(stream.borrow().raw_fd()) != 0 { return CommandCompletion { stopped: true } }
     let exe = std.sys.Fs.read_link("/proc/self/exe") ?? return CommandCompletion { stopped: true }
     let dir = std.path.parent(exe) ?? return CommandCompletion { stopped: true }
-    let cmd = std.sys.command("$dir/shh-term-worker")
-    cmd.args = ["command-pty", "${launch.size}", launch.program.clone()]
-    for arg in launch.args { cmd.args.push(arg.clone()) }
-    let worker = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        detached: true, own_group: true, reset_sigpipe: true, stdin: .Pipe, stdout: .Capture, stderr: .Capture,
-    }) ?? return CommandCompletion { stopped: true }
+    let argv = std.bytes.Bytes.new()
+    defer { argv.zeroize() }
+    for arg in ["$dir/shh-term-worker", "command-pty", "${launch.size}", launch.program.clone()] {
+        argv.push_str(arg)
+        argv.push_byte(0)
+    }
+    for arg in launch.args {
+        argv.push_str(arg)
+        argv.push_byte(0)
+    }
+    let channel = [-1i32]
+    let pid = Sys.spawn_channel(argv.view_of(), 4 + launch.args.len(), mut channel)
+    if pid < 0 { return CommandCompletion { stopped: true } }
+    let worker = channel[0]
+    let released = false
     let stopped = false
-    // The launcher must reap the helper, but must not kill the subreaper
-    // while it owns a job. Close stdin and reap with task cancellation masked.
+    // Close the channel before reaping with task cancellation masked. The
+    // worker must not be killed while it is responsible for a running job.
     let result: CommandOutcome = {
         defer {
-            worker.close_stdin()
-            let done = try worker.close()
-            if done is .Ok(output) { stopped = output.stderr == COMMAND_STOPPED }
+            let _ = Sys.close(worker)
+            let status = Sys.wait_worker(pid)
+            stopped = !released || status == COMMAND_STOPPED.to_i32()
         }
-        if Sys.poll([cancel], 1, 0) == 0 && (worker.write_some(b"\x01") ?? 0) == 1 {
-            command_relay(mut stream, mut worker, cancel) ?? .Unknown
+        if Sys.poll([cancel], 1, 0) == 0 && Sys.hungup(stream.borrow().raw_fd()) == 0 && Sys.write(worker, b"\x01") == 1 {
+            released = true
+            command_relay(mut stream, worker, cancel) ?? .Unknown
         } else { .Unknown }
     }
     if !stopped || result == .Unknown || !record(result) { return CommandCompletion { stopped } }
@@ -89,7 +96,7 @@ pub fn serve_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32
         .Unknown => return completion,
     }
     while !tail.is_empty() || stream.pending() {
-        let poll = Sys.poll([stream.borrow().raw_fd(), cancel], 6, 10000)
+        let poll = Sys.poll([stream.borrow().raw_fd(), cancel], 6 | POLL_HANGUP, 10000)
         if poll != 2 || (try push(mut stream, mut tail)).is_err() { return completion }
     }
     let _ = (try finish(mut stream, true) { fd, events => Sys.poll([fd.raw_fd()], events, 10000) }).is_ok()

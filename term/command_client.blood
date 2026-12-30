@@ -27,7 +27,7 @@ pub fn CommandClient.open(force: bool) -> CommandClient
     }
     let input = if tty { Tty.raw_input() } else { 0 }
     if input < 0 { fail std.sys.io(.Invalid, "command PTY input") }
-    let console = LocalConsole { tty: if tty { input } else { 1 } }
+    let console = LocalConsole { tty: if tty { input } else { 1 }, track_resize: tty }
     let initial = if tty { command_console_size(console) } else { 24 * 65536 + 80 }
     CommandClient { console: move console, initial, input, redirected: true }
 }
@@ -49,8 +49,13 @@ pub fn CommandClient.close(move c: CommandClient) -> bool
 priv fn command_poll(mut c: CommandClient, fd: std.os.BorrowedFd, mask: u32) -> i32
     needs { Sys, winconsole.Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if std.os.target() is .Windows || !c.redirected { return console_poll(mut c.console, fd, mask) }
-    let raw = Sys.poll([fd.raw_fd(), c.input, 1], (mask & 7) | ((mask & 8) << 2), 80)
+    let resize = if c.console.track_resize { Sys.resize_fd() } else { -1 }
+    let raw = Sys.poll([fd.raw_fd(), if mask & 4 != 0 { c.input } else { -1 },
+        if mask & 8 != 0 { 1 } else { -1 }, resize],
+        (mask & 7) | ((mask & 8) << 2) | (if resize >= 0 { 64u32 } else { 0u32 }),
+        if c.console.track_resize && resize < 0 { 80 } else { -1 })
     if raw < 0 { return raw }
+    if raw & 64 != 0 { drain_wake(resize) }
     (raw & 7) | ((raw & 32) >> 2)
 }
 

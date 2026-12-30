@@ -11,6 +11,7 @@ pub struct CommandLaunch {
 @derive(Copy, Eq)
 pub enum CommandOutcome { Exit(u8), Signal(u8), Unknown }
 
+@derive(Copy)
 pub struct CommandCompletion {
     pub outcome: CommandOutcome = .Unknown
     pub stopped: bool = false
@@ -18,7 +19,7 @@ pub struct CommandCompletion {
 
 priv const COMMAND_EXIT: u8 = 24
 priv const COMMAND_SIGNAL: u8 = 25
-priv const COMMAND_STOPPED: str = "shh command PTY stopped\n"
+priv const COMMAND_STOPPED: u8 = 26
 
 priv fn command_result(h: Header) -> CommandOutcome {
     if h.length != 0 || h.number > 255 { return .Unknown }
@@ -75,7 +76,7 @@ priv fn command_size(size: u64) -> pty.WinSize {
     pty.WinSize.new((size >> 16).to_u16(), (size & 65535).to_u16())
 }
 
-priv fn command_worker_pump(mut child: pty.Pty) -> bool needs { Sys, pty.PtySys, std.sys.Fs, std.os.Libc } {
+priv fn command_worker_pump(mut child: pty.Pty, wake: i32) -> bool needs { Sys, pty.PtySys, std.sys.Fs, std.os.Libc } {
     let master = child.wait_handle().as_raw_fd() ?? return false
     if Sys.nonblock(master) != 0 { return false }
     let inbox = std.bytes.Bytes.new()
@@ -84,27 +85,29 @@ priv fn command_worker_pump(mut child: pty.Pty) -> bool needs { Sys, pty.PtySys,
     let output = std.bytes.Bytes.new()
     let data = std.bytes.Bytes.new()
     let exited = false
+    let child_changed = true
     while true {
-        if Sys.hungup(0) != 0 || Sys.hungup(1) != 0 { return false }
-        if !exited && child.try_wait().is_some() { exited = true }
-        if exited {
-            if stop_adopted() < 0 { return false }
-            if child.is_eof() && output.is_empty() { return true }
+        if child_changed {
+            drain_wake(wake)
+            if !exited && child.try_wait().is_some() { exited = true }
+            if exited && stop_adopted() < 0 { return false }
         }
+        if exited && child.is_eof() && output.is_empty() { return true }
         if !exited && !command_input(mut inbox, mut keys, child) { return false }
-        let mask: u32 = 0
+        let mask: u32 = POLL_HANGUP | 16
         if !exited && inbox.len() < CHUNK { mask |= 1 }
-        if !output.is_empty() { mask |= 8 }
-        if !child.is_eof() && output.len() < CHUNK { mask |= 16 }
-        if !exited && !keys.is_empty() { mask |= 32 }
-        let poll = Sys.poll([0, 1, if child.is_eof() { -1 } else { master }], mask, 50)
-        if poll < 0 { return false }
+        if !output.is_empty() { mask |= 2 }
+        if !child.is_eof() && output.len() < CHUNK { mask |= 4 }
+        if !exited && !child.is_eof() && !keys.is_empty() { mask |= 8 }
+        let poll = Sys.poll([0, if mask & 12 != 0 { master } else { -1 }, wake], mask, -1)
+        if poll < 0 || poll & POLL_HANGUP.to_i32() != 0 { return false }
+        child_changed = poll & 16 != 0
         if poll & 1 != 0 {
             let n = receive(0, mut inbox)
             if n == 0 || n == -1 { return false }
         }
-        if poll & 8 != 0 && !flush(1, mut output) { return false }
-        if poll & 16 != 0 {
+        if poll & 2 != 0 && !flush(1, mut output) { return false }
+        if poll & 4 != 0 && mask & 4 != 0 {
             data.clear()
             let _ = child.read_some(mut data) catch {
                 std.sys.IoError { kind: .WouldBlock, .. } => 0,
@@ -117,40 +120,43 @@ priv fn command_worker_pump(mut child: pty.Pty) -> bool needs { Sys, pty.PtySys,
                 at = end
             }
         }
-        if poll & 32 != 0 {
+        if poll & 8 != 0 {
             let n = Sys.write(master, keys.view_of())
             if n > 0 { keys.consume(n.to_u64()) }
             if n == -1 { keys.truncate_zeroize(0) }
+        } else if poll & 4 != 0 && mask & 4 == 0 {
+            keys.truncate_zeroize(0)
         }
     }
     false
 }
 
-/// Invoked by the installed worker executable, with a private pipe in each
-/// direction. Losing the supervisor closes these pipes even on SIGKILL.
+/// Invoked by the installed worker executable on a private duplex socket.
+/// Losing the supervisor closes the socket even on SIGKILL.
 pub fn command_worker_main(args: Vec<str>) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3 || Sys.adopt() != 0 || Sys.hungup(0) != 0 { return 255 }
     let size = std.num.parse_u64(args[1]) ?? 0
     if !valid_size(size) || args[2].is_empty() { return 255 }
     let options = account_options(account(2), command_size(size)) ?? return 255
-    // spawn_io can still abort a newly created helper while wiring its pipes.
-    // Do not spawn a PTY until the launcher has successfully taken ownership.
+    let wake = Sys.watch_children()
+    if wake < 0 { return 255 }
+    // Do not spawn a PTY until the launcher has taken ownership.
     let go = [0u8; 1]
     if Sys.poll([0], 1, 5000) != 1 || Sys.hungup(0) != 0 || Sys.read(0, mut go) != 1 || go[0] != 1 { return 255 }
     let child = pty.Pty.spawn(args[2], args.slice(3, args.len()), options) ?? return 255
-    let drained = Sys.ignore_pipe() == 0 && Sys.nonblock(0) == 0 && Sys.nonblock(1) == 0 &&
-        command_worker_pump(mut child)
+    let drained = command_worker_pump(mut child, wake)
     let status = child.kill_and_close()
-    let empty = reap_command()
-    if !empty || (try std.sys.Stdio.write_err_bytes_no_sigpipe(COMMAND_STOPPED)).is_err() { return 255 }
-    if !drained { return 0 }
+    if !reap_command() { return 255 }
+    // Only the helper's exact wait status proves cleanup. The relay can
+    // lose its result frame without losing proof that the job stopped.
+    if !drained { return COMMAND_STOPPED }
     let result = std.bytes.Bytes.new()
-    if !worker_result(mut result, status) { return 255 }
+    if !worker_result(mut result, status) { return COMMAND_STOPPED }
     while !result.is_empty() {
-        if Sys.poll([1], 2, 1000) != 2 || !flush(1, mut result) { return 255 }
+        if Sys.poll([1], 2 | POLL_HANGUP, 1000) != 2 || !flush(1, mut result) { break }
     }
-    0
+    COMMAND_STOPPED
 }
 
 test "command exit 255 is not a failure or a signal" {

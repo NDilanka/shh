@@ -67,10 +67,7 @@ priv fn console_poll(mut c: LocalConsole, fd: std.os.BorrowedFd, events: u32) ->
     let ready = Sys.poll([fd.raw_fd(), c.tty, resize], events | (if resize >= 0 { 16u32 } else { 0u32 }),
         if c.track_resize && resize < 0 { 80 } else { -1 })
     if ready < 0 { return ready }
-    if ready & 16 != 0 {
-        let wake = [0u8; 256]
-        let _ = Sys.read(resize, mut wake)
-    }
+    if ready & 16 != 0 { drain_wake(resize) }
     ready & 15
 }
 

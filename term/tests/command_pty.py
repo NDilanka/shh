@@ -7,6 +7,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import socket
@@ -31,6 +32,21 @@ def line(pipe, expected):
     assert select.select([pipe], [], [], 5)[0], expected
     got = pipe.readline()
     assert got == expected, (got, expected)
+
+
+def release_fifo(path):
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+        else:
+            with os.fdopen(fd, "w") as gate:
+                gate.write("release\n")
+            return
 
 
 class Bridge:
@@ -84,8 +100,10 @@ class Bridge:
         assert self.paused.wait(2)
 
 
-def listener():
+def listener(recv_window=None):
     sock = socket.socket()
+    if recv_window is not None:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, recv_window)
     sock.settimeout(4)
     sock.bind(("127.0.0.1", 0))
     sock.listen()
@@ -93,10 +111,15 @@ def listener():
 
 
 @contextlib.contextmanager
-def command(script, interactive=False, input_tty=False):
-    with listener() as left, listener() as right:
-        host = sp.Popen([exe, "command-host", str(left.getsockname()[1]), script],
-                        stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE, bufsize=0)
+def command(script, interactive=False, input_tty=False, cancel=-1, trace=None, recv_window=None):
+    with listener(recv_window) as left, listener() as right:
+        call = [exe, "command-host", str(left.getsockname()[1]), script]
+        if cancel >= 0:
+            call.append(str(cancel))
+        if trace is not None:
+            call = ["strace", "-qq", "-ff", "-ttt", "-e", "trace=poll,ppoll,execve", "-o", str(trace), *call]
+        host = sp.Popen(call, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE,
+                        bufsize=0, pass_fds=(cancel,) if cancel >= 0 else ())
         client = term = None
         master = slave = -1
         try:
@@ -277,10 +300,108 @@ def lost_final(home):
     print("ok: lost final reply reported Unknown, host observed 17, one effect")
 
 
+def blocked_output(home):
+    (home / "flood.py").write_text(
+        "import fcntl, os\n"
+        "with open('flood-lock', 'w') as lease, open('flood-count', 'w') as count:\n"
+        " fcntl.flock(lease, fcntl.LOCK_EX)\n"
+        " os.write(1, b'ready\\n')\n"
+        " with open('flood-gate') as gate: gate.readline()\n"
+        " for i in range(65536):\n"
+        "  os.write(1, b'x' * 4096)\n"
+        "  os.pwrite(count.fileno(), f'{i:05d}'.encode(), 0)\n"
+    )
+    gate = home / "flood-gate"
+    count = home / "flood-count"
+    lease = home / "flood-lock"
+    os.mkfifo(gate)
+    for action in ("cancel", "half-close"):
+        reader, writer = os.pipe2(os.O_CLOEXEC)
+        try:
+            with command("exec python3 flood.py", cancel=reader if action == "cancel" else -1, recv_window=16384) \
+                    as (host, child, _, bridge):
+                line(child.stdout, b"ready\r\n")
+                bridge.pause()
+                release_fifo(gate)
+                wait(lambda: count.stat().st_size == 5)
+                full = count.read_bytes()
+                deadline = time.monotonic() + 3
+                while True:
+                    time.sleep(0.2)
+                    current = count.read_bytes()
+                    if current == full:
+                        break
+                    assert time.monotonic() < deadline, (action, current, "output did not become backpressured")
+                    full = current
+                assert int(full) < 65535 and lease_held(lease), (action, full)
+                if action == "cancel":
+                    os.write(writer, b"\x01")
+                else:
+                    bridge.sockets[0].shutdown(socket.SHUT_WR)
+                assert host.wait(timeout=3) == 255, action
+                assert host.stderr.read() == b"stopped\nunknown\n"
+                assert not lease_held(lease)
+        finally:
+            os.close(reader)
+            os.close(writer)
+    print("ok: cancellation and peer half-close cleared a job with output backpressured")
+
+
+def exit_after_eof(home):
+    os.mkfifo(home / "exit-gate")
+    (home / "close-tty.py").write_text(
+        "import os\n"
+        "os.write(1, b'before EOF\\n')\n"
+        "for fd in (0, 1, 2): os.close(fd)\n"
+        "with open('exit-gate') as release: release.readline()\n"
+        "raise SystemExit(17)\n"
+    )
+    with command("exec python3 close-tty.py") as (host, child, _, _):
+        line(child.stdout, b"before EOF\r\n")
+        time.sleep(0.1)
+        assert child.poll() is None and host.poll() is None
+        release_fifo(home / "exit-gate")
+        assert child.wait(timeout=3) == host.wait(timeout=3) == 17
+    print("ok: the leader exited after its PTY reached EOF")
+
+
+def trace_idle(home, expectation):
+    prefix = home / "trace"
+    with command("echo ready; read -r token; exit 17", trace=prefix) as (host, child, _, _):
+        line(child.stdout, b"ready\r\n")
+        time.sleep(0.1)
+        start = time.time()
+        time.sleep(2)
+        end = time.time()
+        child.stdin.write(b"finish\n")
+        assert child.wait(timeout=5) == host.wait(timeout=5) == 17
+    polls = {}
+    for trace in home.glob("trace.*"):
+        log = trace.read_text()
+        if '"command-host"' in log:
+            role = "relay"
+        elif '"command-pty"' in log:
+            role = "worker"
+        else:
+            continue
+        polls[role] = [entry for entry in log.splitlines()
+                       if re.match(r"\d+\.\d+\s+(poll|ppoll)\(", entry)
+                       and start < float(entry.split()[0]) < end]
+    assert polls.keys() == {"relay", "worker"}, polls
+    expired = {role: sum(bool(re.search(r", [1-9]\d*\) += 0 \(Timeout\)$", entry)) for entry in entries)
+               for role, entries in polls.items()}
+    if expectation == "baseline":
+        assert expired["relay"] > 100 and expired["worker"] > 20, expired
+    else:
+        assert not any(polls.values()), polls
+    print(f"idle 2s: relay {expired['relay']}, worker {expired['worker']} expired polls")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--blackout", type=int, default=30)
+    parser.add_argument("--idle-trace", choices=("baseline", "readiness"))
     args = parser.parse_args()
     if os.getpid() != 1 or os.getuid() == 0:
         raise RuntimeError("requires private user, mount and PID namespaces as an ordinary user")
@@ -290,9 +411,14 @@ if __name__ == "__main__":
         passwd = home / "passwd"
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}:fixture:{home}:/bin/sh\n")
         bind(passwd, "/etc/passwd")
-        outcomes()
-        prompt(home)
-        interactive(home)
-        blackout(home, args.blackout)
-        blackout(home, 0, kill_host=True)
-        lost_final(home)
+        if args.idle_trace:
+            trace_idle(home, args.idle_trace)
+        else:
+            outcomes()
+            prompt(home)
+            interactive(home)
+            blackout(home, args.blackout)
+            blackout(home, 0, kill_host=True)
+            lost_final(home)
+            blocked_output(home)
+            exit_after_eof(home)
