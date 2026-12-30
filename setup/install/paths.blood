@@ -4,6 +4,7 @@ namespace shh_install
 priv enum Failure {
     Home
     Collision
+    ForeignInstall
     Unsafe
     Bundle
     Checksum
@@ -119,7 +120,7 @@ priv fn secure_file(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16) -
     move fd
 }
 
-priv fn small_text(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16, limit: u64) -> str
+priv fn small_bytes(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16, limit: u64) -> std.bytes.Bytes
     needs { std.os.Libc } fails { Failure, std.os.Errno } {
     let fd = secure_file(dir, name, uid, mode)?
     defer std.os.close_quiet(move fd)
@@ -128,11 +129,18 @@ priv fn small_text(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16, li
     while n <= limit {
         let count = fd.read(mut b.slice_mut(n, limit + 1))?
         if count == 0 {
-            return std.text.from_utf8_slice(b.view_of()[0..n]) catch { _ => fail Failure.Bundle }
+            b.truncate(n)
+            return move b
         }
         n += count
     }
     fail .Bundle
+}
+
+priv fn small_text(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16, limit: u64) -> str
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let b = small_bytes(dir, name, uid, mode, limit)?
+    std.text.from_utf8_slice(b.view_of()) catch { _ => fail Failure.Bundle }
 }
 
 priv fn private_lock(path: str, uid: u32) -> std.os.Fd needs { std.os.Libc } fails { Failure, std.os.Errno } {

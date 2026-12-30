@@ -2,5 +2,6 @@ Package {
     name: "shh_install"
     src: "."
     caps: [.Env, .Fs, .Random, .Stdio, .Tty]
+    deps: [Dep { name: "pairing" }]
     ffi: Ffi {}
 }

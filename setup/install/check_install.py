@@ -18,7 +18,8 @@ import termios
 import time
 
 
-installer, programs, root, preload = map(Path, sys.argv[1:])
+installer, programs, root, preload = map(Path, sys.argv[1:5])
+candidate_client = Path(sys.argv[5]) if len(sys.argv) > 5 else None
 assert os.geteuid() == 28970
 assert [line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
 os.umask(0o077)
@@ -189,6 +190,23 @@ with (home / "daemon.log").open("w+b") as output:
         run("pair", "lab", data=code, program=shim)
         assert run("lab", "--", "/bin/sh", "-c", "printf exact-install-marker", program=shim).stdout == b"exact-install-marker"
         assert run("lab", "--", "/usr/bin/id", "-u", program=shim).stdout.strip() == b"28970"
+        if candidate_client is not None:
+            frozen_alias = home / ".shh/alias-lab.cbor"
+            original = frozen_alias.read_bytes()
+            assert original.startswith(b"\x86\x01\x63lab")
+            for reader in (shim, candidate_client):
+                assert run("lab", "--", "/bin/sh", "-c", "printf reader-control", program=reader).stdout == b"reader-control"
+            for bad_record in (b"\x86\x02" + original[2:], original[:-1]):
+                frozen_alias.write_bytes(bad_record)
+                for reader in (shim, candidate_client):
+                    denied = run("lab", "--", "/bin/sh", "-c", "printf unexpected", program=reader, expected=255)
+                    assert not denied.stdout
+            frozen_alias.write_bytes(original)
+            code = run("invite", "--allow", "exec", program=current / "shhd").stdout
+            run("pair", "comparison", data=code, program=candidate_client)
+            assert run("comparison", "--", "/bin/sh", "-c", "printf writer-control", program=shim).stdout == b"writer-control"
+            (home / ".shh/alias-comparison.cbor").unlink()
+            print("The frozen and shared readers agreed on accepted, newer and truncated records; the frozen client read the shared writer's record.")
         assert b"SHH is running" in run("update", first, expected=255).stderr
         assert b"SHH is running" in run("remove", expected=255).stderr
         exact_generation(second)
@@ -211,6 +229,32 @@ server_pairings = directory_hashes(state)
 assert client_pairings and server_pairings["host.json"][0] == 0o600
 assert b"confirm removing pairings" in run("remove", "--forget-pairings", expected=255).stderr
 exact_generation(second)
+unrelated_version = versions / ("f" * 64)
+shutil.copytree(before, unrelated_version)
+assert b"unrecognized file" in run("remove", expected=255).stderr
+assert directory_hashes(unrelated_version) == directory_hashes(before)
+assert exact_generation(second) != before
+for leaf in unrelated_version.iterdir():
+    leaf.unlink()
+unrelated_version.rmdir()
+foreign_switch = install_root / (".current-" + "f" * 32)
+foreign_switch.symlink_to("versions/" + "f" * 64)
+assert b"unrecognized file" in run("remove", expected=255).stderr
+assert foreign_switch.readlink() == Path("versions") / ("f" * 64)
+assert exact_generation(second) != before
+foreign_switch.unlink()
+foreign_switch.symlink_to(current.readlink())
+assert b"cannot be shown to belong" in run("remove", expected=255).stderr
+assert foreign_switch.readlink() == current.readlink()
+foreign_switch.unlink()
+unrelated_stage = versions / (".stage-" + "f" * 32)
+unrelated_stage.mkdir()
+shutil.copy2(before / "shh", unrelated_stage / "shh")
+foreign_stage_files = directory_hashes(unrelated_stage)
+assert b"cannot be shown to belong" in run("remove", expected=255).stderr
+assert directory_hashes(unrelated_stage) == foreign_stage_files
+(unrelated_stage / "shh").unlink()
+unrelated_stage.rmdir()
 previous_program = before / "shh"
 previous_program.chmod(0o700)
 previous_program.write_bytes(b"damaged retained program")
@@ -275,6 +319,36 @@ assert directory_hashes(client_state) == client_before_refusal
 assert directory_hashes(state) == server_pairings
 exact_generation(first)
 foreign_pairing_note.unlink()
+unrecognized_install_file = current.resolve(strict=True) / "unexpected-program-data"
+unrecognized_install_file.write_bytes(b"not owned by the installer")
+before_unexpected = directory_hashes(current.resolve(strict=True))
+status, transcript = confirm_forget()
+assert status == 255 and b"cannot be shown to belong" in transcript and b"Nothing was deleted" in transcript
+assert directory_hashes(current.resolve(strict=True)) == before_unexpected
+assert directory_hashes(state) == server_pairings and directory_hashes(client_state) == client_pairings
+unrecognized_install_file.unlink()
+saved_alias = client_state / "alias-lab.cbor"
+legacy_alias = saved_alias.read_bytes()
+assert legacy_alias.startswith(b"\x86\x01\x63lab")
+new_version = b"\x86\x02" + legacy_alias[2:]
+bad_alias = client_state / "alias-bad.cbor"
+
+
+def refuse_unreadable_alias(path, payload):
+    path.write_bytes(payload)
+    before_refusal = directory_hashes(client_state)
+    status, transcript = confirm_forget()
+    assert status == 255 and path.name.encode() in transcript and b"Nothing was deleted" in transcript, transcript
+    assert directory_hashes(client_state) == before_refusal
+    assert directory_hashes(state) == server_pairings
+    exact_generation(first)
+
+
+refuse_unreadable_alias(saved_alias, new_version)
+refuse_unreadable_alias(saved_alias, legacy_alias[:-1])
+saved_alias.write_bytes(legacy_alias)
+refuse_unreadable_alias(bad_alias, b"\x86\x02\x63bad" + legacy_alias[6:])
+bad_alias.unlink()
 host_registry = state / "host.json"
 legacy_registry = host_registry.read_bytes()
 host_registry.write_bytes(b"[2,{}]")
@@ -310,3 +384,4 @@ print("PATH and target collisions, checksum failure, and interrupted install, up
 print("Offline update and removal warned about work left after a host crash; removal said it does not stop that work.")
 print("The running host and unknown worker blocked removal; real pairing and marker worked from the installed programs.")
 print(f"Default removal kept pairings, unknown records blocked forgetting, and confirmed forgetting removed supported records. All {len(ssh_before)} SSH files stayed unchanged.")
+print("Newer, truncated, and mixed client records and unexpected install entries were kept without any deletions.")

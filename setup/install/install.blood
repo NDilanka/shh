@@ -119,22 +119,38 @@ priv fn nonce() -> str needs { std.sys.Random } fails { Failure } {
     std.enc.hex_str(bytes)
 }
 
-priv fn discard_stage(parent: std.os.BorrowedDirFd, stage: str) needs { std.os.Libc, std.sys.Stdio } {
+priv fn stage_owner(dir: std.os.BorrowedDirFd, suffix: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let stage = ".stage-$suffix"
+    if (stat_at(dir, stage)?).is_some() { fail std.os.Errno { code: std.os.EEXIST } }
+    dir.symlinkat(stage, ".owner-$suffix")?
+    sync_dir(dir)?
+    move stage
+}
+
+priv fn discard_stage(parent: std.os.BorrowedDirFd, stage: str, suffix: str)
+    needs { std.os.Libc, std.sys.Stdio } {
     let caution = "shh-install: could not fully remove the private staging directory. No staged program was used."
-    let dir = parent.open_dir_at_nofollow(stage) catch {
+    let opened: Option<std.os.DirFd> = try { .Some(parent.open_dir_at_nofollow(stage)?) } catch {
         std.os.Errno { code } => {
-            if code != std.os.ENOENT { std.sys.Stdio.eprintln(caution) }
-            return
+            if code != std.os.ENOENT { std.sys.Stdio.eprintln(caution); return }
+            .None
         },
     }
-    defer std.os.DirFd.close_quiet(move dir)
     let okay = true
-    for binary in BINARIES {
-        dir.unlink_at(binary, 0) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+    match move opened {
+        .Some(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            for binary in BINARIES {
+                dir.unlink_at(binary, 0) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+            }
+            dir.unlink_at(MANIFEST, 0) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+            parent.unlink_at(stage, std.os.AT_REMOVEDIR) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+        },
+        .None => (),
     }
-    dir.unlink_at(MANIFEST, 0) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
-    parent.unlink_at(stage, std.os.AT_REMOVEDIR) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
-    if !okay { std.sys.Stdio.eprintln(caution) }
+    if !okay || (try sync_dir(parent)).is_err() { std.sys.Stdio.eprintln(caution); return }
+    parent.unlink_at(".owner-$suffix", 0) catch { _ => { std.sys.Stdio.eprintln(caution); return } }
+    if (try sync_dir(parent)).is_err() { std.sys.Stdio.eprintln(caution) }
 }
 
 priv fn staged_version(root: std.os.BorrowedDirFd, src: std.os.BorrowedDirFd, manifest: str,
@@ -146,9 +162,9 @@ priv fn staged_version(root: std.os.BorrowedDirFd, src: std.os.BorrowedDirFd, ma
     defer std.os.DirFd.close_quiet(move versions)
     let v = versions.borrow_dir()
     let suffix = nonce()?
-    let stage = ".stage-$suffix"
+    let stage = stage_owner(v, suffix)?
     v.mkdir_at_bytes(stage, 0o700)?
-    defer discard_stage(v, stage)
+    defer discard_stage(v, stage, suffix)
     let dir = v.open_dir_at_nofollow(stage)?
     defer std.os.DirFd.close_quiet(move dir)
     new_text(dir.borrow_dir(), MANIFEST, manifest)?
@@ -174,11 +190,16 @@ priv fn staged_version(root: std.os.BorrowedDirFd, src: std.os.BorrowedDirFd, ma
 priv fn activate(root: std.os.BorrowedDirFd, id: str) needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno } {
     let suffix = nonce()?
     let candidate = ".current-$suffix"
-    root.symlinkat("versions/$id", candidate)?
-    defer { let _ = try root.unlink_at(candidate, 0) }
+    let intent = ".switch-owner-$suffix"
+    let target = "versions/$id"
+    root.symlinkat(target, intent)?
+    sync_dir(root)?
+    root.symlinkat(target, candidate)?
     // All three programs are already verified in the same directory.
     root.rename_at_bytes(candidate, root, "current")?
     sync_dir(root) catch { _ => fail Failure.Unknown }
+    root.unlink_at(intent, 0)?
+    sync_dir(root)?
 }
 
 priv fn install(home: str, path: str, bundle: str, update: bool, uid: u32)

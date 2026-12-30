@@ -24,6 +24,7 @@ priv fn explanation(why: Failure) -> str {
     match why {
         .Home => "use an ordinary Linux account and an owned HOME that others cannot change.",
         .Collision => "a command named shh or an unrecognized file is already there. It was not overwritten. Use update only for an existing SHH installation.",
+        .ForeignInstall => "found an unrecognized file or link that cannot be shown to belong to this SHH installation. Nothing was deleted.",
         .Unsafe => "could not verify files or ownership safely. Check the private SHH directories before trying again.",
         .Bundle => "invalid local bundle. Supply an absolute bundle directory and one SHA256SUMS entry for each required program.",
         .Checksum => "could not verify all program hashes. No replacement was activated.",
@@ -39,7 +40,7 @@ priv fn explanation(why: Failure) -> str {
 }
 
 priv fn perform(args: Vec<str>, home: str, uid: u32, forget: bool) -> str
-    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Failure, std.os.Errno } {
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Failure, std.os.Errno, UnreadableClientPairing } {
     if args[0] is "install" | "update" {
         let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         install(home, path, args[1], args[0] == "update", uid)?
@@ -82,6 +83,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
     let message = perform(args, home, uid, forget) catch {
         Failure.Home => return fail_install(explanation(.Home)),
         Failure.Collision => return fail_install(explanation(.Collision)),
+        Failure.ForeignInstall => return fail_install(explanation(.ForeignInstall)),
         Failure.Unsafe => return fail_install(explanation(.Unsafe)),
         Failure.Bundle => return fail_install(explanation(.Bundle)),
         Failure.Checksum => return fail_install(explanation(.Checksum)),
@@ -92,6 +94,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
         Failure.Resume => return fail_install(explanation(.Resume)),
         Failure.HostRegistry => return fail_install(explanation(.HostRegistry)),
         Failure.HostEpoch => return fail_install(explanation(.HostEpoch)),
+        UnreadableClientPairing { file } => return fail_install("could not read the client pairing record ~/.shh/$file. Nothing was deleted. Use plain remove to keep pairings."),
         Failure.Unknown | std.os.Errno { .. } => return fail_install(explanation(.Unknown)),
     }
     std.sys.Stdio.write_out("$message\n") ?? return 255
