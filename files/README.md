@@ -160,10 +160,13 @@ its `cp --check` test dispatcher independently of the paired CLI build.
 
 ## Windows client integration
 
-The CLI still refuses Windows `cp` and `cp --check`. The file package offers
-`parse_windows` and protocol helpers for a future paired regular-file copy
-on local, case-insensitive NTFS. The Windows CLI must use `parse_windows`
-for alias selection and pass that same plan to `params` and the helpers.
+The file package provides `parse_windows` and protocol helpers, not a local
+Windows filesystem provider or a CLI. The paired Windows client supplies
+that provider. Its `shh cp FROM TO` copies one regular file between local,
+case-insensitive NTFS and a Linux host, with exactly one `NAME:relative-path`
+operand. Windows `cp --check` and folder transfer are not supported. The
+client uses `parse_windows` for alias selection and passes that same plan to
+`params` and the helpers.
 Drive-absolute `C:\work\file` and `C:/work/file` are local. Drive-relative
 paths and one-letter drive-shaped aliases such as `C:`, as well as UNC,
 device and verbatim paths, are refused. The local provider owns validation
@@ -199,9 +202,9 @@ accepted stream can leave the result unknown. A successful Windows file
 flush does not prove persistence of the renamed directory entry after
 power loss.
 
-There is no Windows tree copy, destination takeover or prior-target block
-reuse through this interface. Native Windows-to-Linux and Linux-to-Windows
-paired tests are required before enabling the CLI.
+The Windows receiver does not take over an active local writer or reuse a
+previous destination as a block basis. An eligible interrupted upload to
+Linux can use the explicit restart described below.
 
 ## Restarting a single regular upload
 
