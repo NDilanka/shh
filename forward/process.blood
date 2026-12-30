@@ -4,6 +4,12 @@ pub shareable extern service Posix {
     priv fn add(pool: u32, delta: i32) -> i32 = "shh_forward_add"
     priv fn digest(data: [u8], mut result: [u8]) -> bool = "shh_forward_digest"
     priv fn count(dir: i32, limit: i32) -> i32 = "shh_forward_count"
+    @target(os: "windows")
+    priv fn win_wait(socket: u64, events: i32) -> i32 = "shh_forward_win_wait"
+    @target(os: "windows")
+    priv fn win_read(fd: i32, mut data: [u8]) -> i64 = "shh_forward_win_read"
+    @target(os: "windows")
+    priv fn win_write(fd: i32, data: [u8]) -> i64 = "shh_forward_win_write"
     priv fn store(directory: [u8]) -> i32 = "shh_forward_store"
     priv fn record(directory: i32, name: [u8], create: bool) -> i32 = "shh_forward_record"
     priv fn sync(fd: i32) -> i32 = "fsync"
