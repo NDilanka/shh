@@ -49,7 +49,7 @@ async function trial(kind){
     assert.equal(bytes(cmd).toString(),t.real);
     assert.deepEqual(accepted,[`A1!${accepted[0].split('!')[1]}!approve!${read(t.job,'question')}`]);
     assert(version.endsWith('\tlookalikes'));
-    await page.getByText(/changed paths may look alike/).waitFor();
+    await page.getByText(/changed paths look alike/).waitFor();
     const overview=page.locator('.inputs');
     const decoded=rows.map(row=>row.split('\t'));
     for(const [path,[before,after]] of Object.entries(utfCase)){
@@ -65,6 +65,13 @@ async function trial(kind){
     assert((await page.locator('.command code').innerText()).includes('vérification 🧪⟦U+1F9EA⟧⟦CRLF⟧\npython3 step.py'));
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     assert(await button('approve').isDisabled());
+    await overview.getByRole('link',{name:/cafe⟦U\+0301⟧\.txt/}).waitFor();
+    await overview.getByRole('heading',{name:'cafe⟦U+0301⟧.txt',exact:true}).waitFor();
+    await overview.getByRole('heading',{name:'cо⟦U+043E⟧nfig.ini',exact:true}).waitFor();
+    assert.equal(await overview.getByRole('link').count(),5);
+    await overview.getByText('8 more files',{exact:true}).click();
+    assert.equal(await overview.getByRole('link').count(),13);
+    await overview.getByText('8 more files',{exact:true}).click();
     if(process.env.SHH_EVIDENCE&&kind==='unicode'){
       await page.screenshot({path:join(process.env.SHH_EVIDENCE,'unicode-paths.png')});
       await overview.getByRole('link',{name:/example\.js/}).click();
