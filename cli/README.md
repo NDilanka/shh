@@ -46,6 +46,19 @@ Grant only the rights you need. `exec` and `terminal` are not confined to `--roo
 
 A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
 
+## One-hop jump privacy
+
+The middle machine authenticates your client and sees which target you use,
+packet sizes, timing, and exposed QUIC handshake information. It can drop,
+delay, or misroute traffic. The inner connection uses the target's own pin
+and your separate target key, so the middle cannot read its application data
+or change it without detection. It does not get the target invitation or
+your private target key. Obtain the invitation independently from the target.
+The target sees traffic arriving through the middle and grants access based
+only on the inner identity. Losing the middle does not prove a command
+already accepted at the target stopped. Check status through the same jump;
+do not submit the command again just because its reply was lost.
+
 ## Terminal cleanup
 
 `shh list mybox` reports `exited` when a matching durable stop record lets it retire the registration. `state unknown` means the worker did not answer and cleanup is not proved. A missing socket, a process exit, a reboot or an old worker without a receipt cannot establish that the worker and its jobs are gone. A worker ID is never reused. Keep the whole host state together, including the empty files in `terminal-ids`.

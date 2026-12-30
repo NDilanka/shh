@@ -27,6 +27,29 @@ test "literal argv, shell string and command receipts are separate" {
     }
 }
 
+test "one jump alias covers terminal, commands, status and invitation pairing" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert parse(["-J", "middle", "target"]) is .Some(Command { host, jump, action: .Terminal })
+        && host == "target" && jump == "middle"
+    assert parse(["-J", "middle", "pair", "target"]) is .Some(Command { host, jump, action: .Pair })
+        && host == "target" && jump == "middle"
+    assert parse(["-J", "middle", "status", "target", id.clone()]) is
+        .Some(Command { action: .Status(job), .. }) && job == id
+    let cmd = parse(["-J", "middle", "target", "true"]) ?? fail std.sys.io(.Invalid, "jump test")
+    assert status_command(cmd, id) == "shh -J middle status target $id"
+    assert parse(["--request", id.clone(), "-J", "middle", "--result-fd", "3", "target", "--",
+        "printf", "two words", "-J"]) is .Some(Command { jump, action: .Exec { argv, shell: false, fd: 3, .. }, .. })
+        && jump == "middle" && argv.len() == 3 && argv[1] == "two words" && argv[2] == "-J"
+    assert parse(["-J", "m,n", "target"]).is_none()
+    assert parse(["-J", "m:22", "target"]).is_none()
+    assert parse(["-J", "m", "m"]).is_none()
+    assert parse(["-J", "m", "-J", "n", "target"]).is_none()
+    assert parse(["-J", "m", "pair", "target", "invitation"]).is_none()
+    assert parse(["-J", "m", "--request", id.clone(), "target"]).is_none()
+    assert parse(["-J", "m", "status", "target", "not-an-id"]).is_none()
+    assert parse(["-J", "m", "cp", "target:file", "./out"]).is_none()
+}
+
 test "exactly one copy endpoint is remote" {
     assert parse(["cp", "./a:b", "box:"]) is .Some(Command { host, .. }) && host == "box"
     assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"

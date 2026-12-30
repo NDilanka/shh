@@ -37,6 +37,11 @@ priv fn reserve(fd: i32) -> bool needs { std.os.Libc, WindowsResult } {
     (std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? -1) == 0
 }
 
+priv fn status_command(cmd: Command, job: str) -> str {
+    if cmd.jump.is_empty() { "shh status ${cmd.host} $job" }
+    else { "shh -J ${cmd.jump} status ${cmd.host} $job" }
+}
+
 priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
     needs { std.sys.Stdio, std.os.Libc, WindowsResult, std.sys.Process, forward.Posix } {
     let json = if outcome is .Some(done) { forward.result_json(job, done) }
@@ -51,7 +56,7 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
         if std.os.target() is .Windows {
             if WindowsResult.write(fd, "$json\n") != 1 { return error("result write failed. Check status before trying again.") }
         } else if outcome is .Some(done) {
-            forward.write_result(fd, job, done) ?? return error("result write failed. Do not repeat. Use shh status ${cmd.host} $job.")
+            forward.write_result(fd, job, done) ?? return error("result write failed. Do not repeat. Use ${status_command(cmd, job)}.")
         } else {
             let line = "$json\n"
             if (std.os.Libc.write(fd, line) ?? -1) != line.len().to_i64() {
@@ -69,8 +74,8 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
         .Busy => error("host busy. This attempt did not start. Retry with the same request ID."),
         .Refused => error("command refused. Check the grant and request ID. Do not repeat an earlier request."),
         .NotStarted => error("command did not start. Check the program and arguments."),
-        .Running => error("command still running. Use shh status ${cmd.host} $job."),
-        .Unknown => error("result unknown. Do not repeat. Use shh status ${cmd.host} $job."),
+        .Running => error("command still running. Use ${status_command(cmd, job)}."),
+        .Unknown => error("result unknown. Do not repeat. Use ${status_command(cmd, job)}."),
     }
 }
 
@@ -105,6 +110,7 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
         return error("invalid arguments. Nothing ran. Try shh --help.")
     }
     if cmd.action is .Help { return help() }
+    if !cmd.jump.is_empty() { return error("jump unavailable in this build. Nothing sent.") }
     let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
     let root = "$home/.shh"
     let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"
