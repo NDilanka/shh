@@ -707,6 +707,11 @@ typedef struct {
     uint64_t max_tx_udp_payload_size;
     uint64_t max_stream_tx_buf;
     uint64_t next_dgram_id;
+    ngtcp2_path_storage validated;
+    uint64_t last_rx_ns;
+    uint64_t keep_alive_ns;
+    uint64_t held_since;
+    int silent;
 
     /* Path storage */
     struct sockaddr_storage local_ss;
@@ -1449,6 +1454,43 @@ static int bq_recv_datagram_cb(
     return 0;
 }
 
+static void bq_end_silence(bq_conn *c) {
+    if (c->silent) ngtcp2_conn_set_keep_alive_timeout(c->conn, c->keep_alive_ns);
+    c->silent = 0;
+    c->held_since = 0;
+}
+
+static int bq_path_validation(ngtcp2_conn *conn, uint32_t flags, const ngtcp2_path *path,
+                              const ngtcp2_path *fallback, ngtcp2_path_validation_result result,
+                              void *user_data) {
+    (void)conn; (void)flags; (void)fallback;
+    bq_conn *c = user_data;
+    if (result == NGTCP2_PATH_VALIDATION_RESULT_SUCCESS) {
+        ngtcp2_path_storage_init(&c->validated, path->local.addr, path->local.addrlen,
+                                 path->remote.addr, path->remote.addrlen, NULL);
+    }
+    return 0;
+}
+
+/* Only a standalone short-header packet is unambiguously 1-RTT.
+   ngtcp2 can count ignored delayed Initials in a coalesced datagram. */
+static void bq_accepted(bq_conn *c, const ngtcp2_path *path, uint8_t first, uint64_t now_ns) {
+    if (!c->handshake_completed || (first & 0x80u)) return;
+    if (!ngtcp2_path_eq(ngtcp2_conn_get_path2(c->conn), &c->validated.path)) {
+        bq_end_silence(c);
+        c->last_rx_ns = 0;
+        return;
+    }
+    if (!ngtcp2_path_eq(path, &c->validated.path)) return;
+    c->last_rx_ns = now_ns;
+    bq_end_silence(c);
+}
+
+uint64_t blood_quic_last_authenticated_rx(void *ptr) {
+    const bq_conn *c = ptr;
+    return c ? c->last_rx_ns : 0;
+}
+
 static int bq_apply_settings_and_params(
     ngtcp2_settings *settings,
     ngtcp2_transport_params *params,
@@ -1515,6 +1557,7 @@ static void bq_fill_callbacks(ngtcp2_callbacks *cb, int is_server) {
     }
     cb->recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
     cb->handshake_completed = bq_handshake_completed_cb;
+    cb->path_validation = bq_path_validation;
     cb->encrypt = ngtcp2_crypto_encrypt_cb;
     cb->decrypt = ngtcp2_crypto_decrypt_cb;
     cb->hp_mask = ngtcp2_crypto_hp_mask_cb;
@@ -1552,6 +1595,9 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote, 
         free(c);
         return NULL;
     }
+    ngtcp2_path_storage_init(&c->validated, (const struct sockaddr *)&c->local_ss, c->local_len,
+                             (const struct sockaddr *)&c->remote_ss, c->remote_len, NULL);
+    c->keep_alive_ns = cfg->keep_alive_ns;
     c->conn_ref.get_conn = bq_get_conn_cb;
     c->conn_ref.user_data = c;
     return c;
@@ -1950,6 +1996,7 @@ int32_t blood_quic_conn_read_pkt(
         if (ci_after.pkt_recv == ci_before.pkt_recv) {
             return BQ_ERR_DISCARD;
         }
+        bq_accepted(c, &path, pkt[0], now_ns);
         if (c->blocked_head && ngtcp2_conn_get_max_data_left2(c->conn) > 0) {
             bq_wake_blocked_streams(c);
         }
@@ -1966,7 +2013,7 @@ int32_t blood_quic_conn_read_pkt(
     return bq_map_ngtcp2_err(rv);
 }
 
-static int32_t bq_write_one_pkt(
+static int32_t bq_encode_one_pkt(
     bq_conn *c,
     uint8_t *out,
     size_t out_cap,
@@ -2181,6 +2228,24 @@ static int32_t bq_write_one_pkt(
     }
 }
 
+static int32_t bq_write_one_pkt(bq_conn *c, uint8_t *out, size_t out_cap,
+                                uint64_t now_ns, size_t *written_out, bq_addr *remote_out) {
+    if (c->held_since) {
+        *written_out = 0;
+        return BQ_OK;
+    }
+    int full = c->silent && !ngtcp2_conn_get_cwnd_left2(c->conn);
+    int32_t rv = bq_encode_one_pkt(c, out, out_cap, now_ns, written_out, remote_out);
+    if (full && rv == BQ_OK && *written_out) {
+        /* RFC 9002 sections 6.2.4 and 7: at a PTO send one datagram now.
+           Leave the optional second to ngtcp2 until authenticated feedback
+           or the next expiry. Never store packets or override its window. */
+        c->held_since = now_ns;
+        ngtcp2_conn_set_keep_alive_timeout(c->conn, 0);
+    }
+    return rv;
+}
+
 int32_t blood_quic_conn_write_pkt(
     void *ptr,
     uint8_t *out,
@@ -2277,7 +2342,25 @@ int32_t blood_quic_conn_handle_expiry(void *ptr, uint64_t now_ns) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->conn) return BQ_ERR_INVALID_ARG;
     if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
+    uint64_t due = c->held_since ? ngtcp2_conn_get_expiry2(c->conn) : UINT64_MAX;
     int rv = ngtcp2_conn_handle_expiry(c->conn, now_ns);
+    if (!rv && c->last_rx_ns && c->keep_alive_ns) {
+        uint64_t pto = ngtcp2_conn_get_pto2(c->conn);
+        uint64_t quiet = now_ns - c->last_rx_ns;
+        if (c->held_since) {
+            /* A late wakeup for the first pacing timer is still not a PTO. */
+            if (due <= now_ns && due > c->held_since && due - c->held_since >= pto)
+                c->held_since = 0;
+        } else if (!c->silent && quiet >= 2 * NGTCP2_SECONDS && quiet / 4 >= pto) {
+            ngtcp2_conn_info info;
+            ngtcp2_conn_get_conn_info2(c->conn, &info);
+            if (info.bytes_in_flight) {
+                c->silent = 1;
+                if (c->keep_alive_ns > NGTCP2_SECONDS && info.bytes_in_flight < info.cwnd)
+                    ngtcp2_conn_set_keep_alive_timeout(c->conn, NGTCP2_SECONDS);
+            }
+        }
+    }
     if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
         if (!c->closed_event_emitted) {
@@ -2478,6 +2561,10 @@ int32_t blood_quic_migrate(void *ptr, const bq_addr *local, uint64_t now_ns) {
     ngtcp2_path_storage_init(&path, (const struct sockaddr *)&addr, len,
                              old->remote.addr, old->remote.addrlen, NULL);
     int rc = ngtcp2_conn_initiate_immediate_migration(c->conn, &path.path, now_ns);
+    if (!rc) {
+        bq_end_silence(c);
+        c->last_rx_ns = 0;
+    }
     if (rc == NGTCP2_ERR_CONN_ID_BLOCKED) return BQ_ERR_INVALID_STATE;
     return bq_map_ngtcp2_err(rc);
 }
@@ -3122,9 +3209,14 @@ int32_t blood_quic_conn_recv_udp_batch(
         path.remote.addr = (struct sockaddr *)&rss;
         path.remote.addrlen = rlen;
         path.user_data = NULL;
+        ngtcp2_conn_info before, after;
+        ngtcp2_conn_get_conn_info2(c->conn, &before);
         int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, c->rx_slab + i * 2048u, lens[i], now_ns);
         if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
         if (rv == 0) {
+            ngtcp2_conn_get_conn_info2(c->conn, &after);
+            if (after.pkt_recv == before.pkt_recv) continue;
+            bq_accepted(c, &path, c->rx_slab[i * 2048u], now_ns);
             (*read_out)++;
         } else if (rv == NGTCP2_ERR_DISCARD_PKT) {
             continue;

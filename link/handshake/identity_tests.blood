@@ -30,6 +30,9 @@ test "live pinned QUIC: hybrid TLS, Ed25519 proof, wrong leaf and proof replay" 
                             let _ = try server.drive_once(5)
                             while server.next_event() is .Some(ev) {
                                 if ev is .StreamReadable { conn_id, stream_id, .. } {
+                                    let .Some(received) = server.last_authenticated_rx_ns(conn_id) ?? .None else { assert false; continue }
+                                    assert received <= std.sys.Clock.now()
+                                    assert (try server.last_authenticated_rx_ns(0)).is_err()
                                     let data = std.bytes.Bytes.new()
                                     if (try server.stream_read(conn_id, stream_id, mut data, 128)) is .Ok(r) && r.fin {
                                         if (try server.channel(conn_id)) is .Ok(binding) {

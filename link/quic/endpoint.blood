@@ -965,6 +965,13 @@ priv fn Server.slot_for(s: Server, conn_id: u64) -> u64 fails { Error } {
     fail Error.InvalidState { detail: "unknown server connection id ($conn_id)" }
 }
 
+/// On the owning loop after drive_once, compare with std.sys.Clock.now().
+/// None or an unknown connection must not authorize takeover.
+pub fn Server.last_authenticated_rx_ns(s: Server, conn_id: u64) -> Option<u64> needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.last_authenticated_rx_ns()
+}
+
 pub fn Server.channel(s: Server, id: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
     let slot = s.slot_for(id)?
     s.peers[slot].conn.channel(b"")?
@@ -1060,7 +1067,7 @@ priv fn server_ingest_packet(
         if pkt.len() < MIN_INITIAL_UDP_PAYLOAD { return }
         // RFC 9000 §7.2 requires new client Initial DCIDs to be at least 8 bytes.
         if !initial_dcid_valid_for_new_server(hdr.dcid) { return }
-        if s.peers.len() >= s.max_connections { return }
+        if s.peers.len() >= s.max_connections || s.next_conn_id == std.u64.MAX { return }
         let conn_res = try Connection.server_with_tls(s.tls, pkt, s.transport, s.local, from, rx_now)
         match move conn_res {
             .Err(_) => ()

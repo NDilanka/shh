@@ -30,6 +30,7 @@ Package {
             "blood_quic_conn_write_pkt",
             "blood_quic_conn_write_batch",
             "blood_quic_conn_expiry",
+            "blood_quic_last_authenticated_rx",
             "blood_quic_conn_handle_expiry",
             "blood_quic_conn_close",
             "blood_quic_conn_status",
