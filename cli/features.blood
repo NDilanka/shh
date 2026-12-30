@@ -63,6 +63,7 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
                     .Done { status: error(files.message(.Changed)) }
                 }
                 files.Error.InUse => .Done { status: error(files.message(.InUse)) },
+                files.Error.LocalInUse => .Done { status: error(files.message(.LocalInUse)) },
                 files.Error.NotAdmitted => .Done { status: error(files.message(.NotAdmitted)) },
                 _ => ?,
             } }
