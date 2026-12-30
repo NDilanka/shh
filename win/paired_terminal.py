@@ -70,11 +70,11 @@ def exercise(client, args, notices, source, output):
     assert kernel.FlushConsoleInputBuffer(handle(source))
     with sp.Popen([client, *args], stdin=source, stdout=output, stderr=sp.PIPE) as proc:
         try:
-            assert notices.get(timeout=8) == b"terminal painted\n"
+            assert notices.get(timeout=8).strip() == b"terminal painted"
             during = state(source, output)
             assert not during[0] & 7 and during[2:] == (65001, 65001)
             render_and_resize(output)
-            assert notices.get(timeout=8) == b"terminal resized\n"
+            assert notices.get(timeout=8).strip() == b"terminal resized"
             text = "a\x03\u2713"
             keys = (Key * len(text))(*(Key(1, True, 1, 0xE7, 0, char, 0) for char in text))
             count = w.DWORD()

@@ -85,15 +85,24 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
     }
 }
 
+@derive(Copy)
+priv enum LinkReady { Ready, Busy, Failed }
+
 priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, local: std.sys.SocketAddr,
-    ready: std.sync.Channel<bool>) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
+    ready: std.sync.Channel<LinkReady>) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
     fails { std.sys.IoError, quic.Error, handshake.Error } {
-    errdefer { let _ = ready.try_send(false) }
-    let session = handshake.dial(login, local)?
+    errdefer { let _ = ready.try_send(.Failed) }
+    let session = handshake.dial(login, local) catch {
+        handshake.Error.Busy => {
+            let _ = ready.send(.Busy)
+            return .None
+        },
+        _ => ?,
+    }
     defer session.close(0, "done")
     let id = session.open_bidi_stream()?
     let io = inbox.recv() catch { _ => fail handshake.Error.Unknown }
-    let _ = ready.send(true)
+    let _ = ready.send(.Ready)
     drive(move io, mut session, id)?
 }
 
@@ -102,7 +111,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
         std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
         terminal.HostSys, std.os.ExitCleanup, winconsole.Native }
     fails { std.sys.IoError } {
-    let ready = std.sync.Channel.new<bool>(1)
+    let ready = std.sync.Channel.new<LinkReady>(1)
     defer ready.release()
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
@@ -121,7 +130,10 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
             let transport: Option<Option<u64>> = try connect(inbox, login, local, ready)
             transport
         }
-        let answer: link.Continuation = if !(ready.recv() ?? false) {
+        let sign_in = ready.recv() ?? LinkReady.Failed
+        let answer: link.Continuation = if sign_in is .Busy {
+            .Done { status: if f is .Sessions(true) { 255 } else { error("host identity store busy. Nothing started. Try again.") } }
+        } else if !(sign_in is .Ready) {
             .Unknown
         } else if (try stream.open(kind, params)).is_ok() {
             match (try stream.reply()) {

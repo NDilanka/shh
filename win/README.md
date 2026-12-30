@@ -26,7 +26,7 @@ blood pkg fetch
 blood test --engine native link/handshake/identity_tests.blood
 ```
 
-For the client fixture, use a throwaway Windows runner account with no existing SHH directory. From the same developer PowerShell:
+For the client fixture, use Python 3.12 or later and a throwaway Windows runner account with no existing SHH directory. From the same developer PowerShell:
 
 ```powershell
 blood build remote.windows.main -o "$cache\shh.exe"

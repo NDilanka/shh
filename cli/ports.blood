@@ -27,7 +27,7 @@ priv fn discard_listener(move entry: Listener) needs { std.sys.Net, forward.Posi
 
 priv fn setup_listener(move stream: link.Stream, request: link.Request, peer: u64, attempt: u64, root: str)
     -> Option<Listener> needs { std.sys.Net, std.os.Libc, forward.Posix }
-    fails { std.sys.IoError, forward.Error, std.os.Errno, handshake.Error } {
+    fails { std.sys.IoError, forward.Error, handshake.Error } {
     errdefer stream.close()
     if !forward.forward_version(request) {
         stream.refuse(400, "unsupported forward version; use v2 on both ends")?
@@ -47,7 +47,7 @@ priv fn setup_listener(move stream: link.Stream, request: link.Request, peer: u6
 }
 
 priv fn permit(root: str, mut entry: Listener, id: u64, now: u64)
-    needs { std.os.Libc, forward.Posix } fails { handshake.Error, std.os.Errno, forward.Error } {
+    needs { std.os.Libc, forward.Posix } fails { handshake.Error, forward.Error } {
     let current = handshake.current(root, entry.principal)?
     let route = forward.route("-L", current.grant.target)?
     let _ = entry.state.admit(id, current.principal(), route, [], now)
