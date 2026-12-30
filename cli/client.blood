@@ -43,6 +43,7 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
         else { "{\"id\":\"$job\",\"state\":\"connection\"}" }
     if cmd.action is .Status(_) {
         std.sys.Stdio.write_out("$json\n") ?? return error("cannot write status. Do not retry the command.")
+        if outcome is .Some(.Busy) { return error("host identity store busy. No status query sent. Try again.") }
         if outcome.is_some() { return 0 }
         return error("cannot check ${cmd.host}. Earlier result unknown. Check the pairing and query again.")
     }
@@ -84,7 +85,13 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     defer bytes.zeroize()
     let text = bytes.to_str() ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
     let login = handshake.prepare(root, name, text.trim()) ?? return error("cannot reserve $name. Nothing sent. Check the invitation, name and private storage.")
-    let session = handshake.dial(login, local) ?? return error("pairing not confirmed. The name is reserved. Check shhd devices before trying a new invitation.")
+    let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+        handshake.Error.Busy => return error("host identity store busy. Pairing did not start. The invitation is still usable if unexpired, with a different name. $name remains reserved."),
+        _ => ?,
+    } }
+    let .Some(session) = move connected else {
+        return error("pairing not confirmed. The name is reserved. Check shhd devices before trying a new invitation.")
+    }
     session.close(0, "enrolled")
     std.sys.Stdio.eprintln("shh: paired $name.")
     0
@@ -122,12 +129,20 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
         return error("$name is not paired or its record is unreadable. Nothing sent. Check the name or use shh pair $name.")
     }
     if cmd.action is .CheckCopy(plan) {
-        let session = handshake.dial(login, local) ?? return show_check(.Unreachable)
+        let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+            handshake.Error.Busy => return error("host identity store busy. Nothing started. Try again."),
+            _ => ?,
+        } }
+        let .Some(session) = move connected else { return show_check(.Unreachable) }
         defer session.close(0, "done")
         return show_check(check_copy(mut session, plan) ?? .Unreachable)
     }
     if job.is_empty() { return feature(cmd, login, local) }
-    let session = handshake.dial(login, local) ?? {
+    let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+        handshake.Error.Busy => return report(cmd, job, .Some(.Busy)),
+        _ => ?,
+    } }
+    let .Some(session) = move connected else {
         let _ = report(cmd, job, .None)
         return error("could not sign in to $name. No command sent. Check the network and shhd devices.")
     }

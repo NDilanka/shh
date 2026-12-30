@@ -66,16 +66,20 @@ priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, resu
     needs { std.os.Libc, std.sys.Fs, term.Sys } {
     loop {
         let removal = requests.recv() ?? return
-        let result: Option<Vec<str>> = try stop_terminals(root, removal)
-        let _ = results.send(if result.is_some() { removal.generation } else { 0 })
+        let result: Option<Vec<str>> = try { stop_terminals(root, removal) catch {
+            handshake.Error.Busy => [],
+            _ => ?,
+        } }
+        let generation = if result.is_some() { removal.generation } else { 0 }
+        let _ = results.send(generation)
     }
 }
 
 priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshake.Peer>,
     active: Map<u64, link.Principal>, requests: std.sync.Channel<link.Revocation>,
-    mut retries: Map<u64, u64>, now: u64, mut protected: Set<u64>) -> bool needs { std.os.Libc, quic.Native, std.sys.Net, std.sys.Clock }
+    mut retries: Map<u64, u64>, now: u64, mut protected: Set<u64>) -> Option<bool> needs { std.os.Libc, quic.Native, std.sys.Net, std.sys.Clock }
     fails { handshake.Error, std.os.Errno, quic.Error } {
-    let devices = handshake.devices(root)?
+    let .Some(devices) = handshake.try_devices(root)? else { return .None }
     protected = guaranteed(devices)
     let pending = false
     for device in devices {
@@ -98,7 +102,7 @@ priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshak
             retries.insert(device.generation, 18446744073709551615)
         }
     }
-    pending
+    .Some(pending)
 }
 
 priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Server,
@@ -142,6 +146,7 @@ priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Se
                 server.close_conn(conn_id, 2, "refused") ?? ()
                 continue
             }
+            // A successful control-stream read can have a Busy reply to flush, but no principal.
             if verified is .Some(principal) && !opened.contains(conn_id) {
                 let attempt = next_attempt
                 if attempt == 18446744073709551615 ||
@@ -224,7 +229,9 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                 if generation == 0 { fail handshake.Error.Unknown }
                 retries.insert(generation, now + 1_000_000_000)
             }
-            pending_cleanup = cleanup(root, mut server, mut peers, active, requests, mut retries, now, mut limits.protected)?
+            if cleanup(root, mut server, mut peers, active, requests, mut retries, now, mut limits.protected)? is .Some(pending) {
+                pending_cleanup = pending
+            }
             let seen = opened.items_view().to_vec()
             for id in seen {
                 if !peers.contains(id) { let _ = opened.remove(id) }
@@ -410,7 +417,13 @@ priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
     for d in devices {
         if !d.pending { continue }
         let removal = link.Revocation { device: d.id.clone(), generation: d.generation }
-        let ids = stop_terminals(root, removal)?
+        let ids = stop_terminals(root, removal) catch {
+            handshake.Error.Busy => {
+                std.sys.Stdio.eprintln("shhd: access revoked; cleanup confirmation pending. A process may still be running.")
+                []
+            },
+            _ => ?,
+        }
         for id in ids {
             std.sys.Stdio.eprintln("shhd: access revoked; terminal $id cleanup pending. A process may still be running.")
         }

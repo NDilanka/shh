@@ -31,11 +31,31 @@ priv fn check_file(st: std.sys.CStat) fails { Error } {
         || std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail .Refused }
 }
 
-priv fn locked(root: str) -> std.os.Fd needs { std.os.Libc } fails { Error, std.os.Errno } {
+priv fn try_locked(root: str) -> Option<std.os.Fd> needs { std.os.Libc } fails { Error, std.os.Errno } {
     directory(root, true)?
-    let fd = std.os.lock_file_blocking("$root/identity.lock")?
+    let fd = std.os.lock_file("$root/identity.lock") catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return .None }
+            fail std.os.Errno { code }
+        },
+    }
     errdefer std.os.close_quiet(move fd)
     check_file(fd.fstat()?)?
+    .Some(move fd)
+}
+
+priv fn locked(root: str) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { Error, std.os.Errno } {
+    for attempt in 0..21 {
+        let found = try_locked(root)?
+        match move found { .Some(fd) => return move fd, .None => () }
+        if attempt != 20 { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+    fail .Busy
+}
+
+priv fn lock_now(root: str) -> std.os.Fd needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let found = try_locked(root)?
+    let .Some(fd) = move found else { fail .Busy }
     move fd
 }
 
