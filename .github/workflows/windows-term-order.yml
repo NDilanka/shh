@@ -1,0 +1,42 @@
+name: Windows terminal ordered records
+
+on:
+  push:
+    branches: [droid/windows-term-order-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  ordering:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Exercise deliberately ordered console input and resize
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\term-order-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\term-order-cache"
+          $trial = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          New-Item -ItemType Directory "$trial\adapter","$trial\link","$trial\term"
+          Copy-Item win/terminal/*.blood "$trial\adapter"
+          Copy-Item link/*.blood "$trial\link"
+          Copy-Item term/*.blood,term/linux.c "$trial\term"
+          Copy-Item -Recurse win/stream,term/tests/windows $trial
+          Copy-Item term/tests/windows.lock "$trial\package.lock"
+          'Workspace { members: ["adapter", "stream", "windows", "link", "term"] }' | Set-Content "$trial\workspace.blood"
+          Set-Location $trial
+          blood pkg fetch
+          blood build termprobe.main -o "$trial\termprobe.exe"
+          python "$env:GITHUB_WORKSPACE\win\terminal\check-order.py" "$trial\termprobe.exe"
