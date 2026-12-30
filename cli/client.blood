@@ -11,6 +11,8 @@ Experiment only. Private test networks only. Never falls back to SSH.
   shh attach NAME ID           Return to a terminal
   shh NAME -- PROGRAM [ARG...] Run literal arguments
   shh NAME 'shell text'        Run one shell string
+  shh --tool [SSH options] NAME tail...
+                               Run a Git, rsync or configured Ansible command
   shh cp FROM TO               Copy with exactly one NAME:path
   shh -N -L PORT:HOST:PORT NAME  Forward a loopback port
 
@@ -93,6 +95,7 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
     std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
     handshake.ClientStore, handshake.OpenSSL, quic.Native, forward.Posix, std.tasks.Tasks,
     term.Sys, term.Tty, files.Native } {
+    if !args.is_empty() && args[0] == "--tool" { return tool_client(args.slice(1, args.len())) }
     let .Some(cmd) = parse(args) else {
         return error("invalid arguments. Nothing ran. Try shh --help.")
     }

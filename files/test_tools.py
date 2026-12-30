@@ -16,9 +16,12 @@ mode = parser.add_mutually_exclusive_group(required=True)
 mode.add_argument("--exec-local", type=Path)
 mode.add_argument("--shh", type=Path)
 parser.add_argument("--helper", type=Path, required=True)
-parser.add_argument("--alias", default="box")
+parser.add_argument("--alias")
 parser.add_argument("--mib", type=int, default=64)
 args = parser.parse_args()
+args.alias = args.alias or ("fixture" if args.exec_local else "box")
+if args.exec_local and args.alias != "fixture":
+    parser.error("the tool-mode exec fixture requires --alias fixture")
 source = Path(__file__).resolve().parents[1]
 helper = args.helper.resolve(strict=True)
 command = (args.shh or args.exec_local).resolve(strict=True)
@@ -36,11 +39,14 @@ def git(where, *words, **kwargs):
 
 
 def setup(root):
-    # The fixture has no alias resolver. Only this test maps the name to a local pair.
+    # Leave stock tool argv untouched. Only map the literal Git helper path to the fixture's argv entry.
     shh = root / "shh"
     if args.exec_local:
         shh.write_text(f"""#!/bin/sh
 set -eu
+if [ "$1" = --tool ]; then
+    exec {shlex.quote(str(command))} "$@"
+fi
 [ "$1" = {shlex.quote(args.alias)} ] || exit 255
 shift
 if [ "$1" = -- ]; then
@@ -50,7 +56,7 @@ if [ "$1" = -- ]; then
     fi
     exec {shlex.quote(str(command))} argv "$@"
 fi
-exec {shlex.quote(str(command))} shell "$*"
+exit 255
 """)
         shh.chmod(0o700)
     else:
@@ -64,7 +70,7 @@ exec {shlex.quote(str(command))} shell "$*"
 
 
 def repositories(root):
-    bare = root / "test repo's.git"
+    bare = root / """repo 'single' "double" $HOME ; &.git"""
     work = root / "client"
     mirror = root / "mirror.git"
     # Reuse an existing public commit. Do not assign a test author or edit Git configuration.
@@ -73,8 +79,12 @@ def repositories(root):
     head = git(bare, "rev-parse", "HEAD")
     expected = git(bare, "show", "HEAD:README.md")
     url = f"{args.alias}:{bare}"
-    os.environ["GIT_SSH_COMMAND"] = "shh"
+    os.environ["GIT_SSH_COMMAND"] = "shh --tool"
+    trace = root / "git-packets"
+    os.environ["GIT_TRACE_PACKET"] = str(trace)
     run("git", "clone", url, work)
+    del os.environ["GIT_TRACE_PACKET"]
+    assert re.search(rb"clone< version 2\s*$", trace.read_bytes(), re.MULTILINE)
     assert git(work, "rev-parse", "HEAD") == head
     assert (work / "README.md").read_bytes() == expected
     blob = os.urandom(args.mib << 20)
@@ -83,7 +93,7 @@ def repositories(root):
     assert git(bare, "rev-parse", "refs/heads/review") == head
     assert git(bare, "cat-file", "blob", "refs/tags/large") == blob
     del os.environ["GIT_SSH_COMMAND"]
-    git(work, "-c", "core.sshCommand=shh", "fetch", "origin", "refs/heads/review")
+    git(work, "-c", "core.sshCommand=shh --tool", "fetch", "origin", "refs/heads/review")
     git(work, "checkout", "--detach", "FETCH_HEAD")
     assert git(work, "rev-parse", "HEAD") == head
     assert (work / "README.md").read_bytes() == expected
@@ -95,7 +105,7 @@ def repositories(root):
     assert git(bare, "rev-parse", "refs/heads/helper") == head
     git(mirror, "fetch", "origin")
     assert git(mirror, "show-ref") == git(bare, "show-ref")
-    print("verified Git clone, push, fetch, checkout and helper mirror (MiB):", args.mib)
+    print("verified Git v2 clone, push, fetch, checkout and helper mirror (MiB):", args.mib)
     git(work, "shh-push", custom, "delivered")
     assert git(bare, "rev-parse", "refs/heads/delivered") == head
     git(work, "shh-push", "--check", custom, "delivered", head.decode().strip())
@@ -140,14 +150,28 @@ sys.exit(p.wait())
     print("verified lost push receipt, one receive-pack start and exact ref observation")
 
 
+def check_tree(src, dest, extra=()):
+    assert set(os.listdir(src)) | set(extra) == set(os.listdir(dest))
+    for f in src.iterdir():
+        out = dest / f.name
+        assert f.lstat().st_mode == out.lstat().st_mode
+        if f.is_symlink():
+            assert os.readlink(f) == os.readlink(out)
+        else:
+            assert filecmp.cmp(f, out, shallow=False)
+
+
 def sync(root):
     tree = root / "send"
-    dest = root / "receive dir"
+    dest = root / """receive 'single' "double" $HOME ; &"""
     tree.mkdir()
     (tree / "one").write_bytes(os.urandom(2 << 20))
     (tree / "odd name").write_bytes(b"old")
     (tree / "link").symlink_to("odd name")
-    cmd = ["rsync", "-e", "shh", "-ais", "--delete", f"{tree}/", f"{args.alias}:{dest}/"]
+    plain = sp.run(["rsync", "-e", "shh", "-ais", f"{tree}/", f"{args.alias}:{dest}/"],
+                   capture_output=True, timeout=15)
+    assert plain.returncode != 0 and not dest.exists(), plain.stderr
+    cmd = ["rsync", "-e", "shh --tool", "-ais", "--delete", f"{tree}/", f"{args.alias}:{dest}/"]
     for i in range(3):
         if i == 1:
             (tree / "odd name").write_bytes(b"new content")
@@ -155,15 +179,26 @@ def sync(root):
             (tree / "two").write_bytes(os.urandom(3 << 20))
         changes = run(*cmd)
         assert bool(changes) == (i < 2), changes
-        assert set(os.listdir(tree)) == set(os.listdir(dest))
-        for f in tree.iterdir():
-            out = dest / f.name
-            assert f.lstat().st_mode == out.lstat().st_mode
-            if f.is_symlink():
-                assert os.readlink(f) == os.readlink(out)
-            else:
-                assert filecmp.cmp(f, out, shallow=False)
-    print("verified rsync initial, changed and unchanged transfers")
+        check_tree(tree, dest)
+    restored = root / "round trip dir"
+    run("rsync", "-ais", "-e", "shh --tool", f"{args.alias}:{dest}/", f"{restored}/")
+    check_tree(tree, restored)
+
+    wrapped = root / f"{dest.name} via wrapper"
+    src, remote = f"{tree}/", f"{args.alias}:{wrapped}/"
+    wrapped.mkdir()
+    (wrapped / "unrelated").write_bytes(b"keep")
+    for expected in (2, 1, 0):
+        if expected == 1:
+            (tree / "odd name").write_bytes(b"changed again")
+        stats = run("shh-sync", src, remote)
+        assert f"Number of regular files transferred: {expected}\n".encode() in stats, stats
+        check_tree(tree, wrapped, ("unrelated",))
+        assert (wrapped / "unrelated").read_bytes() == b"keep"
+    wrapped_out = root / "wrapper round trip"
+    run("shh-sync", remote, f"{wrapped_out}/")
+    check_tree(wrapped, wrapped_out)
+    print("verified rsync and shh-sync initial, changed, unchanged and download transfers")
 
 
 def interrupted_sync(root):
@@ -177,7 +212,7 @@ def interrupted_sync(root):
         folder.mkdir()
         dst = folder / "result"
         dst.write_bytes(b"old")
-        flags = ["rsync", "-rltpis", "--stats", "-e", "shh"]
+        flags = ["rsync", "-rltpis", "--stats", "-e", "shh --tool"]
         if tool == "sync":
             flags = ["shh-sync"]
         elif tool == "expert":
