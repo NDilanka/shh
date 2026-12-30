@@ -28,6 +28,7 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
                 }
             }
         }
+        if mode == "idle" { std.sys.Stdio.eprintln("waiting") }
         let end = std.perf.now_ns() + 10000000000
         let returns = 0u64
         let early = 0u64

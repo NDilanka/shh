@@ -209,22 +209,32 @@ priv fn sample(mut c: Console) -> bool needs { Native } fails { WaitError } {
 pub fn Console.wait(mut c: Console, sockets: [SocketInterest], handles: [u64], keyboard: bool,
     deadline: Option<u64>) -> ConsoleReady needs { Native }
     fails { WaitError } {
-    let resized = keyboard && c.input.is_empty() && sample(mut c)?
     let locals: Vec<u64> = []
     for h in handles { locals.push(h) }
     if keyboard {
         locals.push(c.saved.input)
     }
-    let end: Option<u64> = if resized || (keyboard && !c.input.is_empty()) { .Some(0) } else { deadline }
-    let ready = wait_ready(sockets, locals.view_of(), end)?
-    if keyboard {
-        let bit = 1u64 << handles.len()
-        if c.input.is_empty() && (ready.handles & bit != 0 || resized) {
-            resized = sample(mut c)? || resized
+    loop {
+        let resized = keyboard && c.input.is_empty() && sample(mut c)?
+        let end: Option<u64> = if resized || (keyboard && !c.input.is_empty()) { .Some(0) } else { deadline }
+        let ready = wait_ready(sockets, locals.view_of(), end)?
+        if keyboard {
+            let bit = 1u64 << handles.len()
+            let woke = ready.handles & bit != 0
+            ready.handles &= ~bit
+            if woke && c.input.is_empty() { resized = sample(mut c)? || resized }
+            if woke && !resized && c.input.is_empty() && ready.handles == 0
+                && !(deadline is .Some(limit) && std.perf.now_ns() >= limit) {
+                let network = false
+                for event in ready.sockets {
+                    if event.read || event.write || event.closed || event.fault { network = true }
+                }
+                // A native focus/menu event can make the handle readable without yielding a VT key.
+                if !network { continue }
+            }
         }
-        ready.handles &= ~bit
+        return ConsoleReady { network: move ready, input: keyboard && !c.input.is_empty(), resized }
     }
-    ConsoleReady { network: move ready, input: keyboard && !c.input.is_empty(), resized }
 }
 
 pub fn Console.read(mut c: Console, mut into: std.bytes.Bytes) -> i32 {

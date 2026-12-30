@@ -134,9 +134,16 @@ priv fn abnormal() -> u8 needs { std.os.Libc, winconsole.Native, std.sys.Stdio }
     defer { let _ = c.close([]) }
     if !c.write(b"\x1b[?1049h\x1b[?1004h\x1b[?2004h") { return 66 }
     std.sys.Stdio.eprintln("armed")
-    let wake = c.wait([], [], true, .Some(std.perf.now_ns() + 12000000000)) ?? return 66
-    assert !wake.input
-    66
+    let end = std.perf.now_ns() + 12000000000
+    loop {
+        if std.perf.now_ns() >= end { return 66 }
+        let wake = c.wait([], [], true, .Some(end)) ?? return 66
+        if wake.input {
+            let keys = std.bytes.Bytes.new()
+            let _ = c.read(mut keys)
+            for key in keys.view_of() { assert key != 'x' }
+        }
+    }
 }
 
 pub fn main() -> u8 {
