@@ -1,0 +1,235 @@
+namespace shh_install
+
+priv fn bin_dir(home: std.os.BorrowedDirFd, uid: u32, create: bool) -> Option<std.os.DirFd>
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(local) = dir_at(home, ".local", uid, create, false)? else { return .None }
+    defer std.os.DirFd.close_quiet(move local)
+    dir_at(local.borrow_dir(), "bin", uid, create, false)?
+}
+
+priv fn new_text(dir: std.os.BorrowedDirFd, name: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = dir.open_at_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+    std.os.write_all(fd, text)?
+    std.os.sync(fd)?
+}
+
+priv fn store(home: std.os.BorrowedDirFd, uid: u32, create: bool) -> Option<std.os.DirFd>
+    needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno } {
+    let existing = dir_at(home, ROOT, uid, false, true)?
+    match move existing {
+        .Some(dir) => {
+            errdefer std.os.DirFd.close_quiet(move dir)
+            if small_text(dir.borrow_dir(), "format", uid, 0o600, 128)? != MARKER { fail .Collision }
+            if create { sync_dir(home)? }
+            return .Some(move dir)
+        },
+        .None => (),
+    }
+    if !create { return .None }
+    let stage = ".shh-install-init-${nonce()?}"
+    home.mkdir_at_bytes(stage, 0o700)?
+    defer { let _ = try home.unlink_at(stage, std.os.AT_REMOVEDIR) }
+    let dir = home.open_dir_at_nofollow(stage)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let staging = true
+    errdefer { if staging { let _ = try dir.unlink_at("format", 0) } }
+    new_text(dir.borrow_dir(), "format", MARKER)?
+    sync_dir(dir.borrow_dir())?
+    if (stat_at(home, ROOT)?).is_some() {
+        fail .Collision
+    }
+    home.rename_at_bytes(stage, home, ROOT)?
+    staging = false
+    sync_dir(home)?
+    .Some(move dir)
+}
+
+priv fn current(dir: std.os.BorrowedDirFd, uid: u32) -> Option<str> needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(target) = read_link(dir, "current", uid)? else { return .None }
+    parse_target(target)?
+}
+
+priv fn parse_target(target: str) -> Option<str> fails { Failure } {
+    if !target.starts_with("versions/") || !hexadecimal(target[9..], 64) { fail .Unsafe }
+    .Some(target[9..].clone())
+}
+
+priv fn expected_shim(home: str) -> str { "$home/$ROOT/current/shh" }
+
+priv fn shim_id(base: std.os.BorrowedDirFd, home: str, uid: u32, managed: bool) -> Option<std.sys.CStat>
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(bin) = bin_dir(base, uid, false)? else { return .None }
+    defer std.os.DirFd.close_quiet(move bin)
+    let .Some(st) = stat_at(bin.borrow_dir(), "shh")? else { return .None }
+    if !managed || read_link(bin.borrow_dir(), "shh", uid)? != .Some(expected_shim(home)) { fail .Collision }
+    .Some(st)
+}
+
+priv fn path_free(path: str, own: Option<std.sys.CStat>) needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    for location in path.split(":") {
+        let parent = if location.is_empty() { "." } else { location.clone() }
+        if !safe_text(parent) { fail .Collision }
+        if stat_path("$parent/shh")? is .Some(st) {
+            if own is .Some(expected) && std.sys.stat_dev(st) == std.sys.stat_dev(expected) &&
+                std.sys.stat_ino(st) == std.sys.stat_ino(expected) { continue }
+            fail .Collision
+        }
+    }
+}
+
+priv fn known_shim(base: std.os.BorrowedDirFd, home: str, uid: u32) -> Option<std.sys.CStat>
+    needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno } {
+    let existing = store(base, uid, false)?
+    let managed = match move existing {
+        .Some(root) => {
+            defer std.os.DirFd.close_quiet(move root)
+            current(root.borrow_dir(), uid)?.is_some()
+        },
+        .None => false,
+    }
+    shim_id(base, home, uid, managed)?
+}
+
+priv fn offline_host(base: std.os.BorrowedDirFd, home: str, uid: u32) -> std.os.Fd
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(state) = dir_at(base, ".shhd", uid, true, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move state)
+    let lock = private_lock("$home/.shhd/shhd.lock", uid) catch {
+        Failure.Busy => fail Failure.Host,
+        e => fail e,
+    }
+    errdefer std.os.close_quiet(move lock)
+    let found = dir_at(state.borrow_dir(), "sessions", uid, false, true)?
+    match move found {
+        .Some(sessions) => {
+            defer std.os.DirFd.close_quiet(move sessions)
+            let cursor = std.os.DirCursor.new()
+            let buf = std.bytes.Bytes.new()
+            if cursor.next(sessions, mut buf, 4096)?.is_some() { fail .Workers }
+        },
+        .None => (),
+    }
+    move lock
+}
+
+priv fn nonce() -> str needs { std.sys.Random } fails { Failure } {
+    let bytes = std.sys.Random.bytes(16) ?? fail Failure.Unknown
+    std.enc.hex_str(bytes)
+}
+
+priv fn discard_stage(parent: std.os.BorrowedDirFd, stage: str) needs { std.os.Libc, std.sys.Stdio } {
+    let caution = "shh-install: could not fully remove the private staging directory. No staged program was used."
+    let dir = parent.open_dir_at_nofollow(stage) catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { std.sys.Stdio.eprintln(caution) }
+            return
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let okay = true
+    for binary in BINARIES {
+        dir.unlink_at(binary, 0) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+    }
+    dir.unlink_at(MANIFEST, 0) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+    parent.unlink_at(stage, std.os.AT_REMOVEDIR) catch { std.os.Errno { code } => if code != std.os.ENOENT { okay = false } }
+    if !okay { std.sys.Stdio.eprintln(caution) }
+}
+
+priv fn staged_version(root: std.os.BorrowedDirFd, src: std.os.BorrowedDirFd, manifest: str,
+    values: Vec<str>, uid: u32, resume: Option<str>) -> str
+    needs { std.os.Libc, std.sys.Random, std.sys.Stdio } fails { Failure, std.os.Errno } {
+    let id = std.enc.hex_str(std.crypto.sha256(manifest))
+    if resume is .Some(active) && id != active { fail .Resume }
+    let .Some(versions) = dir_at(root, "versions", uid, true, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move versions)
+    let v = versions.borrow_dir()
+    let suffix = nonce()?
+    let stage = ".stage-$suffix"
+    v.mkdir_at_bytes(stage, 0o700)?
+    defer discard_stage(v, stage)
+    let dir = v.open_dir_at_nofollow(stage)?
+    defer std.os.DirFd.close_quiet(move dir)
+    new_text(dir.borrow_dir(), MANIFEST, manifest)?
+    for name in BINARIES { copy_program(src, dir.borrow_dir(), name, uid)? }
+    verify_version(dir.borrow_dir(), uid, values)?
+    sync_dir(dir.borrow_dir())?
+    let found = dir_at(v, id, uid, false, true)?
+    match move found {
+        .Some(existing) => {
+            defer std.os.DirFd.close_quiet(move existing)
+            if existing.list_dir()?.len() != 4 { fail .Collision }
+            if small_text(existing.borrow_dir(), MANIFEST, uid, 0o600, 512)? != manifest { fail .Collision }
+            verify_version(existing.borrow_dir(), uid, values)?
+        },
+        .None => v.rename_at_bytes(stage, v, id)?,
+    }
+    // A previous run may have renamed this version but not synced its parent.
+    sync_dir(v)?
+    sync_dir(root)?
+    move id
+}
+
+priv fn activate(root: std.os.BorrowedDirFd, id: str) needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno } {
+    let suffix = nonce()?
+    let candidate = ".current-$suffix"
+    root.symlinkat("versions/$id", candidate)?
+    defer { let _ = try root.unlink_at(candidate, 0) }
+    // All three programs are already verified in the same directory.
+    root.rename_at_bytes(candidate, root, "current")?
+    sync_dir(root) catch { _ => fail Failure.Unknown }
+}
+
+priv fn install(home: str, path: str, bundle: str, update: bool, uid: u32)
+    needs { std.os.Libc, std.sys.Random, std.sys.Stdio } fails { Failure, std.os.Errno } {
+    if !absolute(bundle) { fail .Bundle }
+    let base = open_home(home, uid)?
+    defer std.os.DirFd.close_quiet(move base)
+    let bd = base.borrow_dir()
+    path_free(path, known_shim(bd, home, uid)?)?
+    let src = std.os.DirFd.open_dir_nofollow(bundle) catch { _ => fail Failure.Bundle }
+    defer std.os.DirFd.close_quiet(move src)
+    let manifest = small_text(src.borrow_dir(), MANIFEST, uid, 0, 512) catch { _ => fail Failure.Bundle }
+    let sums = checksums(manifest)?
+    let lock = private_lock("$home/.shh-install.lock", uid)?
+    defer std.os.close_quiet(move lock)
+    let prior = known_shim(bd, home, uid)?
+    path_free(path, prior)?
+    if update && prior.is_none() { fail .Missing }
+    if !update && prior.is_some() { fail .Collision }
+    let host: Option<std.os.Fd> = if update { .Some(offline_host(bd, home, uid)?) } else { .None }
+    defer { match move host { .Some(f) => std.os.close_quiet(move f), .None => () } }
+    let .Some(root) = store(bd, uid, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move root)
+    let .Some(bin) = bin_dir(bd, uid, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move bin)
+    let active = current(root.borrow_dir(), uid)?
+    let resume: Option<str> = if update { .None } else { active.clone() }
+    let id = staged_version(root.borrow_dir(), src.borrow_dir(), manifest, sums, uid, resume)?
+    if active is .Some(previous) && previous == id {
+        sync_dir(root.borrow_dir()) catch { _ => fail Failure.Unknown }
+    } else {
+        activate(root.borrow_dir(), id)?
+    }
+    if prior.is_none() {
+        bin.borrow_dir().symlinkat(expected_shim(home), "shh") catch { _ => fail Failure.Unknown }
+        sync_dir(bin.borrow_dir()) catch { _ => fail Failure.Unknown }
+    }
+}
+
+priv fn verify_current(base: std.os.BorrowedDirFd, home: str, uid: u32)
+    needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno } {
+    let .Some(root) = store(base, uid, false)? else { fail .Missing }
+    defer std.os.DirFd.close_quiet(move root)
+    let .Some(id) = current(root.borrow_dir(), uid)? else { fail .Missing }
+    if shim_id(base, home, uid, true)?.is_none() { fail .Missing }
+    let .Some(versions) = dir_at(root.borrow_dir(), "versions", uid, false, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move versions)
+    let .Some(version) = dir_at(versions.borrow_dir(), id, uid, false, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move version)
+    if version.list_dir()?.len() != 4 { fail .Collision }
+    let manifest = small_text(version.borrow_dir(), MANIFEST, uid, 0o600, 512)?
+    if std.enc.hex_str(std.crypto.sha256(manifest)) != id { fail .Checksum }
+    verify_version(version.borrow_dir(), uid, checksums(manifest)?)?
+}

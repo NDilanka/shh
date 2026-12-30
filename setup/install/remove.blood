@@ -1,0 +1,145 @@
+namespace shh_install
+
+priv fn program_name(name: str) -> bool {
+    for allowed in BINARIES { if allowed == name { return true } }
+    false
+}
+
+priv fn inspect_versions(dir: std.os.BorrowedDirFd, uid: u32) -> Vec<str>
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let names: Vec<str> = []
+    for entry in dir.list_dir()? {
+        let name = entry.name
+        let staged = name.starts_with(".stage-") && hexadecimal(name[7..], 32)
+        if !staged && !hexadecimal(name, 64) { fail .Collision }
+        let .Some(version) = dir_at(dir, name, uid, false, true)? else { fail .Unsafe }
+        defer std.os.DirFd.close_quiet(move version)
+        let v = version.borrow_dir()
+        let entries = v.list_dir()?
+        if !staged && entries.len() != 4 { fail .Collision }
+        for item in entries {
+            if !program_name(item.name) && item.name != MANIFEST { fail .Collision }
+            let fd = secure_file(v, item.name, uid, if item.name == MANIFEST { 0o600 } else { 0o500 })?
+            std.os.close_quiet(move fd)
+        }
+        names.push(name.clone())
+    }
+    move names
+}
+
+priv fn remove_versions(dir: std.os.BorrowedDirFd, names: Vec<str>) needs { std.os.Libc, std.sys.Random }
+    fails { Failure, std.os.Errno } {
+    for name in names {
+        let stage = if name.starts_with(".stage-") { name.clone() } else {
+            // A retry can recognize a partially deleted stage, but not a partial version.
+            let stage = ".stage-${nonce()?}"
+            dir.rename_at_bytes(name, dir, stage)?
+            sync_dir(dir)?
+            move stage
+        }
+        let version = dir.open_dir_at_nofollow(stage)?
+        defer std.os.DirFd.close_quiet(move version)
+        for entry in version.list_dir()? {
+            if !program_name(entry.name) && entry.name != MANIFEST { fail .Collision }
+            version.unlink_at(entry.name, 0)?
+        }
+        dir.unlink_at(stage, std.os.AT_REMOVEDIR)?
+    }
+    sync_dir(dir)?
+}
+
+priv fn known_alias(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.starts_with(".") || name.starts_with("-") { return false }
+    for c in name.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+            c is '.' | '-' | '_') { return false }
+    }
+    true
+}
+
+priv fn alias_file(name: str) -> bool {
+    name.starts_with("alias-") && name.ends_with(".cbor") && name.len() > 11 &&
+        known_alias(name[6..name.len() - 5])
+}
+
+priv fn forget_client(base: std.os.BorrowedDirFd, uid: u32)
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(dir) = dir_at(base, ".shh", uid, false, true)? else { return }
+    defer std.os.DirFd.close_quiet(move dir)
+    let pinned = dir.borrow_dir()
+    let remove: Vec<str> = []
+    for item in pinned.list_dir()? {
+        if !alias_file(item.name) { fail .Unsafe }
+        let fd = secure_file(pinned, item.name, uid, 0o600)?
+        std.os.close_quiet(move fd)
+        remove.push(item.name.clone())
+    }
+    for name in remove { pinned.unlink_at(name, 0)? }
+    sync_dir(pinned)?
+    if !pinned.list_dir()?.is_empty() { fail .Unknown }
+}
+
+priv fn forget_pairings(base: std.os.BorrowedDirFd, home: str, uid: u32)
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(state) = dir_at(base, ".shhd", uid, false, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move state)
+    let present = false
+    for row in state.list_dir()? {
+        if row.name == "host.json" {
+            let fd = secure_file(state.borrow_dir(), "host.json", uid, 0o600)?
+            std.os.close_quiet(move fd)
+            present = true
+        } else if !(row.name is "shhd.lock" | "identity.lock" | "registry.lock" | "commands" | "sessions" | "terminal-ids") {
+            fail .Unsafe
+        }
+    }
+    let host_identity: Option<std.os.Fd> = if present { .Some(private_lock("$home/.shhd/identity.lock", uid)?) }
+        else { .None }
+    defer { match move host_identity { .Some(fd) => std.os.close_quiet(move fd), .None => () } }
+    forget_client(base, uid)?
+    if present {
+        state.unlink_at("host.json", 0)?
+        sync_dir(state.borrow_dir())?
+    }
+}
+
+priv fn remove_install(home: str, uid: u32, forget: bool)
+    needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno } {
+    let base = open_home(home, uid)?
+    defer std.os.DirFd.close_quiet(move base)
+    let b = base.borrow_dir()
+    let .Some(root) = store(b, uid, false)? else { fail .Missing }
+    defer std.os.DirFd.close_quiet(move root)
+    let lock = private_lock("$home/.shh-install.lock", uid)?
+    defer std.os.close_quiet(move lock)
+    let prior = known_shim(b, home, uid)?
+    let host = offline_host(b, home, uid)?
+    defer std.os.close_quiet(move host)
+    let .Some(dir) = dir_at(root.borrow_dir(), "versions", uid, false, true)? else { fail .Missing }
+    defer std.os.DirFd.close_quiet(move dir)
+    let names = inspect_versions(dir.borrow_dir(), uid)?
+    let active = current(root.borrow_dir(), uid)?
+    if active is .Some(id) && !names.contains(id) { fail .Collision }
+    let stale: Vec<str> = []
+    for row in root.list_dir()? {
+        let name = row.name
+        if name is "current" | "format" | "versions" { continue }
+        if !name.starts_with(".current-") || !hexadecimal(name[9..], 32) { fail .Collision }
+        let .Some(target) = read_link(root.borrow_dir(), name, uid)? else { fail .Collision }
+        let _ = parse_target(target)?
+        stale.push(name.clone())
+    }
+    if forget { forget_pairings(b, home, uid)? }
+    if prior.is_some() {
+        let .Some(bin) = bin_dir(b, uid, false)? else { fail .Unknown }
+        defer std.os.DirFd.close_quiet(move bin)
+        bin.unlink_at("shh", 0)?
+        sync_dir(bin.borrow_dir())?
+    }
+    if active.is_some() {
+        root.unlink_at("current", 0)?
+    }
+    for link in stale { root.unlink_at(link, 0)? }
+    sync_dir(root.borrow_dir())?
+    remove_versions(dir.borrow_dir(), names)?
+}

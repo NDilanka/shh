@@ -1,0 +1,24 @@
+# Install beside SSH on Linux
+
+**Test machines only. SHH has not been reviewed for security.** Use disposable accounts and a local bundle you obtained through a trusted channel. The installer does not download anything or run as root. The hashes check the bundle's contents; they are not a signature.
+
+From a checkout with the [native build prerequisites](../../cli/README.md#try-the-preview), build `shh`, `shhd`, and `shh-term-worker`. Put those three files in an ordinary local directory you own, then generate the manifest from inside it:
+
+```sh
+sha256sum shh shhd shh-term-worker > SHA256SUMS
+```
+
+Keep the manifest from the trusted bundle producer when someone else supplies the files. Build the installer with `blood build shh_install.main -o build/shh-install`. Keep the installer where you can use it again.
+
+```sh
+./build/shh-install install /absolute/path/to/your/bundle
+./build/shh-install verify
+./build/shh-install update /absolute/path/to/the/new/bundle
+./build/shh-install remove
+```
+
+Installation puts `shh` in `~/.local/bin` and the matching `shhd` and `shh-term-worker` under `~/.shh-install/current`. If `~/.local/bin` is not on your PATH, use `~/.local/bin/shh`. The installer does not edit your shell startup files. An existing `shh` on PATH or a target not managed by this installer is left alone. SSH settings, keys and services are never changed.
+
+An update verifies all three staged files before switching to them together. Old program files are retained during an update. If an initial install was interrupted after the programs were activated but before `shh` appeared, rerun `install` with the same bundle. This installer does not stop or start a host. An update or removal refuses if the account's SHH host is running or a terminal registration remains. The private preview currently requires a filesystem that supports directory sync and atomic rename.
+
+Removal keeps your pairing records by default. To remove them too, close other SHH clients, then run `./build/shh-install remove --forget-pairings` in an interactive terminal and confirm. This removes the supported local pairing keys and the host enrollment registry, not backups or access on another machine. Unrecognized state blocks forgetting and is not deleted. If that happens, use plain `remove` to keep the state. Update and removal may initialize the private host lifetime lock to prevent the host from starting mid-change. The lock files, installer format marker, and unrelated work records are kept.

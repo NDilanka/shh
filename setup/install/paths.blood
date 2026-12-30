@@ -1,0 +1,158 @@
+namespace shh_install
+
+@derive(Copy)
+priv enum Failure {
+    Home
+    Collision
+    Unsafe
+    Bundle
+    Checksum
+    Busy
+    Host
+    Workers
+    Missing
+    Resume
+    Unknown
+}
+
+priv const BINARIES: [str; 3] = ["shh", "shhd", "shh-term-worker"]
+priv const MANIFEST: str = "SHA256SUMS"
+priv const ROOT: str = ".shh-install"
+priv const MARKER: str = "shh-user-install-v1\n"
+
+priv fn safe_text(path: str) -> bool {
+    if path.is_empty() || path.len() > 3500 { return false }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn absolute(path: str) -> bool {
+    safe_text(path) && path.starts_with("/") && path.len() > 1
+}
+
+priv fn stat_at(dir: std.os.BorrowedDirFd, name: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { std.os.Errno } {
+    let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(st)
+}
+
+priv fn stat_path(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { std.os.Errno } {
+    let st = std.os.lstat(path) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(st)
+}
+
+priv fn owner(st: std.sys.CStat, uid: u32) -> bool { std.sys.stat_uid(st) == uid }
+priv fn plain(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0xf000 == 0x8000 }
+
+priv fn sync_dir(d: std.os.BorrowedDirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.fsync(d.raw_fd())?
+}
+
+priv fn trusted_walk(dir: std.os.BorrowedDirFd, names: Vec<str>, i: u64, uid: u32) -> std.os.DirFd
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let name = names[i]
+    if name.is_empty() || name is "." | ".." { fail .Home }
+    let next = dir.open_dir_at_nofollow(name)?
+    if i + 1 == names.len() {
+        errdefer std.os.DirFd.close_quiet(move next)
+        let st = next.borrow_dir().as_fd().fstat()?
+        if !owner(st, uid) || std.sys.stat_mode(st) & 0o022 != 0 { fail .Home }
+        return move next
+    }
+    defer std.os.DirFd.close_quiet(move next)
+    let st = next.borrow_dir().as_fd().fstat()?
+    let mode = std.sys.stat_mode(st)
+    if (!owner(st, uid) && !owner(st, 0)) || (mode & 0o022 != 0 && mode & 0o1000 == 0) { fail .Home }
+    trusted_walk(next.borrow_dir(), names, i + 1, uid)?
+}
+
+priv fn open_home(home: str, uid: u32) -> std.os.DirFd needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    if uid == 0 || !absolute(home) { fail .Home }
+    let tail = home[1..].clone()
+    let names = tail.split("/")
+    if names.len() > 96 { fail .Home }
+    let root = std.os.DirFd.open_dir("/")?
+    defer std.os.DirFd.close_quiet(move root)
+    trusted_walk(root.borrow_dir(), names, 0, uid)?
+}
+
+priv fn dir_at(parent: std.os.BorrowedDirFd, name: str, uid: u32, create: bool, private: bool) -> Option<std.os.DirFd>
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    if create {
+        let made: bool = try { parent.mkdir_at_bytes(name, 0o700)?; true } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } },
+        }
+        if made { sync_dir(parent)? }
+    }
+    let dir = parent.open_dir_at_nofollow(name) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT && !create { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let st = dir.borrow_dir().as_fd().fstat()?
+    let mode = std.sys.stat_mode(st)
+    if !owner(st, uid) || mode & 0o022 != 0 || (private && mode & 0o7777 != 0o700) { fail .Unsafe }
+    .Some(move dir)
+}
+
+priv fn secure_file(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16) -> std.os.Fd
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    errdefer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    let perm = std.sys.stat_mode(st) & 0o7777
+    if !plain(st) || !owner(st, uid) || std.sys.stat_nlink(st) != 1
+        || perm & 0o022 != 0 || (mode != 0 && perm != mode) { fail .Unsafe }
+    move fd
+}
+
+priv fn small_text(dir: std.os.BorrowedDirFd, name: str, uid: u32, mode: u16, limit: u64) -> str
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let fd = secure_file(dir, name, uid, mode)?
+    defer std.os.close_quiet(move fd)
+    let b = std.bytes.Bytes.zeroed(limit + 1)
+    let n: u64 = 0
+    while n <= limit {
+        let count = fd.read(mut b.slice_mut(n, limit + 1))?
+        if count == 0 {
+            return std.text.from_utf8_slice(b.view_of()[0..n]) catch { _ => fail Failure.Bundle }
+        }
+        n += count
+    }
+    fail .Bundle
+}
+
+priv fn private_lock(path: str, uid: u32) -> std.os.Fd needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let fd = std.os.lock_file(path) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail Failure.Busy }
+            fail std.os.Errno { code }
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if !owner(st, uid) || std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1 { fail .Unsafe }
+    let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    move fd
+}
+
+priv fn read_link(d: std.os.BorrowedDirFd, name: str, uid: u32) -> Option<str> needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(st) = stat_at(d, name)? else { return .None }
+    if !owner(st, uid) || std.sys.stat_mode(st) & 0xf000 != 0xa000 { fail .Collision }
+    let b = std.bytes.Bytes.zeroed(4096)
+    let n = d.readlinkat(name, mut b.slice_mut(0, 4096))?
+    if n >= 4096 { fail .Unsafe }
+    let s = std.text.from_utf8_slice(b.view_of()[0..n]) catch { _ => fail Failure.Unsafe }
+    .Some(move s)
+}

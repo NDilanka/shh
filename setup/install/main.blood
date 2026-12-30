@@ -1,0 +1,95 @@
+namespace shh_install
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("""
+Test machines only. SHH has not been reviewed for security.
+
+  shh-install install /absolute/local/bundle
+  shh-install update /absolute/local/bundle
+  shh-install verify
+  shh-install remove [--forget-pairings]
+
+The local bundle must contain shh, shhd, shh-term-worker and SHA256SUMS.
+Nothing is downloaded. OpenSSH is not changed.
+""") ?? return 255
+    0
+}
+
+priv fn fail_install(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("shh-install: $message")
+    255
+}
+
+priv fn explanation(why: Failure) -> str {
+    match why {
+        .Home => "use an ordinary Linux account and an owned HOME that others cannot change.",
+        .Collision => "a command named shh or an unrecognized file is already there. It was not overwritten. Use update only for an existing SHH installation.",
+        .Unsafe => "could not verify files or ownership safely. Check the private SHH directories before trying again.",
+        .Bundle => "invalid local bundle. Supply an absolute bundle directory and one SHA256SUMS entry for each required program.",
+        .Checksum => "could not verify all program hashes. No replacement was activated.",
+        .Busy => "another SHH action holds a lock. Let it finish before trying again.",
+        .Host => "SHH is running. Nothing was switched or removed. Stop it through its normal controls first.",
+        .Workers => "there may be terminal workers. Nothing was switched or removed. Check them before changing the installed programs.",
+        .Missing => "no usable installation found. Use install with a verified local bundle.",
+        .Resume => "the previous install was interrupted. Run install with the same bundle to finish. No programs were switched.",
+        .Unknown => "could not confirm the whole change. Run shh-install verify before trying again.",
+    }
+}
+
+priv fn perform(args: Vec<str>, home: str, uid: u32, forget: bool) -> str
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Failure, std.os.Errno } {
+    if args[0] is "install" | "update" {
+        let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        install(home, path, args[1], args[0] == "update", uid)?
+        return "Installed and verified. Use ~/.local/bin/shh. Host programs are in ~/.shh-install/current. SSH and pairings did not change."
+    }
+    if args[0] == "verify" {
+        let dir = open_home(home, uid)?
+        defer std.os.DirFd.close_quiet(move dir)
+        verify_current(dir.borrow_dir(), home, uid)?
+        return "All installed program hashes match. Nothing changed."
+    }
+    remove_install(home, uid, forget)?
+    if forget { "Removed the programs and local pairing records. This does not revoke access on another machine. SSH did not change." }
+    else { "Removed the programs. Pairings and SSH did not change." }
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Tty } {
+    if args.is_empty() || (args.len() == 1 && args[0] is "--help" | "-h" | "help") { return usage() }
+    let forget = args.len() == 2 && args[0] == "remove" && args[1] == "--forget-pairings"
+    if !(args.len() == 2 && args[0] is "install" | "update") &&
+        !(args.len() == 1 && args[0] is "verify" | "remove") && !forget {
+        return fail_install("invalid arguments. Nothing changed. Try shh-install --help.")
+    }
+    if !std.os.linux() { return fail_install("this installer is for Linux only. Nothing changed.") }
+    let uid = std.os.current_euid() ?? return fail_install("cannot identify the current account. Nothing changed.")
+    if uid == 0 { return fail_install("do not run this as root. Nothing changed.") }
+    let home = std.sys.Env.var("HOME") ?? return fail_install("set HOME to your private home directory. Nothing changed.")
+    std.sys.Stdio.eprintln("Test machines only. SHH has not been reviewed for security.")
+    if forget {
+        if !std.sys.Stdio.is_tty(0) { return fail_install("confirm removing pairings in a terminal. Nothing changed.") }
+        std.sys.Stdio.eprintln("Remove local pairing keys and host enrollments too? This does not revoke devices on another machine or erase backups.")
+        let reply = std.sys.Tty.prompt_no_echo("Type forget to continue: ", 32) ?? return fail_install("confirmation unavailable. Nothing changed.")
+        let text = reply.to_str() ?? ""
+        if text.trim() != "forget" { return fail_install("cancelled. Nothing changed.") }
+    }
+    let message = perform(args, home, uid, forget) catch {
+        Failure.Home => return fail_install(explanation(.Home)),
+        Failure.Collision => return fail_install(explanation(.Collision)),
+        Failure.Unsafe => return fail_install(explanation(.Unsafe)),
+        Failure.Bundle => return fail_install(explanation(.Bundle)),
+        Failure.Checksum => return fail_install(explanation(.Checksum)),
+        Failure.Busy => return fail_install(explanation(.Busy)),
+        Failure.Host => return fail_install(explanation(.Host)),
+        Failure.Workers => return fail_install(explanation(.Workers)),
+        Failure.Missing => return fail_install(explanation(.Missing)),
+        Failure.Resume => return fail_install(explanation(.Resume)),
+        Failure.Unknown | std.os.Errno { .. } => return fail_install(explanation(.Unknown)),
+    }
+    std.sys.Stdio.write_out("$message\n") ?? return 255
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } { execute(std.os.args()) }
+}
