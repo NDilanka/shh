@@ -167,7 +167,15 @@ path when it cannot adopt a leftover. Do not retry or remove the leftover
 automatically.
 
 The per-attempt `LocalFile` layer owns each pinned path, source and stage
-through its local cookie. It validates metadata before acquiring a stage.
+through its local cookie. Construct the sealed values through `local_path`,
+`local_source` and `local_stage`. The descriptor constructors consume the
+open file and close it on error. The provider must release any separate
+guards or cookie entries on failure. On a normal close, consume the wrapper
+with `LocalPath.into_cookie`, `LocalSource.into_parts` or
+`LocalStage.into_parts` and release the resources returned. The constructors
+check the portable source header and regular-file lengths, but not Windows
+name validity, guard ownership, locks, identity or resume evidence. The
+provider validates those and validates metadata before acquiring a stage.
 The files layer verifies the payload and requires source `COMMIT` and FIN
 before calling `publish`. The provider must retain all guards through one
 replace and distinguish a known pre-replace refusal from `.Unknown`. The
