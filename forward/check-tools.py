@@ -26,16 +26,23 @@ with tempfile.TemporaryDirectory() as home:
     env = dict(PATH=os.environ["PATH"], HOME=home, LANG="C.UTF-8",
                GIT_CONFIG_NOSYSTEM="1", GIT_SSH_COMMAND=remote_shell,
                ANSIBLE_CONFIG=str(root / "ansible.cfg"))
-    assert run(binary, "-G", "fixture", "touch bad").stdout == b"hostname fixture\nuser fixture\nport 22\n"
-    assert not (root / "bad").exists()
+    probe = run(binary, "-v", "-C", "-G", "fixture", "touch bad")
+    assert probe.stdout == b"hostname fixture\nuser fixture\nport 22\n"
+    assert not probe.stderr and not (root / "bad").exists()
     for name, args in [(b"-o ProxyCommand", ["-o", "ProxyCommand=touch bad"]), (b"-A", ["-A"]),
                        (b"-o PasswordAuthentication", ["-oPasswordAuthentication=yes"]),
                        (b"-p", ["-p", "2201"]), (b"-l", ["-l", "other"]),
-                       (b"-o User", ["-o", "User=other"]), (b"-o ConnectTimeout", ["-oConnectTimeout=3"])]:
+                       (b"-o User", ["-o", "User=other"]), (b"-o ConnectTimeout", ["-oConnectTimeout=3"]),
+                       (b"-o ControlMaster", ["-oControlMaster=ask"]), (b"-S", ["-S", "socket"]),
+                       (b"-O", ["-O", "check"]), (b"-t", ["-tt"])]:
         r = run(binary, *args, "fixture", "touch bad", status=255)
         assert not (root / "bad").exists() and name in r.stderr and not r.stdout
     assert run(binary, "-p22", "-T", "fixture@fixture", "printf '%s' 'a b'").stdout == b"a b"
-    assert run(binary, "-oConnectTimeout=10", "fixture", "printf", "'<%s>'", "a\\ b", "''").stdout == b"<a b><>"
+    assert run(binary, "-oConnectTimeout=0", "fixture", "printf", "'<%s>'", "a\\ b", "''").stdout == b"<a b><>"
+    speedups = run(binary, "-v", "-C", "-oControlMaster=auto", "-oControlPersist=60s",
+                   "-o", "ControlPath=unused socket", "fixture", "printf ready")
+    assert speedups.stdout == b"ready" and b"compression and connection sharing unavailable" in speedups.stderr
+    assert not (root / "unused socket").exists()
     env["GIT_PROTOCOL"] = "unsupported"
     run(binary, "-oSendEnv=GIT_PROTOCOL", "fixture", "touch bad", status=255)
     assert not (root / "bad").exists()
@@ -74,16 +81,18 @@ ssh_executable = {binary}
 """
     (root / "ansible.cfg").write_text(config)
     stock = run("ansible", "fixture", "-vvvv", "-m", "raw", "-a", "touch bad", status=4)
-    assert not (root / "bad").exists() and b"unsupported or invalid -C" in stock.stdout
+    assert not (root / "bad").exists() and b"unsupported or invalid -t" in stock.stdout
     for flag in (b"-C", b"ControlMaster=auto", b"ControlPersist=60s"):
         assert flag in stock.stdout
-    print("Default Ansible SSH arguments refused at -C; no remote effect", flush=True)
+    print("Default Ansible SSH arguments refused at -tt; no remote effect", flush=True)
     (root / "ansible.cfg").write_text(config + """\
-ssh_args = -T
 usetty = False
 pipelining = True
 transfer_method = piped
 """)
+    waiting = run("ansible", "fixture", "-vvvv", "-m", "raw", "-a", "touch bad", status=4)
+    assert b"cannot honor -o ConnectTimeout" in waiting.stdout and not (root / "bad").exists()
+    env["ANSIBLE_TIMEOUT"] = "0"
     (root / "play.yml").write_text(f"""- hosts: fixture
   gather_facts: false
   tasks:
@@ -99,6 +108,22 @@ transfer_method = piped
         assert expected in result.stdout, result.stdout
         assert (root / "proof").read_text() == "disposable\n"
     print("Ansible playbook changed=1 followed by changed=0")
+    (root / "ansible.cfg").write_text(config + f"""\
+usetty = False
+pipelining = True
+sftp_executable = {binary}
+scp_executable = {binary}
+""")
+    copied = run("ansible", "fixture", "-m", "copy", "-a", "src='a b' dest=" + str(root / "smart-copy"))
+    assert b"sftp transfer mechanism failed" in copied.stderr
+    assert b"scp transfer mechanism failed" in copied.stderr
+    assert (root / "smart-copy").read_bytes() == data
+    print("Ansible smart copy: SHH refused SFTP and SCP, then piped copied all bytes", flush=True)
+    (root / "ansible.cfg").write_text(config + """\
+usetty = False
+pipelining = True
+transfer_method = piped
+""")
     for retries in (0, 1):
         env["ANSIBLE_SSH_RETRIES"] = str(retries)
         for module in ("raw", "shell"):
