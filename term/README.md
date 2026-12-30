@@ -1,6 +1,6 @@
 # Terminal client and Linux worker (experiment)
 
-**Not reviewed for security. Use only in private test environments.** The standalone local fixture has no network listener, encryption or authentication. The connection layer owns all three.
+**Not reviewed for security. Use only in private test environments.** The standalone fixtures use local stream pairs or a test-only loopback peer, without authentication. The production connection layer owns listening, encryption and authentication.
 
 ## Integration
 
@@ -24,6 +24,42 @@ The Windows interactive client retains one `winconsole.Console` across reconnect
 - A new authorized writer replaces the previous one and sets the size. Its input, including Ctrl-C, goes to the PTY; no local predictive echo. A read-only viewer has no input or resize rights. One writer, viewer and history fetch may run together. Device/generation plus a fresh writer lease bind reconnects. A worker reports the exact PTY write offset, including short writes. Only the unaccepted suffix may resume. A receipt proves PTY acceptance, not program execution.
 - On reconnect the worker draws the current screen before live output. Slow readers get replacement screens instead of a growing display queue. A separate 128 MiB memory ring holds PTY bytes; a history request emits explicit missing ranges if it has wrapped.
 - No timer ends a known running, background or stopped job. The default detached idle limit is seven days. Set `SHH_IDLE_DAYS=never` or a positive day count up to 3650 on the daemon before creation. Expiry requires a shell prompt marker (OSC 133 B), no subsequent input/output, foreground shell and no other detected session processes. If uncertain, keep the terminal. Stop an unwanted terminal explicitly. A worker is independent of the connection and daemon process, not its service cgroup or the machine. A service manager that stops an entire cgroup needs a separate worker scope or service.
+
+## One-shot command PTY
+
+The command dispatcher owns the authenticated `exec` opener, `exec` and `terminal` grants, cancellation and durable request claim. Do not call `serve_command` on a retry, an attach, a status query or a duplicate request. For direct execution supply the checked program and exact argument vector. For an existing shell-string request supply the account shell as `program` and `["-c", script]` as `args`.
+
+```blood
+pub enum CommandOutcome { Exit(u8), Signal(u8), Unknown }
+pub struct CommandLaunch { pub program: str; pub args: Vec<str>; pub size: u64 }
+pub struct CommandCompletion { pub outcome: CommandOutcome; pub stopped: bool }
+pub fn serve_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
+    record: CommandOutcome -> bool) -> CommandCompletion
+    needs { term.Sys, std.sys.Net, std.sys.Process, std.sys.Fs }
+
+pub fn CommandClient.open(force: bool) -> CommandClient
+    needs { term.Sys, term.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+    fails { std.sys.IoError }
+pub fn CommandClient.size(c: CommandClient) -> u64
+pub fn run_command(mut c: CommandClient, mut stream: link.Stream) -> CommandOutcome
+    needs { term.Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native }
+pub fn CommandClient.close(move c: CommandClient) -> bool
+    needs { term.Sys, term.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+```
+
+- Prepare the local client before submitting. Include `c.size()` (rows shifted left 16 plus columns) in the tracked opener. `force=true` is Linux `-tt`, including piped input or a PTY on stdin with captured stdout. The caller owns `-t` fallback, result reporting and the deferred close even on refusal. Windows console wiring and redirected Windows handles are not tested by this fixture.
+- The caller passes an accepted stream to each pump. Keep the stream open while the existing connection recovers; bounded queues preserve bytes without starting a second job. A real close/reset or a readable cancellation fd stops the command. `-1` means no cancellation fd. The client never commits a result without both a complete typed frame and a clean stream finish. There is no session ID or resume route.
+- The worker PTY merges stdout and stderr. The client writes those bytes to stdout only. Input is full-duplex and local pipe EOF stops reads without closing the PTY or injecting a byte. Use ordinary exec for exact pipe EOF semantics. No local echo, durable transcript or input replay.
+- The Linux one-shot helper owns its descendants and is not registered as a login terminal. The supervisor closes its control pipe on cancellation and reaps only that helper. A `stopped` result means the call never released a launch or the exact helper confirmed that it closed the PTY and had no children left. This is live teardown evidence, not a persistent receipt after a daemon crash. Unknown outcome does not prove cleanup, and `stopped` does not mean the command succeeded. `record` persists observed exit/signal before the final frame; returning false sends no definitive result. Lost reply leaves the client Unknown, while the caller may still have the record for `status`.
+
+Run the one-shot fixture where the worker and fixture executable are siblings, as an ordinary user:
+
+```sh
+unshare --user --map-current-user --keep-caps --mount --propagation private \
+  --pid --fork --mount-proc python3 -B term/tests/command_pty.py build/term-local
+```
+
+The fixture uses the real worker and local pump with a synthetic login account and two closed loopback endpoints. It gates both directions for 30 seconds without resetting the stream; it does not simulate QUIC migration or verify production command-ledger dispatch.
 
 ## Linux worker registration
 

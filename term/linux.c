@@ -113,6 +113,17 @@ int32_t shh_term_nonblock(int32_t fd) {
 int32_t shh_term_close(int32_t fd) { return close(fd); }
 int32_t shh_term_end(int32_t fd) { return shutdown(fd, SHUT_WR); }
 
+int32_t shh_term_hungup(int32_t fd) {
+    struct pollfd p = {.fd = fd, .events = POLLRDHUP};
+    int rc = poll(&p, 1, 0);
+    if (rc < 0) return errno != EINTR;
+    return (p.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) != 0;
+}
+
+int32_t shh_term_ignore_pipe(void) { return signal(SIGPIPE, SIG_IGN) == SIG_ERR ? -1 : 0; }
+
+int32_t shh_term_isatty(int32_t fd) { return isatty(fd); }
+
 static int result(ssize_t n) {
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return -2;
     return (int)n;
@@ -156,9 +167,9 @@ uint64_t shh_term_size(int32_t fd) {
 // A guard retains only the tty and a pipe: even SIGKILL closes the write end.
 static int guard_pipe = -1;
 static pid_t guard;
-int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
-    if (!isatty(0) || !isatty(1) || guard_pipe >= 0) return -1;
-    int tty = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+static int raw_tty(const char *path, const uint8_t *reset, uint64_t len) {
+    if (guard_pipe >= 0) return -1;
+    int tty = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     struct termios saved;
     int fds[2];
     if (tty < 0) return -1;
@@ -188,6 +199,17 @@ int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
     }
     guard_pipe = fds[1];
     return tty;
+}
+
+int32_t shh_term_raw(const uint8_t *reset, uint64_t len) {
+    if (!isatty(0) || !isatty(1)) return -1;
+    return raw_tty("/dev/tty", reset, len);
+}
+
+// Ansible can supply a tty as stdin without a controlling terminal or tty stdout.
+int32_t shh_term_raw_input(void) {
+    if (!isatty(0)) return -1;
+    return raw_tty("/proc/self/fd/0", (const uint8_t *)"", 0);
 }
 
 int32_t shh_term_restore(void) {

@@ -1,0 +1,161 @@
+namespace term
+
+/// A checked one-shot exec launch. For shell strings the caller supplies the
+/// account shell as program and exactly ["-c", script] as args.
+pub struct CommandLaunch {
+    pub program: str
+    pub args: Vec<str>
+    pub size: u64
+}
+
+@derive(Copy, Eq)
+pub enum CommandOutcome { Exit(u8), Signal(u8), Unknown }
+
+pub struct CommandCompletion {
+    pub outcome: CommandOutcome = .Unknown
+    pub stopped: bool = false
+}
+
+priv const COMMAND_EXIT: u8 = 24
+priv const COMMAND_SIGNAL: u8 = 25
+priv const COMMAND_STOPPED: str = "shh command PTY stopped\n"
+
+priv fn command_result(h: Header) -> CommandOutcome {
+    if h.length != 0 || h.number > 255 { return .Unknown }
+    if h.kind == COMMAND_EXIT { return .Exit(h.number.to_u8()) }
+    if h.kind == COMMAND_SIGNAL && h.number != 0 { return .Signal(h.number.to_u8()) }
+    .Unknown
+}
+
+priv fn worker_result(mut out: std.bytes.Bytes, status: pty.ExitStatus) -> bool {
+    match status {
+        .Exited(n) => notice(mut out, COMMAND_EXIT, n.to_u64()),
+        .Signaled(n) => notice(mut out, COMMAND_SIGNAL, n.to_u64()),
+        .Unknown => return false,
+    }
+    true
+}
+
+priv fn stop_adopted() -> i32 needs { Sys, std.sys.Fs } {
+    loop {
+        let state = Sys.reap()
+        if state == 2 { continue }
+        if state == 1 {
+            for pid in (children("self") ?? []) { let _ = Sys.stop_child(pid) }
+        }
+        return state
+    }
+}
+
+priv fn reap_command() -> bool needs { Sys, std.sys.Fs } {
+    loop {
+        let state = stop_adopted()
+        if state <= 0 { return state == 0 }
+        let _ = Sys.poll([], 0, 10)
+    }
+}
+
+priv fn command_input(mut inbox: std.bytes.Bytes, mut keys: std.bytes.Bytes, child: pty.Pty) -> bool
+    needs { pty.PtySys } {
+    while inbox.len() >= HEADER && keys.is_empty() {
+        let h = header(inbox.view_of())
+        if h.length > MAX_INPUT { return false }
+        if inbox.len() < HEADER + h.length { break }
+        if h.kind == SIZE && h.length == 0 && valid_size(h.number) {
+            if (try child.resize(command_size(h.number))).is_err() { return false }
+        } else if h.kind == INPUT && h.number == 0 && h.length > 0 {
+            keys.push_bytes(inbox.view_of()[HEADER..HEADER + h.length])
+        } else { return false }
+        inbox.consume(HEADER + h.length)
+    }
+    true
+}
+
+priv fn command_size(size: u64) -> pty.WinSize {
+    pty.WinSize.new((size >> 16).to_u16(), (size & 65535).to_u16())
+}
+
+priv fn command_worker_pump(mut child: pty.Pty) -> bool needs { Sys, pty.PtySys, std.sys.Fs, std.os.Libc } {
+    let master = child.wait_handle().as_raw_fd() ?? return false
+    if Sys.nonblock(master) != 0 { return false }
+    let inbox = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    defer { inbox.zeroize(); keys.zeroize() }
+    let output = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let exited = false
+    while true {
+        if Sys.hungup(0) != 0 || Sys.hungup(1) != 0 { return false }
+        if !exited && child.try_wait().is_some() { exited = true }
+        if exited {
+            if stop_adopted() < 0 { return false }
+            if child.is_eof() && output.is_empty() { return true }
+        }
+        if !exited && !command_input(mut inbox, mut keys, child) { return false }
+        let mask: u32 = 0
+        if !exited && inbox.len() < CHUNK { mask |= 1 }
+        if !output.is_empty() { mask |= 8 }
+        if !child.is_eof() && output.len() < CHUNK { mask |= 16 }
+        if !exited && !keys.is_empty() { mask |= 32 }
+        let poll = Sys.poll([0, 1, if child.is_eof() { -1 } else { master }], mask, 50)
+        if poll < 0 { return false }
+        if poll & 1 != 0 {
+            let n = receive(0, mut inbox)
+            if n == 0 || n == -1 { return false }
+        }
+        if poll & 8 != 0 && !flush(1, mut output) { return false }
+        if poll & 16 != 0 {
+            data.clear()
+            let _ = child.read_some(mut data) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                std.sys.IoError { .. } => return false,
+            }
+            let at: u64 = 0
+            while at < data.len() {
+                let end = std.num.min(at + CHUNK, data.len())
+                frame(mut output, OUTPUT, 0, data.view_of()[at..end])
+                at = end
+            }
+        }
+        if poll & 32 != 0 {
+            let n = Sys.write(master, keys.view_of())
+            if n > 0 { keys.consume(n.to_u64()) }
+            if n == -1 { keys.truncate_zeroize(0) }
+        }
+    }
+    false
+}
+
+/// Invoked by the installed worker executable, with a private pipe in each
+/// direction. Losing the supervisor closes these pipes even on SIGKILL.
+pub fn command_worker_main(args: Vec<str>) -> u8
+    needs { Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 || Sys.adopt() != 0 || Sys.hungup(0) != 0 { return 255 }
+    let size = std.num.parse_u64(args[1]) ?? 0
+    if !valid_size(size) || args[2].is_empty() { return 255 }
+    let options = account_options(account(2), command_size(size)) ?? return 255
+    // spawn_io can still abort a newly created helper while wiring its pipes.
+    // Do not spawn a PTY until the launcher has successfully taken ownership.
+    let go = [0u8; 1]
+    if Sys.poll([0], 1, 5000) != 1 || Sys.hungup(0) != 0 || Sys.read(0, mut go) != 1 || go[0] != 1 { return 255 }
+    let child = pty.Pty.spawn(args[2], args.slice(3, args.len()), options) ?? return 255
+    let drained = Sys.ignore_pipe() == 0 && Sys.nonblock(0) == 0 && Sys.nonblock(1) == 0 &&
+        command_worker_pump(mut child)
+    let status = child.kill_and_close()
+    let empty = reap_command()
+    if !empty || (try std.sys.Stdio.write_err_bytes_no_sigpipe(COMMAND_STOPPED)).is_err() { return 255 }
+    if !drained { return 0 }
+    let result = std.bytes.Bytes.new()
+    if !worker_result(mut result, status) { return 255 }
+    while !result.is_empty() {
+        if Sys.poll([1], 2, 1000) != 2 || !flush(1, mut result) { return 255 }
+    }
+    0
+}
+
+test "command exit 255 is not a failure or a signal" {
+    assert command_result(Header { kind: COMMAND_EXIT, number: 255, length: 0 }) == .Exit(255)
+    assert command_result(Header { kind: COMMAND_SIGNAL, number: 15, length: 0 }) == .Signal(15)
+    assert command_result(Header { kind: COMMAND_SIGNAL, number: 0, length: 0 }) == .Unknown
+    assert command_result(Header { kind: COMMAND_EXIT, number: 0, length: 1 }) == .Unknown
+}

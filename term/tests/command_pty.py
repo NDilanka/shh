@@ -1,0 +1,298 @@
+"""One-shot command PTY checks in a disposable user/mount/PID namespace."""
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import socket
+import subprocess as sp
+import tempfile
+import termios
+import threading
+import time
+
+from managed import bind
+from terminal import Terminal
+
+
+def wait(predicate, seconds=5):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not observed"
+        time.sleep(0.02)
+
+
+def line(pipe, expected):
+    assert select.select([pipe], [], [], 5)[0], expected
+    got = pipe.readline()
+    assert got == expected, (got, expected)
+
+
+class Bridge:
+    """Keep the sockets alive during a blackout; never simulate reconnect by replaying."""
+
+    def __init__(self, left, right):
+        self.forward = threading.Event()
+        self.forward.set()
+        self.paused = threading.Event()
+        self.stop = threading.Event()
+        self.sockets = (left, right)
+        self.thread = threading.Thread(target=self.copy, daemon=True)
+        self.thread.start()
+
+    def copy(self):
+        a, b = self.sockets
+        readers = [a, b]
+        try:
+            while readers and not self.stop.is_set():
+                if not self.forward.is_set():
+                    self.paused.set()
+                    self.forward.wait(0.05)
+                    continue
+                for src in select.select(readers, [], [], 0.05)[0]:
+                    dst = b if src == a else a
+                    data = src.recv(16384)
+                    if data:
+                        dst.sendall(data)
+                    else:
+                        dst.shutdown(socket.SHUT_WR)
+                        readers.remove(src)
+        except OSError as e:
+            if not self.stop.is_set() and e.errno not in (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN):
+                raise
+        finally:
+            a.close()
+            b.close()
+
+    def close(self):
+        self.stop.set()
+        self.forward.set()
+        for sock in self.sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        self.thread.join(3)
+        assert not self.thread.is_alive()
+
+    def pause(self):
+        self.paused.clear()
+        self.forward.clear()
+        assert self.paused.wait(2)
+
+
+def listener():
+    sock = socket.socket()
+    sock.settimeout(4)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    return sock
+
+
+@contextlib.contextmanager
+def command(script, interactive=False, input_tty=False):
+    with listener() as left, listener() as right:
+        host = sp.Popen([exe, "command-host", str(left.getsockname()[1]), script],
+                        stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE, bufsize=0)
+        client = term = None
+        master = slave = -1
+        try:
+            call = [exe, "command-client", str(right.getsockname()[1])]
+            if interactive:
+                term = Terminal(call)
+                client = term.proc
+            else:
+                if input_tty:
+                    master, slave = pty.openpty()
+                    before = termios.tcgetattr(slave)
+                client = sp.Popen(call, stdin=slave if input_tty else sp.PIPE,
+                                  stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0)
+            a, _ = left.accept()
+            b, _ = right.accept()
+            a.settimeout(3)
+            b.settimeout(3)
+            with contextlib.closing(Bridge(a, b)) as bridge:
+                yield host, client, term or master, bridge
+            if input_tty and client.poll() is not None:
+                wait(lambda: termios.tcgetattr(slave) == before)
+        finally:
+            if term:
+                term.close()
+            if client and client.poll() is None:
+                client.kill()
+                client.wait(timeout=3)
+            if host.poll() is None:
+                try:
+                    host.wait(timeout=4)
+                except sp.TimeoutExpired:
+                    host.kill()
+                    host.wait(timeout=3)
+            if master >= 0:
+                os.close(master)
+                os.close(slave)
+
+
+def outcomes():
+    for code in (0, 17, 255):
+        with command(f"exit {code}") as (host, child, _, _):
+            stdout, stderr = child.communicate(timeout=5)
+            assert child.returncode == host.wait(timeout=5) == code, (stderr, host.stderr.read())
+            assert not stdout and stderr == f"exit {code}\n".encode(), stderr
+    with command("kill -TERM $$") as (host, child, _, _):
+        stdout, stderr = child.communicate(timeout=5)
+        assert child.returncode == host.wait(timeout=5) == 143
+        assert not stdout and stderr == b"signal 15\n", stderr
+    print("ok: exact exits 0, 17, 255 and signal 15")
+
+
+def prompt(home):
+    prompt = home / "prompt.py"
+    prompt.write_text(
+        "import os, termios\n"
+        "old = termios.tcgetattr(0)\n"
+        "quiet = termios.tcgetattr(0)\n"
+        "quiet[3] &= ~termios.ECHO\n"
+        "termios.tcsetattr(0, termios.TCSANOW, quiet)\n"
+        "try:\n"
+        " os.write(2, b'Prompt:\\n')\n"
+        " value = input()\n"
+        "finally:\n"
+        " termios.tcsetattr(0, termios.TCSANOW, old)\n"
+        "assert value == 'not-a-secret'\n"
+        "os.write(1, b'out\\n')\n"
+        "os.write(2, b'err\\n')\n"
+        "raise SystemExit(42)\n"
+    )
+    for input_tty in (False, True):
+        with command("exec python3 prompt.py", input_tty=input_tty) as (host, child, master, _):
+            line(child.stdout, b"Prompt:\r\n")
+            if input_tty:
+                os.write(master, b"not-a-secret\n")
+            else:
+                child.stdin.write(b"not-a-secret\n")
+                child.stdin.flush()
+            assert child.wait(timeout=5) == host.wait(timeout=5) == 42
+            assert child.stdout.read() == b"out\r\nerr\r\n"
+            assert child.stderr.read() == b"exit 42\n"
+            if input_tty:
+                assert not select.select([master], [], [], 0)[0], "input echoed to local tty"
+    print("ok: -tt, open pipe and input-only tty, merged stdout/stderr, live no-echo prompt, exit 42")
+
+
+def interactive(home):
+    with command("stty size; exec sleep 60", interactive=True) as (host, child, term, _):
+        term.until(b"24 80\r\n")
+        term.send(b"\x03")
+        assert child.wait(timeout=5) == host.wait(timeout=5) == 130
+        term.until(b"signal 2")
+    (home / "vim-test").write_text("one-shot screen\n")
+    with command("exec vim.tiny -Nu NONE -n -i NONE vim-test", interactive=True) as (host, child, term, _):
+        term.until(b"\x1b[?1049h")
+        term.until(b"one-shot screen")
+        term.resize(32, 93)
+        term.send(b":!stty size > dims.tmp; mv dims.tmp dimensions\r")
+        wait(lambda: (home / "dimensions").exists())
+        assert (home / "dimensions").read_text() == "32 93\n"
+        term.until(b"Press ENTER")
+        term.send(b"\r")
+        term.send(b":q!\r")
+        assert child.wait(timeout=5) == host.wait(timeout=5) == 0
+        term.until(b"\x1b[?1049l")
+    print("ok: Ctrl-C goes to the remote PTY; Vim alternate screen and 32×93 resize")
+
+
+def lease_held(path):
+    if not path.exists():
+        return False
+    with path.open("rb") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError as e:
+            if e.errno != errno.EAGAIN:
+                raise
+            return True
+
+
+def blackout(home, seconds, kill_host=False):
+    job = home / "escaped.py"
+    job.write_text(
+        "import fcntl, os, time\n"
+        "if os.fork(): os._exit(0)\n"
+        "os.setsid()\n"
+        "if os.fork(): os._exit(0)\n"
+        "with open('escaped-lock','w') as f:\n"
+        " fcntl.flock(f,fcntl.LOCK_EX)\n"
+        " while True: time.sleep(1)\n"
+    )
+    script = ("python3 escaped.py </dev/null >/dev/null 2>&1; "
+              "exec 8>direct-lock; flock -x 8; "
+              "printf '%s\\n' \"$$\" >> starts; echo 'command-ready'; "
+              "while read -r line; do printf 'same:%s:%s\\n' \"$$\" \"$line\"; done")
+    with command(script, interactive=True) as (host, child, term, bridge):
+        term.until(b"command-ready")
+        direct, escaped = home / "direct-lock", home / "escaped-lock"
+        wait(lambda: lease_held(direct) and lease_held(escaped))
+        pid = (home / "starts").read_text().strip()
+        bridge.pause()
+        if seconds:
+            time.sleep(seconds)
+        assert child.poll() is None and host.poll() is None and lease_held(direct) and lease_held(escaped)
+        bridge.forward.set()
+        term.send(b"continue\r")
+        term.until(f"same:{pid}:continue".encode())
+        if kill_host:
+            host.kill()
+            assert host.wait(timeout=5) == -signal.SIGKILL
+            assert child.wait(timeout=5) == 255
+        else:
+            child.kill()
+            assert child.wait(timeout=5) == -signal.SIGKILL
+            assert host.wait(timeout=5) == 255
+            assert host.stderr.read() == b"stopped\nunknown\n"
+        wait(lambda: not lease_held(direct) and not lease_held(escaped) and not Path("/proc", pid).exists())
+        assert (home / "starts").read_text().splitlines() == [pid]
+    (home / "starts").unlink()
+    print(f"ok: {seconds}s blackout retained the same command; {'supervisor' if kill_host else 'client'} SIGKILL cleared both jobs")
+
+
+def lost_final(home):
+    script = "printf 'once\\n' >> effects; echo begin; read -r token <gate; exit 17"
+    os.mkfifo(home / "gate")
+    with command(script) as (host, child, _, bridge):
+        line(child.stdout, b"begin\r\n")
+        bridge.pause()
+        with (home / "gate").open("w") as gate:
+            gate.write("release\n")
+        line(host.stderr, b"record\n")
+        line(host.stderr, b"exit 17\n")
+        bridge.close()
+        assert child.wait(timeout=5) == 255
+        assert child.stderr.read() == b"unknown\n"
+        assert host.wait(timeout=5) == 17
+    assert (home / "effects").read_bytes() == b"once\n"
+    print("ok: lost final reply reported Unknown, host observed 17, one effect")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("--blackout", type=int, default=30)
+    args = parser.parse_args()
+    if os.getpid() != 1 or os.getuid() == 0:
+        raise RuntimeError("requires private user, mount and PID namespaces as an ordinary user")
+    exe = args.fixture.resolve(strict=True)
+    with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
+        home = Path(tmp)
+        passwd = home / "passwd"
+        passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}:fixture:{home}:/bin/sh\n")
+        bind(passwd, "/etc/passwd")
+        outcomes()
+        prompt(home)
+        interactive(home)
+        blackout(home, args.blackout)
+        blackout(home, 0, kill_host=True)
+        lost_final(home)

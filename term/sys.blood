@@ -12,6 +12,9 @@ pub shareable extern service Sys {
     priv fn nonblock(fd: i32) -> i32 = "shh_term_nonblock";
     priv fn close(fd: i32) -> i32 = "shh_term_close";
     priv fn end(fd: i32) -> i32 = "shh_term_end";
+    priv fn hungup(fd: i32) -> i32 = "shh_term_hungup";
+    priv fn ignore_pipe() -> i32 = "shh_term_ignore_pipe";
+    priv fn isatty(fd: i32) -> i32 = "shh_term_isatty";
     priv fn read(fd: i32, mut data: [u8]) -> i32 = "shh_term_read";
     priv fn write(fd: i32, data: [u8]) -> i32 = "shh_term_write";
     priv fn poll(fds: [i32], events: u32, ms: i32) -> i32 = "shh_term_poll";
@@ -20,6 +23,7 @@ pub shareable extern service Sys {
 
 pub extern service Tty {
     priv fn raw(reset: [u8]) -> i32 = "shh_term_raw";
+    priv fn raw_input() -> i32 = "shh_term_raw_input";
     priv fn restore() -> i32 = "shh_term_restore";
 }
 
