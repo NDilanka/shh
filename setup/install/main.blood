@@ -102,5 +102,11 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } { execute(std.os.args()) }
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = []
+        for raw in std.os.args_bytes() {
+            args.push(raw.to_str() ?? return fail_install("invalid UTF-8 argument. Nothing changed."))
+        }
+        execute(args)
+    }
 }
