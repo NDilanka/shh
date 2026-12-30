@@ -13,6 +13,7 @@ pub struct CancelRequest {
     pub claimant: Attempt,
     pub quiet_ns: u64,
     pub drain_ns: u64,
+    pub expires_ns: u64,
 }
 
 @derive(Copy)
@@ -20,6 +21,12 @@ pub enum CancelResult {
     Active,
     Stopped,
     Unconfirmed,
+}
+
+@derive(Copy)
+pub enum CopyAdmission {
+    Normal,
+    ConflictOnly,
 }
 
 /// Only the network loop can check silence and wake one exact blocked stream.
@@ -82,7 +89,7 @@ priv enum Admission {
     Changed,
 }
 
-priv fn reserve(w: Writers, a: Attempt, claim: Claim) -> Admission {
+priv fn reserve(w: Writers, a: Attempt, claim: Claim, mode: CopyAdmission) -> Admission {
     if a.handler == 0 { return .Busy }
     w.slots.with { mut slots =>
         for i in 0..slots.len() {
@@ -98,8 +105,10 @@ priv fn reserve(w: Writers, a: Attempt, claim: Claim) -> Admission {
             // A missed 5 s keepalive can leave 10 s between authenticated packets.
             return Admission.Wait(CancelRequest {
                 old: slots[i].owner, claimant: a, quiet_ns: 12_000_000_000, drain_ns: 2_000_000_000,
+                expires_ns: std.perf.now_ns() + CLAIM_NS,
             })
         }
+        if mode is .ConflictOnly { return Admission.Busy }
         slots.push(Slot { claim: claim.clone(), owner: a, stage: FileId { dev: 0, ino: 0 },
             phase: .Opening, pending: .None })
         Admission.Open
@@ -120,6 +129,7 @@ pub fn fence(w: Writers, request: CancelRequest) -> bool {
     w.slots.with { mut slots =>
         for i in 0..slots.len() {
             if reserved(slots[i], request) && slots[i].phase is .Receiving {
+                if std.perf.now_ns() >= request.expires_ns { return false }
                 slots[i].phase = .Fencing
                 return true
             }

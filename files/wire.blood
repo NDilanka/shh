@@ -10,6 +10,8 @@ pub enum Error {
     Unsafe,
     Busy,
     InUse,
+    NotAdmitted,
+    Superseded,
     Version,
     Hash,
     Denied,
@@ -49,6 +51,14 @@ priv const FILE_VERSION: u8 = 2
 priv const READY: u8 = 8
 priv const WAITING: u8 = 9
 priv const IN_USE: u8 = 10
+priv const NOT_ADMITTED: u8 = 11
+
+/// Authenticated RESET_STREAM on the exact upload stream, after confirmed fencing.
+pub const SUPERSEDED_RESET: u64 = 0x53484801
+
+pub fn copy_reset_error(code: Option<u64>) -> Error {
+    if code is .Some(n) && n == SUPERSEDED_RESET { .Superseded } else { .Disconnected }
+}
 
 priv fn buffer(n: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()

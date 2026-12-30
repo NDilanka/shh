@@ -154,7 +154,8 @@ priv fn observed(root: std.os.DirFd, item: Selection) -> Proof needs { std.os.Li
         Error.Denied => Proof { code: CHECK_DENIED },
         Error.Changed => Proof { code: CHECK_CHANGED },
         Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Unsafe
-        | Error.Busy | Error.InUse | Error.Version | Error.Hash => Proof { code: CHECK_UNKNOWN },
+        | Error.Busy | Error.InUse | Error.NotAdmitted | Error.Superseded
+        | Error.Version | Error.Hash => Proof { code: CHECK_UNKNOWN },
     }
 }
 
@@ -170,7 +171,8 @@ priv fn final_code(root: std.os.DirFd, item: Selection, proof: Proof) -> u8 need
         Error.Denied => return CHECK_DENIED,
         Error.Changed | Error.Unsafe => return CHECK_CHANGED,
         Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch
-        | Error.Busy | Error.InUse | Error.Version | Error.Hash => return CHECK_UNKNOWN,
+        | Error.Busy | Error.InUse | Error.NotAdmitted | Error.Superseded
+        | Error.Version | Error.Hash => return CHECK_UNKNOWN,
     }
     CHECK_OK
 }

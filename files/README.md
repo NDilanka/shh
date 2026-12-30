@@ -148,8 +148,9 @@ adapter, not file code, owns authentication, freshness and cancellation.
   any writes. A newer client refused by an old host may see 403 instead:
   report denied access or incompatible version. Never fall back to writing.
 - After a top-level regular upload header, the sender supplies its 32-byte
-  source token followed by SHA-256 of the raw source path. It must wait for
-  `READY` (8) before sending hashes or data. `IN_USE` (10) is a definite
+  source token followed by SHA-256 of the raw source path. Every top-level
+  upload waits for `READY` (8) before sending hashes, data, or tree entries.
+  `IN_USE` (10) is a definite
   no-write refusal, `CHANGED` (7) signals a mismatch. Show `files.message`
   for `Error.InUse` or `Error.Changed`, exit 255, without a second unknown
   message. A lost final receipt remains unknown.
@@ -162,12 +163,25 @@ adapter, not file code, owns authentication, freshness and cancellation.
 - The network loop drains pending input, validates the exact handles and
   requires fresh claimant RX (at most 2 s old). Return `.Active` immediately
   if the old connection has not been silent for `request.quiet_ns` (12 s).
+  `request.expires_ns` is set once on the same monotonic clock (15 s from
+  reservation). Return `.Unconfirmed` at the earlier of that deadline or
+  2 s after the claimant's last confirmation, without fencing.
   Otherwise call `files.fence(writers, request)` before interrupting the
   exact old stream. A false result forbids cancellation. `Committing` wins
   against fencing; only one competing handler can reserve a handover.
+- For a reserved worker slot dispatch `files.serve_guarded_mode(mut stream,
+  request, access, writers, attempt, .ConflictOnly)`. It cannot start a new
+  upload or accept a folder. A non-upload is refused with 429; an ineligible
+  upload returns `NOT_ADMITTED` (11), `Error.NotAdmitted`, exit 255 with
+  `Busy. Nothing started.` The successor uses normal job capacity after the
+  old handler exits.
 - Return `.Stopped` only after that handler has fully exited within
   `request.drain_ns` (2 s). Return `.Unconfirmed` on uncertainty. Only a
   fenced and confirmed stop may be reported to the old client as superseded.
+  Send it as authenticated RESET_STREAM code `files.SUPERSEDED_RESET`
+  (`0x53484801`) for that exact file stream. On the client pass the validated
+  code to `files.copy_reset_error`; only `Error.Superseded` carries the
+  definite outcome. It did not publish the destination.
   If undeliverable, that client reports an unconfirmed outcome. The
   successor still needs the kernel lock and must recheck the stage identity,
   `user.shh.upload` ownership tag, source marker and every reused block.
