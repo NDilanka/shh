@@ -1,0 +1,174 @@
+namespace forward
+
+priv fn stopped(move h: HostPorts) needs { Posix } {
+    loop {
+        assert h.stop()
+        match move h.close() {
+            .None => return,
+            .Some(rest) => h = move rest,
+        }
+    }
+}
+
+priv fn open_slot(mut client: link.Stream, mut host: link.Stream, mut state: HostPorts, index: u8, now: u64) -> u64
+    needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    let frame: Vec<u8> = [10, 0, 4, index, 0, 0, 8]
+    client.send(frame)?
+    let .Want { id, .. } = state.step(mut host, now)? else { fail .Protocol }
+    id
+}
+
+test "unanswered and stale admission decisions cannot consume a reused port or freeze a peer" {
+    provide { std.sys.Host, Posix } {
+        let root = std.r#test.TempDir.with_prefix("steps")?
+        defer root.close_quiet()
+        let r = route("-L", "0:${root.path()}/target")?
+        let target = Listener.open(r.destination)?
+        defer target.close()
+        let (client, host) = link.pair()?
+        defer host.close()
+        defer client.close()
+        let p = link.Principal { device: "a", generation: 1, rights: ["forward.local", "forward.unix"] }
+        client.open(r.kind(), r.params()?)?
+        let req = host.request(p)?
+        let initial = HostPorts.start(req, r, [])?
+        let .Some(h) = initial.close() else { assert false; return }
+        defer stopped(move h)
+        h.attach(mut host, req, r, [])?
+        assert client.reply()? is .Accept
+        let first = open_slot(mut client, mut host, mut h, 0, 1)?
+        let interests: Vec<PortInterest> = []
+        assert h.interests(host, mut interests) is .Some(5000000001)
+        assert interests.len() == 1 && interests[0].read && !interests[0].write
+        assert h.step(mut host, 100)? is .Idle
+        let other = open_slot(mut client, mut host, mut h, 1, 200)?
+        assert h.active() == 2 && h.admit(other, p, r, [], 201)
+        assert h.step(mut host, 202)? is .Progress
+        assert h.connected(other)
+        assert h.step(mut host, 5000000001)? is .Progress
+        assert !h.live(first) && h.live(other)
+        client.send(b"\x0f\0\x01\0")?
+        let _ = h.step(mut host, 5000000002)?
+        let next = open_slot(mut client, mut host, mut h, 0, 5000000003)?
+        assert next != first && !h.admit(first, p, r, [], 5000000004)
+        assert !h.reject(first) && !h.disconnect(first) && h.live(next)
+        assert h.reject(next) && !h.live(next)
+        assert h.disconnect(other) && h.active() == 0
+    }
+}
+
+test "reattach checks current owner, generation, route, ports and version without losing the listener" {
+    provide { std.sys.Host, Posix } {
+        let r = route("-D", "0")?
+        let p = link.Principal { device: "a", generation: 1, rights: ["forward.dynamic"] }
+        let (a, b) = link.pair()?
+        defer a.close()
+        defer b.close()
+        a.open(r.kind(), r.params()?)?
+        let req = b.request(p)?
+        let h = HostPorts.start(req, r, [80])?
+        defer stopped(move h)
+        h.attach(mut b, req, r, [80])?
+        assert a.reply()? is .Accept
+        h.detach()
+        for i in 0..6 {
+            let (client, host) = link.pair()?
+            defer host.close()
+            defer client.close()
+            let who = p.clone()
+            if i == 0 { who.device = "other" }
+            if i == 1 { who.generation += 1 }
+            let candidate = if i == 2 { route("-D", "5678")? } else { route("-D", "0")? }
+            let ports: Vec<u16> = if i == 3 { [81] } else { [80] }
+            let params = candidate.params()?
+            if i == 4 { params[0] = 0 }
+            client.open(candidate.kind(), params)?
+            let next = host.request(who)?
+            let result: Option<()> = try h.attach(mut host, next, candidate, ports)
+            if i == 5 {
+                assert result.is_some() && client.reply()? is .Accept
+            } else {
+                assert result.is_none() && client.reply()? is .Refuse { .. }
+            }
+        }
+    }
+}
+
+test "stalled readers consuming every extra window leave a working block for another device" {
+    provide { std.sys.Host, Posix } {
+        let root = std.r#test.TempDir.with_prefix("stalled")?
+        defer root.close_quiet()
+        let r = route("-L", "0:${root.path()}/target")?
+        let target = Listener.open(r.destination)?
+        defer target.close()
+        let (a, b) = link.pair()?
+        defer a.close()
+        defer b.close()
+        let p = link.Principal { device: "first", generation: 1, rights: ["forward.local", "forward.unix"] }
+        a.open(r.kind(), r.params()?)?
+        let req = b.request(p)?
+        let full = HostPorts.start(req, r, [])?
+        defer stopped(move full)
+        full.attach(mut b, req, r, [])?
+        assert a.reply()? is .Accept
+        for i in 0..128 {
+            let id = open_slot(mut a, mut b, mut full, i.to_u8(), 1)?
+            assert full.admit(id, p, r, [], 2)
+            let _ = full.step(mut b, 3)?
+            assert full.connected(id)
+            let _ = full.step(mut b, 4)?
+            let ready = read_exact(mut a, 5)?
+            assert ready.view_of()[0] == 11 && ready.view_of()[3] == i.to_u8()
+        }
+        let payload = Vec.filled<u8>(32771, 100)
+        payload[0] = 12
+        payload[1] = 128
+        payload[2] = 0
+        for i in 0..128 {
+            payload[3] = i.to_u8()
+            let window = full.slots[i].window
+            for _j in 0..window {
+                a.send(payload)?
+                for _k in 0..3 {
+                    let _ = full.step(mut b, 5)?
+                    let events = [watch(a.borrow().raw_fd(), true, false)]
+                    wait(mut events, 0)?
+                    if events[0].readable() { let _ = read_exact(mut a, 4)? }
+                }
+            }
+        }
+        let (c, d) = link.pair()?
+        defer c.close()
+        defer d.close()
+        p.device = "second"
+        c.open(r.kind(), r.params()?)?
+        let other = d.request(p)?
+        let h = HostPorts.start(other, r, [])?
+        defer stopped(move h)
+        h.attach(mut d, other, r, [])?
+        assert c.reply()? is .Accept
+        let id = open_slot(mut c, mut d, mut h, 0, 10)?
+        assert h.admit(id, p, r, [], 11)
+        let _ = h.step(mut d, 12)?
+        let _ = h.step(mut d, 13)?
+        let reply = read_exact(mut c, 5)?
+        assert reply.view_of().eq(b"\x0b\0\x02\0\x01")
+        let fds: Vec<i32> = []
+        defer { for i in 0..fds.len() { close_fd(mut fds[i]) } }
+        for i in 0..129 {
+            let fd = Posix.accept(target.fd)?
+            fds.push(fd)
+            if i == 128 {
+                c.send(b"\x0c\0\x02\0x")?
+                let _ = h.step(mut d, 14)?
+                let _ = h.step(mut d, 15)?
+                let data: [u8; 1] = [0]
+                assert Posix.read(fd, mut data)? == 1 && data[0] == 120
+                assert Posix.write(fd, b"y")? == 1
+                for _i in 0..4 { let _ = h.step(mut d, 16)? }
+                let answer = read_exact(mut c, 9)?
+                assert answer.view_of().eq(b"\x0d\0\x01\0\x0c\0\x02\0y")
+            }
+        }
+    }
+}

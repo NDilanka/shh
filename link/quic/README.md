@@ -3,6 +3,7 @@
 One shared package for every platform. Source: [Blood v0.0.26, pkg/quic](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/quic), MIT (see LICENSE). Only the runtime files are included, not upstream tests, fixtures or build outputs.
 
 Changes from upstream:
+- `Server.drain_rx_now(max)` consumes up to `max` UDP datagrams on the owning network loop. It reports `empty` only after a nonblocking receive finds no datagram. Process any resulting events before making a handoff decision; limit exhaustion or a socket error does not establish silence.
 - `quic_shim.c`: pace recovery after silence without changing ngtcp2's probe budget (see below). `Server.last_authenticated_rx_ns` exposes validated receive activity on the owning network loop.
 - `Client.migrate` switches a live UDP socket using ngtcp2 immediate migration and path validation. `drive_once` checks for replacement of a non-loopback IPv4 address every 250 ms, only following a single unambiguous private replacement. No automatic multi-interface or IPv6 selection. Linux temporary missing routes count as lost packets, not clean stream completion.
 - `types.blood`, `endpoint.blood`: explicit client bind address, loopback by default. `Client.connect_bound` consumes a pre-bound UDP socket, keeping the source port reserved during relay setup.

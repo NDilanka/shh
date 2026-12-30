@@ -119,7 +119,16 @@ child cannot start. A generated ID counts just like a caller-supplied one.
 `status`, duplicate IDs, `forward.client` and `forward.tool` (Git, rsync,
 Ansible) do not allocate claims. Neither does a terminal session.
 
-At capacity the host refuses new claims with code 507. `submit` writes
+Before admission, `forward.is_status(request)` recognizes only the exact
+read-only `exec` query. If the job pool is full, call
+`forward.refuse_busy(mut stream)` instead of dispatching a new job. It sends
+503 and drains the client FIN without touching the ledger. Only a complete
+pre-acceptance 503 gives `submit` the `Busy` outcome (`"state":"busy"`).
+Report exit 255 with “host busy. This attempt did not start. Retry with the
+same request ID.” No automatic retry. This says nothing about an earlier
+ambiguous attempt. A cached receipt cannot report busy.
+
+At ledger capacity the host refuses new claims with code 507. `submit` writes
 `shh: command ledger full; the host must raise the limit without deleting
 claims` to the error descriptor and returns `Refused`. Existing ID queries
 and repeats still work. The host can explicitly call
@@ -203,13 +212,59 @@ valid alternative. The fixture injects one hard reset at the stream edge,
 establishes a fresh authenticated trial connection and counts the requests.
 It also tests a changed generation. It does not simulate a daemon restart.
 
-Params: direction byte (reverse = 1), then listener and destination, each a
+### Nonblocking server loop
+
+Use `forward.HostPorts.start(request, route, allowed_ports)` for one
+registration. Check `forward.forward_version(request)` before starting;
+refuse 400 `unsupported forward version; use v2 on both ends` for a mismatch.
+Use trusted current grants, never a peer-provided route. Keep SIGPIPE ignored.
+`h.attach(mut stream, request, route, allowed_ports)` performs a short
+blocking accept and reverse notice, then switches the stream to nonblocking.
+An attached, retired, differently owned, changed-generation or changed-route
+registration refuses without rebinding. Allowed ports must also match exactly.
+
+On the event loop call `h.step(mut stream, now_ns)` with monotonic nanoseconds:
+
+- `Idle`: `h.interests(stream, mut out)` appends borrowed `fd`, `read`, `write`
+  interests and returns the earliest absolute ns deadline, zero for local
+  work or `None` for no timer. Wait on them; do not spin or retain old fds.
+- `Want { id, port }`: check current permissions again, then
+  `h.admit(id, current_principal, route, allowed_ports, now_ns)` or `h.reject(id)`.
+  Admission initiates a nonblocking connection or a reverse OPEN. The loop
+  advances it. The decision and subsequent connect each get five seconds.
+  An unanswered request is not repeated; expiry or rejection fails just that
+  caller (reset or negative SOCKS reply). Only loopback and private Unix
+  paths; no DNS or third-machine destination.
+- `Progress`: keep driving. `h.live(id)`, `h.connected(id)`, `h.active()` and
+  `h.disconnect(id)` track individual clients. Use `(registration, id)` as
+  the handle, never the reusable wire slot. `Finished` retires the listener.
+
+On a stream interruption call `h.detach()` and close the old stream.
+Reauthenticate before attaching another. Removal, expiry or permanent stop:
+close the stream and call `h.stop()` until cleanup is confirmed. `h.close()`
+consumes only a stopped registration; otherwise `Some(h)` returns ownership.
+Retry failed path cleanup separately; do not report removal prematurely.
+
+One step performs one immediate poll, at most one incoming frame, outgoing
+frame and accept, and a bounded round-robin pass over 256 slots. The Linux
+process pool for HostPorts limits registrations to 64 and connections to
+1,024. Each connected flow has independent credit. Reserve one receive
+block per flow plus seven extra for up to 128 flows; allocation is on demand.
+No more than 1,920 × 32,767 payload bytes (under 60 MiB) queued for targets,
+excluding per-listener frames, allocator overhead, kernel and transport buffers.
+At capacity additional OPENs wait for a reservation before `Want`; existing
+flows retain their minimum credit. The blocking helper is for standalone
+fixtures, not this server pool.
+
+Params: version byte 2, direction byte (reverse = 1), then listener and destination, each a
 big-endian u16 port, byte path length and path. A reverse listener replies
 with its actual u16 port after acceptance. Payload records use the same header
 as commands; byte one of the body identifies one of 256 sockets. Tags 10–15
-are OPEN (u16 target port), READY, DATA, CREDIT, FIN and CLOSE. One credit per
-direction bounds outstanding data; drain before crediting. CLOSE must cross
-both ways before slot reuse. FIN closes only one writing half.
+are OPEN (u16 target port, u8 receive window), READY (u8 receive window),
+DATA, CREDIT, FIN and CLOSE. OPEN and READY grant 1–8 blocks. An empty CREDIT
+returns one drained block. A nonzero byte grants that many *additional*
+blocks, up to 255 total. CLOSE must cross both ways before slot reuse.
+FIN closes only one writing half after all queued data reaches the socket.
 
 ## Jump API
 

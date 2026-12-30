@@ -1,0 +1,113 @@
+namespace forward
+
+test "only a complete read-only exec query can use reserved capacity" {
+    provide { std.sys.Host } {
+        let id = "0123456789abcdef0123456789abcdef"
+        let principal = link.Principal { device: "test", generation: 1, rights: ["exec", "terminal"] }
+        for value in ["!$id", " $id", " $id\x01true\0", "!$id\x01true\0", "!${id}0",
+            "!0123456789abcdef0123456789abcdeF", "!short", "", "\x01true\0", "\0true\0"] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            client.open("exec", std.bytes.of_str(value))?
+            let request = host.request(principal)?
+            assert is_status(request) == (value == "!$id")
+        }
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        client.open("terminal", envelope(id, b"")?)?
+        assert !is_status(host.request(principal)?)
+    }
+}
+
+test "busy is a pre-acceptance refusal only, not a stored command outcome" {
+    provide { std.sys.Host, Posix } {
+        let id = "0123456789abcdef0123456789abcdef"
+        let principal = link.Principal { device: "test", generation: 1, rights: ["exec"] }
+        for accepted in [false, true] {
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            if accepted { host.accept()? }
+            host.refuse(503, "host busy")?
+            let result: Option<Outcome> = try submit(mut client, id, ["true"], false, -1, 1, 2)
+            if accepted { assert result.is_none() }
+            else {
+                assert result is .Some(.Busy)
+                assert !is_status(host.request(principal)?)
+            }
+        }
+        assert result_json(id, .Busy) == "{\"id\":\"$id\",\"state\":\"busy\"}"
+        assert decode(encode(.Busy)) == .Unknown
+    }
+}
+
+priv fn admission_trial(mut host: link.Stream, stage: u64, root: str)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Process, Posix } fails { Error, std.sys.IoError } {
+    let principal = link.Principal { device: "test", generation: 1, rights: ["exec"] }
+    let request = host.request(principal)?
+    if stage == 0 {
+        // Forward the refusal but lose its FIN. A parsed 503 alone is insufficient.
+        let (lost, peer) = link.pair()?
+        defer lost.close()
+        defer peer.close()
+        lost.refuse(503, "host busy")?
+        let frame = std.bytes.Bytes.new()
+        while peer.read(mut frame, 1024)? != 0 {}
+        host.send(frame.view_of())?
+    } else if stage == 1 {
+        refuse_busy(mut host)?
+    } else {
+        serve_request_limited(mut host, request, "/bin/sh", root, 1)?
+    }
+}
+
+test "lost busy reply stays unknown, complete busy leaves the one receipt for a same-ID retry" {
+    provide { std.sys.Host, Posix, std.tasks.PoolTasks } {
+        let store = std.r#test.TempDir.with_prefix("claims")?
+        defer store.close_quiet()
+        let effects = std.r#test.TempDir.with_prefix("effects")?
+        defer effects.close_quiet()
+        let path = "${effects.path()}/starts"
+        let id = "0123456789abcdef0123456789abcdef"
+        let queue = std.sync.Channel.new<link.Stream>(1)
+        defer queue.close_drain { move extra => extra.close() }
+        let dir = Posix.store(std.bytes.of_str("${store.path()}\0"))
+        assert dir >= 0
+        defer close_fd(mut dir)
+        for stage in 0..5 {
+            let (client, server) = link.pair()?
+            match move queue.try_send(move server) {
+                .Ok(_) => (),
+                .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+                    extra.close()
+                    client.close()
+                    assert false
+                    return
+                }
+            }
+            let root = store.path().clone()
+            scope {
+                let worker = fork {
+                    let host = queue.recv() catch { std.sync.ChannelClosed { .. } => fail Error.Io }
+                    defer host.close()
+                    admission_trial(mut host, stage, root) catch { std.sys.IoError { .. } => fail Error.Io, _ => ? }
+                }
+                defer { assert worker.join().is_ok() }
+                defer client.close()
+                let ticket = if stage == 0 { "1123456789abcdef0123456789abcdef" } else { id }
+                let result = if stage == 2 { status(mut client, id)? } else {
+                    submit(mut client, ticket, ["printf x >> '$path'"], true, -1, 1, 2) ?? .Unknown
+                }
+                if stage < 3 {
+                    assert result == (if stage == 1 { Outcome.Busy } else { Outcome.Unknown })
+                    assert !std.sys.Fs.exists(path)? && Posix.count(dir, 2) == 0
+                } else {
+                    assert result == .Exit(0)
+                    assert std.sys.Fs.read_text(path)? == "x" && Posix.count(dir, 2) == 1
+                }
+            }
+        }
+    }
+}
