@@ -12,6 +12,7 @@ Experiment only. Private test networks only. Never falls back to SSH.
   shh NAME -- PROGRAM [ARG...] Run literal arguments
   shh NAME 'shell text'        Run one shell string
   shh cp FROM TO               Copy with exactly one NAME:path
+  shh cp --check FROM TO       Compare current regular-file contents, read only
   shh -N -L PORT:HOST:PORT NAME  Forward a loopback port
 
 Scripts: put --result-fd N and --request ID before NAME for commands.
@@ -116,8 +117,14 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
         } else { id.clone() }
     }
     let login = handshake.lookup(root, name) ?? {
+        if cmd.action is .CheckCopy(_) { return show_check(.Unreachable) }
         let _ = report(cmd, job, .None)
         return error("$name is not paired or its record is unreadable. Nothing sent. Check the name or use shh pair $name.")
+    }
+    if cmd.action is .CheckCopy(plan) {
+        let session = handshake.dial(login, local) ?? return show_check(.Unreachable)
+        defer session.close(0, "done")
+        return show_check(check_copy(mut session, plan) ?? .Unreachable)
     }
     if job.is_empty() { return feature(cmd, login, local) }
     let session = handshake.dial(login, local) ?? {

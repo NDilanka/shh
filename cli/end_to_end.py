@@ -331,6 +331,42 @@ def exercise(host, client, stack, commands_only, seconds):
     client.run("cp", "mybox:file", "received")
     require((client.home / "received").read_bytes() == payload, "wrong download")
     print(f"shh cp  |  {len(payload)} bytes matched on upload and download", flush=True)
+    fixed_atime = 1_600_000_000_000_000_000
+    paths = (client.home / "source", client.home / "received", share / "file")
+    for path in paths:
+        os.utime(path, ns=(fixed_atime, path.stat().st_mtime_ns))
+
+    def stamps():
+        return [(s.st_ino, s.st_size, s.st_atime_ns, s.st_mtime_ns, s.st_ctime_ns)
+                for s in (path.stat() for path in paths)]
+
+    before = stamps()
+    require(client.run("cp", "--check", "source", "mybox:file").stdout == b"content matches now\n",
+            "upload comparison did not confirm current bytes")
+    require(client.run("cp", "--check", "mybox:file", "received").stdout == b"content matches now\n",
+            "download comparison did not confirm current bytes")
+    client.run("pair", "read-only", data=host.run("invite", "--allow", "file.read",
+                                                "--root", "/home/test/share").stdout)
+    require(client.run("cp", "--check", "read-only:file", "received").stdout == b"content matches now\n",
+            "download comparison incorrectly required write permission")
+    denied = client.run("cp", "--check", "source", "read-only:file", expected=255)
+    require(denied.stdout == b"no permission for a read-only comparison\n",
+            "upload comparison did not require write permission")
+    unreachable = client.run("cp", "--check", "source", "absent:file", expected=255)
+    require(unreachable.stdout == b"peer unreachable\n", "comparison did not identify an unpaired peer")
+    absent = client.run("cp", "--check", "mybox:file", "absent-file", expected=255)
+    require(b"inconclusive" in absent.stdout and not (client.home / "absent-file").exists(),
+            "comparison created a missing destination")
+    require(stamps() == before and list(share.iterdir()) == [share / "file"],
+            "comparison changed file metadata or created a stage")
+    different = bytes([payload[0] ^ 1]) + payload[1:]
+    (client.home / "received").write_bytes(different)
+    before = stamps()
+    result = client.run("cp", "--check", "mybox:file", "received", expected=1)
+    require(result.stdout == b"content differs now\n" and stamps() == before,
+            "comparison did not report a same-size mismatch without changes")
+    require((client.home / "received").read_bytes() == different, "comparison replaced the mismatch")
+    print("shh cp --check  |  equal, different, denied and unreachable; no copy or file changes", flush=True)
 
     listener = client.start("-N", "-L", f"{port}:{dest}", "mybox", stdin=sp.DEVNULL)
     stack.callback(stop, listener)
