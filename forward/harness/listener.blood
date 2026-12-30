@@ -1,0 +1,42 @@
+namespace forward.harness
+
+priv fn retire(move state: forward.HostPorts) needs { forward.Posix } {
+    loop {
+        let _ = state.stop()
+        match move state.close() {
+            .None => return,
+            .Some(owned) => state = move owned,
+        }
+    }
+}
+
+priv fn drive_ports(mut state: forward.HostPorts, mut stream: link.Stream, request: link.Request,
+    route: forward.Route, allow: Vec<u16>)
+    needs { forward.Posix, std.sys.Net, std.sys.Process, std.sys.Clock } fails { forward.Error, std.sys.IoError } {
+    let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail forward.Error.Io }
+    defer guard.restore()
+    state.attach(mut stream, request, route, allow)?
+    loop {
+        let now = std.sys.Clock.now()
+        match state.step(mut stream, now)? {
+            .Want { id, .. } => { let _ = state.admit(id, request.principal, route, allow, now) },
+            .Idle => {
+                let events: Vec<forward.PortInterest> = []
+                let deadline = state.interests(stream, mut events)
+                let timeout = if deadline is .Some(ns) {
+                    if ns <= now { 0 } else { ((ns - now + 999999) / 1000000).to_i32() }
+                } else { -1 }
+                forward.wait_ports(events, timeout)?
+            }
+            .Progress => (),
+            .Finished => return,
+        }
+    }
+}
+
+pub fn listener(mut stream: link.Stream, request: link.Request, route: forward.Route, allow: Vec<u16>)
+    needs { forward.Posix, std.sys.Net, std.sys.Process, std.sys.Clock } fails { forward.Error, std.sys.IoError } {
+    let state = forward.HostPorts.start(request, route, allow)?
+    defer retire(move state)
+    drive_ports(mut state, mut stream, request, route, allow)?
+}

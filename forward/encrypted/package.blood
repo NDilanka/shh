@@ -6,7 +6,7 @@ Package {
         // Blood keeps the first occurrence of libcrypto. Link TLS users first.
         Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true },
         Dep { name: "quic", caps: [.Net, .Clock, .Fs], allow_ffi: true },
-        Dep { name: "forward.harness", caps: [.Env, .Fs, .Net, .Process, .Stdio, .Scheduler], allow_ffi: true },
+        Dep { name: "forward.harness", caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Scheduler], allow_ffi: true },
         Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
         Dep { name: "trial", caps: [.Net, .Clock, .Fs, .Scheduler], allow_ffi: true },

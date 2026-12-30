@@ -45,11 +45,11 @@ def network(pid):
 
 
 @contextlib.contextmanager
-def cable():
+def cable(lifetime=600):
     require(os.getpid() == 1 and os.getuid() != 0 and socket.if_nameindex() == [(1, "lo")],
             "expected a new private network and PID namespace")
     peer = sp.Popen(["unshare", "--net", "--keep-caps", "sh", "-ec",
-                     "ip link set lo up; echo ready; exec sleep 600"], stdout=sp.PIPE)
+                     'ip link set lo up; echo ready; exec sleep "$1"', "sh", str(lifetime)], stdout=sp.PIPE)
     try:
         require(peer.stdout.readline() == b"ready\n", "second private network unavailable")
         ip("link", "set", "lo", "up")

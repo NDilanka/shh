@@ -67,12 +67,23 @@ Use a fresh 32-character lowercase hexadecimal request ID. If omitted, SHH gener
 | `"state":"exit","code":255` | Remote exit, including 255. Propagate every code exactly. |
 | `"state":"signal","signal":15` | Killed by signal 15. Process status 143. |
 | `"state":"connection"` | No submission on this attempt. A failed query says nothing about an earlier submission. |
+| `"state":"busy"` | Host refused this attempt before acceptance. Retry only with the same request ID. It says nothing about a previous attempt. |
 | `"state":"refused"` or `"state":"not_started"` | Access refused or launch failed. Check rights or the program. |
 | `"state":"running"` or `"state":"unknown"` | No final answer. Check status again, never replay the command. |
 
 SHH errors return 255 with a diagnostic on stderr, never fake program output. After submission, a lost reply, partial JSON or failed result write is **unknown**. Query the original ID; do not retry based on a missing result. Removal is not complete until owned workers and listeners stop and the removed device loses its attachments.
 
 `shhd --listen IP:PORT --claim-limit N` sets the host-wide command record limit (default 4096, maximum 65536), including abandoned requests and other devices. At capacity, new commands are refused. Status queries still work. Check the records in `$HOME/.shhd/commands` on the host. Once safe to interrupt active work, restart with the same home and port and a higher limit. **Do not delete, rotate or truncate records.** Repeating a command with a fresh ID may repeat its effects.
+
+## Concurrent work
+
+One paired device can run up to 32 regular jobs, and a host can admit up to 96. This includes active command, terminal attachment and copy handlers. A detached terminal worker does not occupy a handler. The oldest 16 devices have two protected places each, including devices whose removal is still pending. The other places are shared. `shhd devices` identifies devices using only the shared pool. Status, terminal list, forward setup, and matching upload handover use separately bounded paths.
+
+A confirmed busy result means this attempt did not start. No queue will run it later. If a refusal did not arrive, that is not proof of no effect. Use the same command request ID and look up its status. A copy does not retry automatically. A replacement upload must be an explicit, matching restart. It cannot inherit a partial until the receiver confirms that the older writer has stopped.
+
+An active download holds a local lock. A second download to that file exits 255 without writing to it. Let the original finish or stop it deliberately before retrying. The guarded upload and download protocol requires compatible versions at both ends.
+
+A device may keep up to 32 loopback listeners and the daemon up to 64. An idle listener does not hold a handler. The host allows at most 256 forwarded connections, and no single device can occupy more than 128. This preview still grants **one forwarding target per device**; it does not grant a range of remote ports.
 
 ## Private integration test
 
@@ -83,6 +94,11 @@ python3 cli/end_to_end.py --check-isolation
 python3 cli/end_to_end.py --commands-only
 python3 cli/end_to_end.py
 python3 -B cli/check_registry.py
+python3 -B cli/check_capacity.py --jobs 96 --rounds 5
+blood build remote.slow.main -o build/slow
+python3 -B cli/check_net_load.py
+python3 -B cli/check_killed_upload.py
+python3 -B cli/check_busy_recovery.py --seconds 60
 ```
 
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.

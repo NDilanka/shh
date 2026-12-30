@@ -1,7 +1,7 @@
 namespace forward
 
 @derive(Copy, Eq)
-pub enum Outcome { Exit(u8), Signal(u8), Refused, NotStarted, Running, Unknown }
+pub enum Outcome { Exit(u8), Signal(u8), Busy, Refused, NotStarted, Running, Unknown }
 
 pub fn valid_id(id: str) -> bool {
     if id.len() != 32 { return false }
@@ -17,6 +17,7 @@ pub fn result_json(id: str, outcome: Outcome) -> str {
     let item = match outcome {
         .Exit(code) => "\"exit\",\"code\":$code",
         .Signal(number) => "\"signal\",\"signal\":$number",
+        .Busy => "\"busy\"",
         .Refused => "\"refused\"",
         .NotStarted => "\"not_started\"",
         .Running => "\"running\"",
@@ -28,13 +29,17 @@ pub fn result_json(id: str, outcome: Outcome) -> str {
 priv fn put(fd: i32, data: [u8]) needs { Posix } fails { Error } {
     let at: u64 = 0
     while at < data.len() {
-        let n = Posix.write(fd, data[at..]) catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                fail .Io
+        let n = if std.os.target() is .Windows {
+            Posix.win_write(fd, data[at..])
+        } else {
+            Posix.write(fd, data[at..]) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    fail .Io
+                }
             }
         }
-        if n == 0 { fail .Io }
+        if n <= 0 { fail .Io }
         at += n.to_u64()
     }
 }
@@ -52,7 +57,8 @@ priv fn encode(outcome: Outcome) -> Vec<u8> {
         .Signal(number) => [2, number],
         .NotStarted => [3, 0],
         .Running => [4, 0],
-        .Unknown => [5, 0],
+        // Capacity is only authoritative in a refusal before acceptance.
+        .Unknown | .Busy => [5, 0],
         .Refused => [6, 0],
     }
 }

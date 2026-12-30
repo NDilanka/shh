@@ -1,0 +1,322 @@
+namespace forward
+
+@derive(Copy)
+pub enum PortStep {
+    Idle
+    Want { id: u64, port: u16 }
+    Progress
+    Finished
+}
+
+@derive(Copy)
+pub struct PortInterest {
+    pub fd: i32
+    pub read: bool
+    pub write: bool
+}
+
+priv const DECISION_NS: u64 = 5_000_000_000
+priv const LISTENER_POOL: u32 = 0
+priv const BASE_POOL: u32 = 1
+priv const EXTRA_POOL: u32 = 2
+
+priv fn reserve_window(pool: u32, limit: i32) -> bool needs { Posix } {
+    if Posix.add(pool, 1) < limit { return true }
+    let _ = Posix.add(pool, -1)
+    false
+}
+
+pub fn Slot.release_window(mut s: Slot) needs { Posix } {
+    s.blocks.clear()
+    if s.ticket == 0 { return }
+    s.ticket = 0
+    let _ = Posix.add(BASE_POOL, -1)
+    if s.window > 1 { let _ = Posix.add(EXTRA_POOL, -1) }
+}
+
+pub linear struct HostPorts {
+    priv request: link.Request
+    priv route: Route
+    priv ports: Vec<u16>
+    priv listener: Listener
+    priv attached: bool = false
+    priv retired: bool = false
+    priv stopped: bool = false
+    priv next_id: u64 = 1
+    priv cursor: u64 = 0
+    priv incoming: Frame
+    priv outgoing: Frame
+    priv slots: Vec<Slot>
+    priv events: Vec<Event>
+}
+
+pub fn HostPorts.start(req: link.Request, route: Route, ports: Vec<u16>) -> HostPorts
+    needs { Posix } fails { Error } {
+    if !route.allowed(req) || route.dynamic == ports.is_empty() || ports.len() > SLOTS
+        || ports.contains(0) { fail .Refused }
+    if !reserve_window(LISTENER_POOL, 64) { fail .Refused }
+    errdefer { let _ = Posix.add(LISTENER_POOL, -1) }
+    let listener = if route.reverse { Listener.open(route.listener)? } else { Listener { path: [] } }
+    HostPorts { request: req.clone(), route: route.clone(), ports: ports.clone(), listener: move listener,
+        incoming: Frame.new(), outgoing: Frame.new(), slots: Vec.filled<Slot>(SLOTS, Slot.empty()),
+        events: Vec.filled<Event>(SLOTS + 2, watch(-1, false, false)) }
+}
+
+priv fn HostPorts.matches(h: HostPorts, current: link.Principal, route: Route, ports: Vec<u16>) -> bool {
+    if current.device != h.request.principal.device || current.generation != h.request.principal.generation
+        || !ports.view_of().eq(h.ports.view_of()) { return false }
+    let request = h.request.clone()
+    request.principal = current.clone()
+    route.allowed(request)
+}
+
+/// Called on the short setup handler, never inside step.
+pub fn HostPorts.attach(mut h: HostPorts, mut stream: link.Stream, req: link.Request,
+    route: Route, ports: Vec<u16>) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    if !forward_version(req) {
+        stream.refuse(400, "unsupported forward version; use v2 on both ends")?
+        fail .Refused
+    }
+    if h.attached || h.retired || req.kind != h.request.kind ||
+        !req.params.view_of().eq(h.request.params.view_of()) || !h.matches(req.principal, route, ports) {
+        stream.refuse(403, "forward not permitted")?
+        fail .Refused
+    }
+    stream.accept()?
+    if route.reverse {
+        let notice = std.bytes.Bytes.new()
+        notice.push_u16_be(h.listener.port)
+        stream.send(notice.view_of())?
+    }
+    stream.set_nonblocking(true)?
+    h.attached = true
+}
+
+priv fn Slot.live(s: Slot) -> bool { s.ticket != 0 }
+
+pub fn HostPorts.active(h: HostPorts) -> u64 {
+    let count: u64 = 0
+    for s in h.slots { if s.live() { count += 1 } }
+    count
+}
+
+priv fn HostPorts.find(h: HostPorts, id: u64) -> Option<u64> {
+    if id != 0 {
+        for i in 0..SLOTS {
+            if h.slots[i].ticket == id && h.slots[i].live() { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn HostPorts.live(h: HostPorts, id: u64) -> bool { h.find(id).is_some() }
+
+pub fn HostPorts.connected(h: HostPorts, id: u64) -> bool {
+    let i = h.find(id) ?? return false
+    h.slots[i].phase is .Copying
+}
+
+priv fn Slot.drop_client(mut s: Slot, reverse: bool) needs { Posix } {
+    if s.fd >= 0 { Posix.abort(s.fd) }
+    if reverse && (s.phase is .Held | .Opening) {
+        // No OPEN reached the remote end, so no peer can acknowledge CLOSE.
+        close_fd(mut s.fd)
+        s.release_window()
+        s = Slot.empty()
+    } else { s.end() }
+}
+
+pub fn HostPorts.reject(mut h: HostPorts, id: u64) -> bool needs { Posix } {
+    let i = h.find(id) ?? return false
+    if !(h.slots[i].phase is .Held) { return false }
+    h.slots[i].drop_client(h.route.reverse)
+    true
+}
+
+pub fn HostPorts.disconnect(mut h: HostPorts, id: u64) -> bool needs { Posix } {
+    let i = h.find(id) ?? return false
+    h.slots[i].drop_client(h.route.reverse)
+    true
+}
+
+pub fn HostPorts.admit(mut h: HostPorts, id: u64, current: link.Principal, route: Route,
+    ports: Vec<u16>, now_ns: u64) -> bool needs { Posix } {
+    let i = h.find(id) ?? return false
+    if !(h.slots[i].phase is .Held) { return false }
+    if now_ns >= h.slots[i].deadline || !h.matches(current, route, ports) {
+        let _ = h.reject(id)
+        return false
+    }
+    h.slots[i].deadline = std.u64.saturating_add(now_ns, DECISION_NS)
+    if route.reverse {
+        h.slots[i].phase = .Opening
+    } else {
+        let port = h.slots[i].port
+        h.slots[i].connect(route, ports, port)
+    }
+    h.slots[i].live()
+}
+
+pub fn HostPorts.detach(mut h: HostPorts) needs { Posix } {
+    for i in 0..SLOTS {
+        if h.slots[i].fd >= 0 {
+            Posix.abort(h.slots[i].fd)
+            close_fd(mut h.slots[i].fd)
+        }
+        h.slots[i].release_window()
+        h.slots[i] = Slot.empty()
+    }
+    h.incoming = Frame.new()
+    h.outgoing = Frame.new()
+    h.attached = false
+}
+
+pub fn HostPorts.stop(mut h: HostPorts) -> bool needs { Posix } {
+    if h.stopped { return true }
+    h.retired = true
+    if h.attached { h.detach() }
+    // On Linux close releases the sole descriptor even on EINTR. Never retry
+    // an fd number that could since have been reused. Path cleanup can retry.
+    close_fd(mut h.listener.fd)
+    if h.listener.inode != 0 && !Posix.unlink(h.listener.path, h.listener.inode) { return false }
+    h.listener.inode = 0
+    let _ = Posix.add(LISTENER_POOL, -1)
+    h.stopped = true
+    true
+}
+
+pub fn HostPorts.close(move h: HostPorts) -> Option<HostPorts> {
+    if !h.stopped { return .Some(move h) }
+    let HostPorts { .. } = move h
+    .None
+}
+
+priv fn Slot.control(s: Slot) -> bool {
+    s.phase is .Opening | .Accept || (s.phase is .Closing && !s.sent_close)
+        || (s.phase is .Copying && s.acknowledge > 0)
+}
+
+priv fn Slot.timed(s: Slot) -> bool { s.phase is .Waiting | .Held | .Dial | .Opening | .Pending }
+
+priv fn interest(mut out: Vec<PortInterest>, e: Event) {
+    if e.fd >= 0 { out.push(PortInterest { fd: e.fd, read: e.events & 1 != 0, write: e.events & 4 != 0 }) }
+}
+
+pub fn wait_ports(interests: Vec<PortInterest>, millis: i32) needs { Posix } fails { Error } {
+    let events: Vec<Event> = []
+    for item in interests { events.push(watch(item.fd, item.read, item.write)) }
+    let count = events.len()
+    wait(mut events.items.slice_mut(0, count), millis)?
+}
+
+/// Append borrowed poll interests. Zero means local work; other deadlines
+/// use the same monotonic nanosecond clock as step and admit.
+pub fn HostPorts.interests(h: HostPorts, stream: link.Stream, mut out: Vec<PortInterest>) -> Option<u64> {
+    if !h.attached { return .None }
+    let sending = h.outgoing.pending() || stream.pending()
+    let deadline: Option<u64> = .None
+    let free = false
+    if !h.incoming.finished {
+        for s in h.slots {
+            if s.phase is .Free { free = true; continue }
+            if !sending && s.control() { deadline = .Some(0) }
+            if s.timed() && s.deadline <= (deadline ?? s.deadline) { deadline = .Some(s.deadline) }
+            interest(mut out, s.events(!sending))
+        }
+        interest(mut out, watch(h.listener.fd, free, false))
+    }
+    interest(mut out, watch(stream.borrow().raw_fd(), !h.incoming.finished, sending || h.incoming.finished))
+    deadline
+}
+
+priv fn HostPorts.want(mut h: HostPorts, i: u64, now: u64) -> PortStep needs { Posix } {
+    if !reserve_window(BASE_POOL, 1024) {
+        h.slots[i].deadline = std.u64.saturating_add(now, 10_000_000)
+        return .Idle
+    }
+    let ticket = h.next_id
+    h.next_id = std.u64.saturating_add(ticket, 1)
+    h.slots[i].window = if reserve_window(EXTRA_POOL, 128) { WINDOW } else { 1 }
+    h.slots[i].ticket = ticket
+    h.slots[i].phase = .Held
+    h.slots[i].deadline = std.u64.saturating_add(now, DECISION_NS)
+    .Want { id: ticket, port: h.slots[i].port }
+}
+
+pub fn HostPorts.step(mut h: HostPorts, mut stream: link.Stream, now_ns: u64) -> PortStep
+    needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    if !h.attached || h.retired { return .Finished }
+    if h.next_id == std.u64.saturating_add(h.next_id, 1) { fail .Protocol }
+    let sending = h.outgoing.pending() || stream.pending()
+    let free = SLOTS
+    let result = PortStep.Idle
+    for i in 0..SLOTS {
+        if h.slots[i].timed() && !(h.slots[i].phase is .Waiting) && now_ns >= h.slots[i].deadline {
+            h.slots[i].drop_client(h.route.reverse)
+            result = .Progress
+        }
+        if h.slots[i].phase is .Free { free = i }
+        h.events[i] = h.slots[i].events(!sending)
+    }
+    h.events[SLOTS] = watch(h.listener.fd, free < SLOTS, false)
+    h.events[SLOTS + 1] = watch(stream.borrow().raw_fd(), !h.incoming.finished, sending)
+    wait(mut h.events.items.slice_mut(0, SLOTS + 2), 0)?
+    let wire = h.events[SLOTS + 1]
+    if wire.writable() && sending {
+        h.outgoing.send(mut stream)?
+        result = .Progress
+    }
+    if wire.readable() && !h.incoming.finished {
+        result = .Progress
+        if h.incoming.receive(mut stream)? {
+            let data = h.incoming.data.view_of()
+            if data.len() < PREFIX { fail .Protocol }
+            let i = data[HEADER].to_u64()
+            if data[0] == OPEN {
+                if h.route.reverse || !(h.slots[i].phase is .Free) || data.len() != PREFIX + 3 { fail .Protocol }
+                h.slots[i].port = std.bytes.load_u16_be(data, PREFIX)
+                h.slots[i].phase = .Waiting
+                h.slots[i].set_peer_window(data[PREFIX + 2])?
+                h.incoming.clear()
+            } else {
+                h.slots[i].receive(h.route.reverse, h.route, h.ports, data[0], data[PREFIX..])?
+                h.incoming.clear()
+            }
+        }
+    }
+    if h.incoming.finished {
+        stream.finish() catch { std.sys.IoError { kind: .WouldBlock, .. } => return .Idle, _ => ? }
+        h.retired = true
+        return .Finished
+    }
+    if free < SLOTS && h.events[SLOTS].readable() {
+        let client = Posix.accept(h.listener.fd) catch {
+            std.os.Errno { code } => {
+                if again(code) { return result }
+                fail .Io
+            }
+        }
+        h.slots[free] = Slot { fd: client, phase: .Waiting, port: h.route.destination.port, handshake: [] }
+        result = .Progress
+    }
+    let first = h.cursor
+    for index in 0..SLOTS {
+        let i = (first + index) % SLOTS
+        if h.slots[i].phase is .Waiting {
+            if now_ns >= h.slots[i].deadline && !(result is .Want { .. }) {
+                let ready = h.want(i, now_ns)
+                if ready is .Want { .. } { result = move ready }
+            }
+            continue
+        }
+        if h.slots[i].phase is .Free | .Held { continue }
+        let event = h.events[i]
+        h.slots[i].progress(event)
+        if !h.outgoing.pending() && !stream.pending() {
+            h.slots[i].emit(mut h.outgoing, i, event)
+            if h.outgoing.pending() { h.cursor = (i + 1) % SLOTS }
+        }
+        if result is .Idle && (event.ready != 0 || h.outgoing.pending() && !sending) { result = .Progress }
+    }
+    move result
+}

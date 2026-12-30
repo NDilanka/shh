@@ -8,7 +8,7 @@ priv layer Fixture(): Grant {
 test "wrong direction and unsafe roots are refused before accepting" {
     provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture } {
         let p = link.Principal { device: "test", generation: 1, rights: ["file.read"] }
-        for params in [bytes(b"\x01\x01work"), bytes(b"\x01\x02../out"), bytes(b"\x01\x02/abs"), bytes(b"\x02\x02path"), bytes(b"\x01\x03bad")] {
+        for params in [bytes(b"\x02\x01work"), bytes(b"\x02\x02../out"), bytes(b"\x02\x02/abs"), bytes(b"\x01\x02path"), bytes(b"\x02\x03bad")] {
             let (client, host) = link.pair()?
             defer client.close()
             defer host.close()
@@ -16,8 +16,30 @@ test "wrong direction and unsafe roots are refused before accepting" {
             let request = host.request(p)?
             let result: Option<()> = try serve(mut host, request, .None)
             assert result.is_none()
-            assert client.reply()? is .Refuse
+            let reply = client.reply()?
+            if params.byte(0) == 1 { assert reply is .Refuse { code: 426, .. } }
+            else { assert reply is .Refuse }
         }
+    }
+}
+
+test "a typed busy response is not a lost receipt and allows no data" {
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let p = parse(b"source", b"host:path")?
+        assert params(p)[0] == 2
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        host.send([WAITING])?
+        host.send(b"0123456789abcdef")?
+        host.send([IN_USE])?
+        host.finish()?
+        let busy = false
+        await_ready(mut client) catch { Error.InUse => { busy = true }, _ => ? }
+        assert busy
+        client.finish()?
+        assert std.bytes.eq(take(mut host, 16)?, b"0123456789abcdef")
+        expect_end(mut host)?
     }
 }
 

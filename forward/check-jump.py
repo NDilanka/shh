@@ -33,13 +33,13 @@ def target(root, boundary):
                     "-addext", "basicConstraints=critical,CA:FALSE", "-days", "1",
                     "-out", "leaf.pem", "-keyout", "private.pem"], check=True,
                    stderr=subprocess.DEVNULL)
-    marker = os.urandom(48)
+    marker = os.urandom(96)
     Path("marker").write_bytes(marker)
     with subprocess.Popen([lab, "target"], stdout=subprocess.PIPE) as c:
         try:
             port = int(line(c))
             print(base64.b64encode(Path("leaf.pem").read_bytes()).decode(),
-                  hashlib.sha256(marker).hexdigest(), flush=True)
+                  hashlib.sha256(marker[:48]).hexdigest(), hashlib.sha256(marker[48:]).hexdigest(), flush=True)
             # A datagram socketpair represents the only path between the two
             # namespaces. Neither side parses or terminates the QUIC traffic.
             with socket.socket(type=socket.SOCK_DGRAM) as edge:
@@ -50,14 +50,14 @@ def target(root, boundary):
                         packet = peer.recv(65535)
                         if not packet:
                             return
-                        assert marker not in packet
+                        assert marker[:48] not in packet and marker[48:] not in packet
                         (edge if peer is boundary else boundary).send(packet)
         finally:
             c.terminate()
 
 
-def exchange(root, boundary, c, wrong):
-    pem, digest = line(c).split()
+def exchange(root, boundary, c, wrong, resume=False):
+    pem, digest, second_digest = line(c).split()
     assert not (root / "private.pem").exists() and not (root / "marker").exists()
     trusted = root / "trusted.pem"
     if not wrong:
@@ -66,12 +66,14 @@ def exchange(root, boundary, c, wrong):
                        check=True)
     else:
         assert trusted.read_bytes() != base64.b64decode(pem)
-    with subprocess.Popen([lab, "origin"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as a:
+    with subprocess.Popen([lab, "resume" if resume else "origin"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as a:
         try:
             port = int(line(a))
             with socket.socket(type=socket.SOCK_DGRAM) as edge:
                 edge.bind((loopback, 0))
                 args = [fixture, "jump", str(port), str(edge.getsockname()[1])]
+                if resume:
+                    args.insert(1, "recover")
                 with subprocess.Popen(args, cwd=root / "middle", stdin=subprocess.PIPE,
                                       stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}) as b:
                     try:
@@ -79,13 +81,27 @@ def exchange(root, boundary, c, wrong):
                         ready = b.stderr.readline().split()
                         assert ready[0] == b"listening"
                         a.stdin.write(ready[1])
-                        a.stdin.close()
+                        a.stdin.flush()
+                        if not resume:
+                            a.stdin.close()
                         peer = None
                         sizes = []
+                        cut = False
                         deadline = time.monotonic() + 6
                         while time.monotonic() < deadline:
                             readable = select.select([edge, boundary, a.stdout], [], [], 1)[0]
                             if a.stdout in readable:
+                                if resume and not cut:
+                                    first = a.stdout.read(48)
+                                    assert hashlib.sha256(first).hexdigest().encode() == digest
+                                    b.stdin.write(b"cut")
+                                    b.stdin.flush()
+                                    assert select.select([b.stderr], [], [], 4)[0]
+                                    assert b.stderr.readline().split() == ready
+                                    a.stdin.write(b"1")
+                                    a.stdin.close()
+                                    cut = True
+                                    continue
                                 break
                             for side in readable:
                                 if side is edge:
@@ -96,11 +112,14 @@ def exchange(root, boundary, c, wrong):
                                 else:
                                     data = boundary.recv(65535)
                                     edge.sendto(data, peer)
-                                assert b"fixture-marker-request" not in data
+                                assert b"fixture-marker-request" not in data and b"fixture-next-request" not in data
                                 sizes.append(len(data))
                         assert a.wait(timeout=2) == (77 if wrong else 0)
                         answer = a.stdout.read()
-                        if wrong:
+                        if resume:
+                            assert cut and hashlib.sha256(answer).hexdigest().encode() == second_digest
+                            print("two fresh markers on one pinned C connection across a replaced outer stream")
+                        elif wrong:
                             assert not answer
                         else:
                             assert hashlib.sha256(answer).hexdigest().encode() == digest
@@ -124,14 +143,14 @@ else:
     with tempfile.TemporaryDirectory() as home:
         root = Path(home)
         (root / "middle").mkdir()
-        for wrong in [False, True]:
+        for wrong, resume in [(False, False), (True, False), (False, True)]:
             left, right = socket.socketpair(type=socket.SOCK_DGRAM)
             with left, right:
                 args = ["unshare", "--net", "--mount", "--propagation", "private",
                         sys.executable, __file__, lab, fixture, root, str(right.fileno())]
                 with subprocess.Popen(args, pass_fds=(right.fileno(),), stdout=subprocess.PIPE) as c:
                     try:
-                        exchange(root, left, c, wrong)
+                        exchange(root, left, c, wrong, resume)
                     finally:
                         if c.poll() is None:
                             left.send(b"")

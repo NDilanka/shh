@@ -76,10 +76,14 @@ Experiment only. Private test networks only.
     }
     if args.len() == 1 && args[0] == "devices" {
         let list = handshake.devices(root) ?? return host_error("cannot read devices. Check the host account and state directory.")
+        let protected = guaranteed(list)
         for d in list {
             let state = if d.pending { "cleanup pending" } else if d.revoked { "removed" } else { "active" }
             let rights = std.text.join(d.grant.rights, ",")
             std.sys.Stdio.write_out("${d.id} $state generation=${d.generation} rights=$rights last=${d.last_used}\n") ?? return 255
+            if !d.revoked && !protected.contains(d.generation) {
+                std.sys.Stdio.write_out("  shared capacity only; no guaranteed slots\n") ?? return 255
+            }
             if d.pending {
                 let removal = link.Revocation { device: d.id.clone(), generation: d.generation }
                 let ids = pending_workers(root, removal) ?? return host_error("cleanup pending. Cannot read terminal registry.")
