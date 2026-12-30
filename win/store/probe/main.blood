@@ -1,0 +1,57 @@
+namespace storeprobe
+
+priv fn prepare(root: str, alias: str) -> u8
+    needs { std.sys.Net, handshake.OpenSSL, handshake.ClientStore }
+    fails { std.sys.IoError, handshake.Error } {
+    let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move sink)
+    let port = std.sys.Net.local_port(sink)?
+    let der = handshake.leaf(handshake.random_key()?)?
+    let invite = handshake.random_key()?
+    let encoder = cbor.Encoder.new()
+    encoder.array(5)
+    encoder.u64(1)
+    encoder.text("127.0.0.1")
+    encoder.u64(port.to_u64())
+    encoder.bytes(der)
+    encoder.bytes(invite)
+    let text = std.enc.base64_str(encoder.finish(), .UrlNoPad)
+    let result = try handshake.prepare(root, alias, "shh1:$text")
+    if std.sys.Net.readable(sink)? != 0 { return 4 }
+    let .Ok(login) = result else { return 1 }
+    let saved = handshake.lookup(root, alias)?
+    if saved.der != login.der || saved.seed != login.seed || !saved.invite.is_empty() { return 5 }
+    // Simulate process loss before the pairing reply. No dial or automatic retry.
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, winstore.Native, winstore.WindowsStore, handshake.OpenSSL } {
+        let args = std.os.args()
+        if args.len() != 3 { return 64 }
+        if args[0] == "root" {
+            let root = winstore.default_root() ?? return 1
+            return if args[1] == root { 0 } else { 1 }
+        }
+        if args[0] == "prepare" {
+            let status: Option<u8> = try prepare(args[1], args[2])
+            return status.unwrap_or(2)
+        }
+        if args[0] == "lookup" {
+            let login = handshake.lookup(args[1], args[2]) ?? return 1
+            return if login.invite.is_empty() && login.seed.len() == 32 { 0 } else { 5 }
+        }
+        let input = std.sys.Stdio.read_all_bytes(16385) ?? return 65
+        if args[0] == "reserve" {
+            handshake.ClientStore.reserve(args[1], args[2], input) catch {
+                handshake.Error.Refused => return 1,
+                handshake.Error.Identity | handshake.Error.Protocol | handshake.Error.Unknown |
+                    handshake.Error.Busy | handshake.Error.TimedOut => return 2,
+            }
+            return 0
+        }
+        if args[0] != "read" { return 64 }
+        let record = handshake.ClientStore.read(args[1], args[2]) ?? return 1
+        if record.view_of().eq(input.view_of()) { 0 } else { 3 }
+    }
+}

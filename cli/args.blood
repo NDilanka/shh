@@ -9,6 +9,7 @@ priv enum Action {
     Exec { argv: Vec<str>, shell: bool, id: str, fd: i32 }
     Status(str)
     Copy { source: str, destination: str }
+    CheckCopy(files.Plan)
     Forward(str)
 }
 
@@ -69,7 +70,12 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
         }
         at += 2
     }
-    if at == 0 && args.len() == 3 && args[0] == "cp" {
+    if at == 0 && args.len() == 4 && args[0] == "cp" && args[1] == "--check" {
+        let plan = files.parse(args[2], args[3]) ?? return .None
+        if !alias(plan.alias) { return .None }
+        return .Some(Command { host: plan.alias.clone(), action: .CheckCopy(move plan) })
+    }
+    if at == 0 && args.len() == 3 && args[0] == "cp" && args[1] != "--check" {
         if args[1].is_empty() || args[2].is_empty() { return .None }
         let host = match (copy_host(args[1]), copy_host(args[2])) {
             (.Some(h), .None) | (.None, .Some(h)) => h.clone(),

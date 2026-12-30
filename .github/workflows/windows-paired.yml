@@ -1,0 +1,49 @@
+name: Windows paired client
+
+on:
+  push:
+    branches: [main, droid/windows-paired]
+    paths: ['win/**', 'cli/**', 'forward/**', 'term/**', 'link/**', 'workspace.blood', 'package.lock', '.github/workflows/windows-paired.yml']
+  pull_request:
+    paths: ['win/**', 'cli/**', 'forward/**', 'term/**', 'link/**', 'workspace.blood', 'package.lock', '.github/workflows/windows-paired.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the paired client with pinned libraries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\client-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\client-cache"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          & .\win\native.ps1
+          $native = "$env:GITHUB_WORKSPACE\build\win64\pin"
+          $env:INCLUDE = "$native\include;$env:INCLUDE"
+          $env:LIB = "$native\lib;$env:LIB"
+          $out = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          blood pkg fetch
+          blood build remote.windows.main -o "$out\shh.exe"
+          blood build storeprobe.peer.main -o "$out\peer.exe"
+          blood check win/stream/ win/store/ win/terminal/ cli/windows.blood
+          blood lint win/stream/ win/store/ win/terminal/ cli/windows.blood
+          python win/cli_tests.py "$out\shh.exe"
+          python win/paired_tests.py "$out\shh.exe" "$out\peer.exe"
+          python win/paired_terminal.py "$out\shh.exe" "$out\peer.exe"

@@ -1,0 +1,108 @@
+namespace remote
+
+priv linear struct Listener {
+    priv peer: u64
+    priv attempt: u64
+    priv stream: link.Stream
+    priv principal: link.Principal
+    priv state: forward.HostPorts
+}
+
+priv fn release_ports(move state: forward.HostPorts) needs { forward.Posix } {
+    // Only local TCP is registered here: there is no host Unix path to unlink.
+    loop {
+        let _ = state.stop()
+        match move state.close() {
+            .None => return,
+            .Some(owned) => state = move owned,
+        }
+    }
+}
+
+priv fn discard_listener(move entry: Listener) needs { std.sys.Net, forward.Posix } {
+    let Listener { state, stream, .. } = move entry
+    stream.close()
+    release_ports(move state)
+}
+
+priv fn setup_listener(move stream: link.Stream, request: link.Request, peer: u64, attempt: u64, root: str)
+    -> Option<Listener> needs { std.sys.Net, std.os.Libc, forward.Posix }
+    fails { std.sys.IoError, forward.Error, handshake.Error } {
+    errdefer stream.close()
+    if !forward.forward_version(request) {
+        stream.refuse(400, "unsupported forward version; use v2 on both ends")?
+        fail forward.Error.Refused
+    }
+    let current = handshake.current(root, request.principal)?
+    let route = forward.route("-L", current.grant.target)?
+    let state = forward.HostPorts.start(request, route, []) catch {
+        _ => {
+            stream.refuse(403, "forward not permitted")?
+            fail forward.Error.Refused
+        }
+    }
+    errdefer release_ports(move state)
+    state.attach(mut stream, request, route, [])?
+    .Some(Listener { peer, attempt, stream: move stream, principal: request.principal.clone(), state: move state })
+}
+
+priv fn permit(root: str, mut entry: Listener, id: u64, now: u64)
+    needs { std.os.Libc, forward.Posix } fails { handshake.Error, forward.Error } {
+    let current = handshake.current(root, entry.principal)?
+    let route = forward.route("-L", current.grant.target)?
+    let _ = entry.state.admit(id, current.principal(), route, [], now)
+}
+
+@derive(Copy)
+priv struct PortWork {
+    priv progress: bool = false
+    priv connected: bool = false
+    priv deadline: Option<u64> = .None
+}
+
+priv fn drive_listeners(root: str, mut listeners: Vec<Listener>, peers: Map<u64, handshake.Peer>,
+    mut active: Map<u64, link.Principal>, mut limits: Limits, now: u64,
+    mut interests: Vec<forward.PortInterest>) -> PortWork needs { std.os.Libc, std.sys.Net, forward.Posix } {
+    let work = PortWork {}
+    let i: u64 = 0
+    while i < listeners.len() {
+        let peer = listeners[i].peer
+        let result: Option<forward.PortStep> = if peers.contains(peer) {
+            try listeners[i].state.step(mut listeners[i].stream, now)
+        } else { .None }
+        match result {
+            .Some(.Want { id, .. }) => {
+                let generation = listeners[i].principal.generation
+                let count: u64 = 0
+                for j in 0..listeners.len() {
+                    if listeners[j].principal.generation == generation { count += listeners[j].state.active() }
+                }
+                let ok: Option<()> = if count > 128 { .None } else { try permit(root, mut listeners[i], id, now) }
+                if ok.is_none() {
+                    let _ = listeners[i].state.reject(id)
+                }
+                work.progress = true
+            }
+            .Some(.Idle) => {
+                let deadline = listeners[i].state.interests(listeners[i].stream, mut interests)
+                if deadline is .Some(at) {
+                    if at <= now { work.progress = true }
+                    if at < (work.deadline ?? 18446744073709551615) { work.deadline = deadline }
+                }
+                work.connected = work.connected || listeners[i].state.active() != 0
+            }
+            .Some(.Progress) => work.progress = true,
+            .Some(.Finished) | .None => {
+                release(mut limits, .Forward, listeners[i].attempt)
+                let _ = active.remove(peer)
+                match move (try listeners.remove(i)) {
+                    .Ok(port) => discard_listener(move port),
+                    .Err(_) => return work,
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+    work
+}

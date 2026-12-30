@@ -36,7 +36,7 @@ environment (PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_ALL).
 
 Use a disposable Linux host with Python 3.13, OpenSSH 10, Git, rsync,
 Ansible Core 2.19, `libnss-wrapper`, OpenSSL, util-linux and iproute2.
-Run as an ordinary user. The last two commands require user namespaces.
+Run as an ordinary user. The `unshare` commands require user namespaces.
 They bring up only the isolated namespace's own loopback.
 
 ```sh
@@ -44,12 +44,13 @@ python3 forward/check-exec.py ./exec-local --large
 python3 forward/check-results.py ./exec-local
 python3 forward/check-tools.py ./tool-local
 python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
+unshare --map-current-user --net --keep-caps sh -c 'ip link set lo up && python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so --proxy-jump'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-recovery.py ./exec-local'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-jump.py ./jump-lab ./exec-local'
 ```
 
-Repeat the six commands with `./exec-wire` and `./tool-wire` in place of
+Repeat the seven commands with `./exec-wire` and `./tool-wire` in place of
 `./exec-local` and `./tool-local` to exercise the authenticated QUIC trial
 adapter on loopback. The trial uses disposable keys and a fixed test principal.
 It is not pairing, a production daemon, or an independent security review.
@@ -118,7 +119,16 @@ child cannot start. A generated ID counts just like a caller-supplied one.
 `status`, duplicate IDs, `forward.client` and `forward.tool` (Git, rsync,
 Ansible) do not allocate claims. Neither does a terminal session.
 
-At capacity the host refuses new claims with code 507. `submit` writes
+Before admission, `forward.is_status(request)` recognizes only the exact
+read-only `exec` query. If the job pool is full, call
+`forward.refuse_busy(mut stream)` instead of dispatching a new job. It sends
+503 and drains the client FIN without touching the ledger. Only a complete
+pre-acceptance 503 gives `submit` the `Busy` outcome (`"state":"busy"`).
+Report exit 255 with “host busy. This attempt did not start. Retry with the
+same request ID.” No automatic retry. This says nothing about an earlier
+ambiguous attempt. A cached receipt cannot report busy.
+
+At ledger capacity the host refuses new claims with code 507. `submit` writes
 `shh: command ledger full; the host must raise the limit without deleting
 claims` to the error descriptor and returns `Refused`. Existing ID queries
 and repeats still work. The host can explicitly call
@@ -202,13 +212,59 @@ valid alternative. The fixture injects one hard reset at the stream edge,
 establishes a fresh authenticated trial connection and counts the requests.
 It also tests a changed generation. It does not simulate a daemon restart.
 
-Params: direction byte (reverse = 1), then listener and destination, each a
+### Nonblocking server loop
+
+Use `forward.HostPorts.start(request, route, allowed_ports)` for one
+registration. Check `forward.forward_version(request)` before starting;
+refuse 400 `unsupported forward version; use v2 on both ends` for a mismatch.
+Use trusted current grants, never a peer-provided route. Keep SIGPIPE ignored.
+`h.attach(mut stream, request, route, allowed_ports)` performs a short
+blocking accept and reverse notice, then switches the stream to nonblocking.
+An attached, retired, differently owned, changed-generation or changed-route
+registration refuses without rebinding. Allowed ports must also match exactly.
+
+On the event loop call `h.step(mut stream, now_ns)` with monotonic nanoseconds:
+
+- `Idle`: `h.interests(stream, mut out)` appends borrowed `fd`, `read`, `write`
+  interests and returns the earliest absolute ns deadline, zero for local
+  work or `None` for no timer. Wait on them; do not spin or retain old fds.
+- `Want { id, port }`: check current permissions again, then
+  `h.admit(id, current_principal, route, allowed_ports, now_ns)` or `h.reject(id)`.
+  Admission initiates a nonblocking connection or a reverse OPEN. The loop
+  advances it. The decision and subsequent connect each get five seconds.
+  An unanswered request is not repeated; expiry or rejection fails just that
+  caller (reset or negative SOCKS reply). Only loopback and private Unix
+  paths; no DNS or third-machine destination.
+- `Progress`: keep driving. `h.live(id)`, `h.connected(id)`, `h.active()` and
+  `h.disconnect(id)` track individual clients. Use `(registration, id)` as
+  the handle, never the reusable wire slot. `Finished` retires the listener.
+
+On a stream interruption call `h.detach()` and close the old stream.
+Reauthenticate before attaching another. Removal, expiry or permanent stop:
+close the stream and call `h.stop()` until cleanup is confirmed. `h.close()`
+consumes only a stopped registration; otherwise `Some(h)` returns ownership.
+Retry failed path cleanup separately; do not report removal prematurely.
+
+One step performs one immediate poll, at most one incoming frame, outgoing
+frame and accept, and a bounded round-robin pass over 256 slots. The Linux
+process pool for HostPorts limits registrations to 64 and connections to
+1,024. Each connected flow has independent credit. Reserve one receive
+block per flow plus seven extra for up to 128 flows; allocation is on demand.
+No more than 1,920 × 32,767 payload bytes (under 60 MiB) queued for targets,
+excluding per-listener frames, allocator overhead, kernel and transport buffers.
+At capacity additional OPENs wait for a reservation before `Want`; existing
+flows retain their minimum credit. The blocking helper is for standalone
+fixtures, not this server pool.
+
+Params: version byte 2, direction byte (reverse = 1), then listener and destination, each a
 big-endian u16 port, byte path length and path. A reverse listener replies
 with its actual u16 port after acceptance. Payload records use the same header
 as commands; byte one of the body identifies one of 256 sockets. Tags 10–15
-are OPEN (u16 target port), READY, DATA, CREDIT, FIN and CLOSE. One credit per
-direction bounds outstanding data; drain before crediting. CLOSE must cross
-both ways before slot reuse. FIN closes only one writing half.
+are OPEN (u16 target port, u8 receive window), READY (u8 receive window),
+DATA, CREDIT, FIN and CLOSE. OPEN and READY grant 1–8 blocks. An empty CREDIT
+returns one drained block. A nonzero byte grants that many *additional*
+blocks, up to 255 total. CLOSE must cross both ways before slot reuse.
+FIN closes only one writing half after all queued data reaches the socket.
 
 ## Jump API
 
@@ -220,6 +276,28 @@ The host `serve_jump` requires `jump`, an exact configured name and a host-side
 numeric UDP endpoint. B relays opaque datagrams (tag 16, 1–32768 bytes), not
 keys. The test uses a 1200-byte maximum QUIC payload. B can observe sizes
 and timing and can disrupt the connection.
+
+To keep an inner QUIC connection through replacement of the outer stream,
+hold `forward.Jump.start(name, source_port)` for the client and
+`forward.JumpHost.bind(request, name, target)` on the middle host. Defer
+`close()` on each. Keep the same inner socket and C's original pin. Only
+after a fresh authenticated outer connection and a successful `opener()`
+exchange, call `forward.run_jump(state, mut stream, cancel_fd, on_ready)`.
+The host calls `relay.serve(mut stream, request, name, target, cancel_fd)`
+with a fresh grant and host-chosen mapping each time. It checks the device,
+generation, grant, label and exact numeric endpoint. Discard both handles on
+revocation, expiry, cancellation, refusal or inner connection loss.
+
+The jump test asks C for two different markers on different streams of the
+same pinned connection, once before and once after an abrupt outer reset.
+It checks the original TLS exporter again and refuses a changed C. A separate
+test rejects a changed outer grant generation. This does not bypass C's
+idle timeout, recover a dead middle host, or prove an advantage in speed.
+The optional private OpenSSH control terminates only its own `ssh -J`
+relay subprocess. The original C connection exited 255 and a new connection
+was needed to deliver the second response. This is a functional contrast
+between a replaced UDP carrier and a broken TCP relay, not an identical
+outage or a comparison with an expert session manager.
 
 ## Tool compatibility and import
 

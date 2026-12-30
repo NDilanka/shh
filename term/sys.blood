@@ -12,6 +12,9 @@ pub shareable extern service Sys {
     priv fn accept(listener: i32) -> i32 = "shh_term_accept";
     priv fn spawn_channel(packed: [u8], argc: u64, mut channel: [i32]) -> i32 = "shh_term_spawn_channel";
     priv fn wait_worker(pid: i32) -> i32 = "shh_term_wait_worker";
+    priv fn peer_pid(fd: i32) -> i32 = "shh_term_peer_pid";
+    priv fn pin_process(pid: i32) -> i32 = "shh_term_pin_process";
+    priv fn peer_live(fd: i32, pin: i32) -> i32 = "shh_term_peer_live";
     priv fn nonblock(fd: i32) -> i32 = "shh_term_nonblock";
     priv fn close(fd: i32) -> i32 = "shh_term_close";
     priv fn end(fd: i32) -> i32 = "shh_term_end";

@@ -29,7 +29,7 @@ The Linux client waits for socket, tty or SIGWINCH readiness. Writers fall back 
 
 ## One-shot command PTY
 
-The command dispatcher owns the authenticated `exec` opener, `exec` and `terminal` grants, cancellation and durable request claim. Do not call `serve_command` on a retry, an attach, a status query or a duplicate request. For direct execution supply the checked program and exact argument vector. For an existing shell-string request supply the account shell as `program` and `["-c", script]` as `args`.
+The command dispatcher owns the authenticated `exec` opener, `exec` and `terminal` grants, cancellation and durable request claim. A production host must reserve the exact launch under its registry lock, then call `serve_reserved_command`. The standalone `serve_command` has no durable registration and must not be used by a daemon that reports device-removal completion. Neither entry point takes a retry, attach, status query or duplicate request. For direct execution supply the checked program and exact argument vector. For an existing shell-string request supply the account shell as `program` and `["-c", script]` as `args`.
 
 ```blood
 pub enum CommandOutcome { Exit(u8), Signal(u8), Unknown }
@@ -38,6 +38,12 @@ pub struct CommandCompletion { pub outcome: CommandOutcome; pub stopped: bool }
 pub fn serve_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
     record: CommandOutcome -> bool) -> CommandCompletion
     needs { term.Sys, std.sys.Net, std.sys.Process, std.sys.Fs }
+
+pub fn reserve_command(directory: str, principal: link.Principal, request: Option<str>) -> CommandReservation
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno }
+pub fn serve_reserved_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
+    move reservation: CommandReservation, record: CommandOutcome -> bool) -> CommandCompletion
+    needs { term.Sys, std.sys.Net, std.sys.Fs, std.os.Libc }
 
 pub fn CommandClient.open(force: bool) -> CommandClient
     needs { term.Sys, term.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
@@ -53,7 +59,8 @@ pub fn CommandClient.close(move c: CommandClient) -> bool
 - The caller passes an accepted stream to each pump. Keep the stream open while the existing connection recovers; bounded queues preserve bytes without starting a second job. A real close/reset or a readable cancellation fd stops the command. `-1` means no cancellation fd. The client never commits a result without both a complete typed frame and a clean stream finish. There is no session ID or resume route.
 - The worker PTY merges stdout and stderr. The client writes those bytes to stdout only. Input is full-duplex and local pipe EOF stops reads without closing the PTY or injecting a byte. Use ordinary exec for exact pipe EOF semantics. No local echo, durable transcript or input replay.
 - On Linux, loss of the output reader closes the attachment even if stdout is blocked or no more output is arriving. A full pipe with a live reader is not a disconnect. A one-shot command stops and the client reports Unknown, not a received exit status. For a persistent terminal, only the attachment ends and the remote shell can be reattached.
-- The Linux one-shot helper owns its descendants and is not registered as a login terminal. The supervisor waits for transport, worker socket and cancellation readiness together. It closes the private socket on cancellation and reaps only that helper. The worker watches PTY and child-exit readiness and can see supervisor loss even with output blocked. A `stopped` result means the call never released a launch or the exact helper confirmed that it closed the PTY and had no children left. This is live teardown evidence, not a persistent receipt after a daemon crash. Unknown outcome does not prove cleanup, and `stopped` does not mean the command succeeded. `record` persists observed exit/signal before the final frame; returning false sends no definitive result. Lost reply leaves the client Unknown, while the caller may still have the record for `status`.
+- The Linux one-shot worker closes its PTY and reaps its descendants before reporting a stop. The supervisor closes their private channel on cancellation and reaps only that worker; channel loss on supervisor death starts the same cleanup even if output is blocked. Work delegated outside the worker's process tree is not proved stopped. `stopped` does not mean the command succeeded, and an unknown outcome is not stop evidence. The `record` callback persists the observed status before the final frame. Returning false withholds a definitive result.
+- Durable mode saves an exact one-shot launch under `command-runs` before spawning. Pass the tracked request ID when there is one, otherwise `.None`. The worker writes a matching receipt, independently of the result ledger. The supervisor confirms the receipt before returning a known result. Startup and removal retry can retire a launch only with matching proof, including after daemon death. The records never create an attachable session. Keep the directory with the rest of the host state.
 
 Run the one-shot fixture where the worker and fixture executable are siblings, as an ordinary user:
 
@@ -63,6 +70,8 @@ unshare --user --map-current-user --keep-caps --mount --propagation private \
 ```
 
 The fixture uses the real worker and local pump with a synthetic login account and two closed loopback endpoints. It gates both directions for 30 seconds without resetting the stream; it does not simulate QUIC migration or verify production command-ledger dispatch. Add `--idle-trace readiness` to check the relay and worker have no idle poll timeouts with `strace`.
+
+`cli/check_command_receipts.py BUILD` exercises the durable worker and the production removal scan together in private user, network and PID namespaces. It uses the local one-shot entry point, not the production command-dispatch or Ansible adapter.
 
 ## Linux worker registration
 

@@ -214,6 +214,7 @@ pub shareable extern service Native {
     ) -> i32 = "blood_quic_conn_write_batch"
 
     priv fn conn_expiry(conn: std.ffi.MutPtr<u8>) -> u64 = "blood_quic_conn_expiry"
+    priv fn last_authenticated_rx(conn: std.ffi.MutPtr<u8>) -> u64 = "blood_quic_last_authenticated_rx"
 
     priv fn conn_handle_expiry(conn: std.ffi.MutPtr<u8>, now_ns: u64) -> i32 = "blood_quic_conn_handle_expiry"
 

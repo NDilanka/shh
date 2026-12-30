@@ -7,7 +7,8 @@ priv enum Feature {
     Ports(forward.Ports)
 }
 
-priv fn Feature.close(move f: Feature) needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix } {
+priv fn Feature.close(move f: Feature)
+    needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     match move f {
         .Terminal(t) => t.close(),
         .Ports(p) => p.close(),
@@ -15,7 +16,7 @@ priv fn Feature.close(move f: Feature) needs { term.Tty, term.Sys, std.sys.Stdio
     }
 }
 
-priv fn Feature.opener(f: Feature) -> (str, Vec<u8>) needs { term.Sys } {
+priv fn Feature.opener(f: Feature) -> (str, Vec<u8>) needs { term.Sys, terminal.HostSys, std.os.Libc } {
     match f {
         .Sessions(_) => ("attach", std.bytes.of_str("list-v1")),
         .Terminal(t) => t.opener(),
@@ -43,7 +44,8 @@ priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuat
 }
 
 priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuation
-    needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+    needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
     let active = std.mem.replace(mut f, .Sessions(false))
     match move active {
         .Sessions(detached) => {
@@ -58,21 +60,23 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
             move result
         },
         .File(p) => {
-            let result: link.Continuation = files.run(mut p, mut stream) catch {
+            // Exclude the Linux-only file FFI from the Windows executable.
+            if std.os.target() is .Windows { return .Unknown }
+            let result: Option<link.Continuation> = try { files.run(mut p, mut stream) catch {
                 files.Error.Changed => {
-                    std.sys.Stdio.eprintln("shh: source or destination changed. Check both files.")
-                    .Unknown
+                    .Done { status: error(files.message(.Changed)) }
                 }
-                _ => {
-                    std.sys.Stdio.eprintln("shh: copy interrupted. Check paths, permissions and available space.")
-                    .Unknown
-                },
-            }
+                files.Error.InUse => .Done { status: error(files.message(.InUse)) },
+                files.Error.LocalInUse => .Done { status: error(files.message(.LocalInUse)) },
+                files.Error.NotAdmitted => .Done { status: error(files.message(.NotAdmitted)) },
+                _ => ?,
+            } }
             let old = std.mem.replace(mut f, .File(move p))
             old.close()
-            move result
+            result ?? .Unknown
         },
         .Ports(p) => {
+            if std.os.target() is .Windows { p.close(); return .Unknown }
             let result = forward.run_ports(mut p, mut stream, -1) { _port => () }
             let old = std.mem.replace(mut f, .Ports(move p))
             old.close()
@@ -81,23 +85,38 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
     }
 }
 
+@derive(Copy)
+priv enum LinkReady { Ready, Busy, TimedOut, Failed }
+
 priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, local: std.sys.SocketAddr,
-    ready: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
+    ready: std.sync.Channel<LinkReady>, deadline: Option<u64>)
+    -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
     fails { std.sys.IoError, quic.Error, handshake.Error } {
-    errdefer { let _ = ready.try_send(false) }
-    let session = handshake.dial(login, local)?
+    errdefer { let _ = ready.try_send(.Failed) }
+    let session = handshake.dial_until(login, local, deadline) catch {
+        handshake.Error.Busy => {
+            let _ = ready.send(.Busy)
+            return .None
+        },
+        handshake.Error.TimedOut | quic.Error.Timeout => {
+            let _ = ready.send(.TimedOut)
+            return .None
+        },
+        _ => ?,
+    }
     defer session.close(0, "done")
     let id = session.open_bidi_stream()?
     let io = inbox.recv() catch { _ => fail handshake.Error.Unknown }
-    let _ = ready.send(true)
+    let _ = ready.send(.Ready)
     drive(move io, mut session, id)?
 }
 
-priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>)
+priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>, deadline: Option<u64>)
     -> link.Continuation needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
-        std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc }
+        std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native }
     fails { std.sys.IoError } {
-    let ready = std.sync.Channel.new<bool>(1)
+    let ready = std.sync.Channel.new<LinkReady>(1)
     defer ready.release()
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
@@ -113,28 +132,59 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
     }
     scope {
         let wire = fork {
-            let result: Option<()> = try connect(inbox, login, local, ready)
-            result.is_some()
+            let transport: Option<Option<u64>> = try connect(inbox, login, local, ready, deadline)
+            transport
         }
-        let answer: link.Continuation = if !(ready.recv() ?? false) {
+        let sign_in = ready.recv() ?? LinkReady.Failed
+        let answer: link.Continuation = if deadline.is_some() && sign_in is .Busy {
+            .Done { status: if f is .Sessions(true) { 255 } else { error("host identity store busy. Nothing started. Try again.") } }
+        } else if deadline.is_some() && sign_in is .TimedOut {
+            .Done { status: if f is .Sessions(true) { 255 } else { error("sign-in timed out. Nothing started. Try again.") } }
+        } else if !(sign_in is .Ready) {
             .Unknown
-        } else if (try stream.open(kind, params)).is_ok() && (try stream.reply()) is .Ok(.Accept) {
-            f.run(mut stream)
+        } else if (try stream.open(kind, params)).is_ok() {
+            match (try stream.reply()) {
+                .Ok(.Accept) => f.run(mut stream),
+                .Ok(.Refuse { code: 503, .. }) => {
+                    let tail = std.bytes.Bytes.new()
+                    if (try stream.finish()).is_ok() && (try stream.read(mut tail, 1)) is .Ok(0) {
+                        .Done { status: error("host busy. This attempt did not start.") }
+                    } else { .Unknown }
+                }
+                .Ok(.Refuse { code: 400, .. }) if f is .Ports(_) =>
+                    .Done { status: error("unsupported forward version; use v2 on both ends.") },
+                .Ok(.Refuse { code: 429, .. }) if f is .File(_) =>
+                    .Done { status: error(files.message(.NotAdmitted)) },
+                .Ok(.Refuse { .. }) if f is .File(_) =>
+                    .Done { status: error("copy refused. Check permissions and confirm compatible versions.") },
+                _ => .Unknown,
+            }
         } else { .Unknown }
         stream.close()
-        let delivered = wire.join_ok()
-        if !delivered && answer is .Done { .. } && f is .File(_) { return .Unknown }
+        let transport = wire.join_ok()
+        if f is .File(_) {
+            if answer is .Done { status: 255 } { return move answer }
+            if transport is .Some(.Some(code)) {
+                if files.copy_reset_error(.Some(code)) is .Superseded {
+                    return .Done { status: error(files.message(.Superseded)) }
+                }
+                return .Unknown
+            }
+            if transport.is_none() && answer is .Done { status: 0 } { return .Unknown }
+        }
         move answer
     }
 }
 
-priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr) -> u8
+priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
-        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
     defer f.close()
     let (kind, params) = f.opener()
+    let initial_limit = Option.Some(deadline)
     loop {
-        let result = attempt(mut f, login, local, kind, params) ?? .Unknown
+        let result = attempt(mut f, login, local, kind, params, initial_limit) ?? .Unknown
         match move result {
             .Done { status } => return status,
             .Unknown => {
@@ -147,18 +197,21 @@ priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAd
                 if !(f is .Terminal(_) && next == "attach") && !(f is .Ports(_) && next == kind) { return 255 }
                 kind = move next
                 params = move more
+                // Recovery is a new sign-in, not part of the original connection budget.
+                initial_limit = .None
             }
         }
     }
 }
 
-priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr) -> u8
+priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
-        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, std.sys.Env, winconsole.Native } {
     let f: Feature = match cmd.action {
         .List => .Sessions(false),
         .Terminal | .Attach(_) => {
-            let _ = session(.Sessions(true), login, local)
+            let _ = session(.Sessions(true), login, local, deadline)
             let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
             let mode: term.Mode = if id.is_empty() { .Create } else { .Attach }
             let client = term.Client.start(mode, id) ?? return error("cannot open a terminal. Use an interactive console.")
@@ -176,5 +229,5 @@ priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr)
         }
         _ => return 255,
     }
-    session(move f, login, local)
+    session(move f, login, local, deadline)
 }

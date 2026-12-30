@@ -1,0 +1,87 @@
+namespace consoleprobe
+
+priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
+    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native }
+    fails { std.sys.IoError } {
+    let (a, b) = link.pair()?
+    defer a.close()
+    let alternate = mode.starts_with("alt-")
+    if alternate {
+        // Host.open_options has already selected the alternate screen.
+        if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { b.close(); return 17 }
+        let initial = c.size()
+        std.sys.Stdio.eprintln("ready")
+        let resized = false
+        let keys = std.bytes.Bytes.new()
+        for _ in 0..240 {
+            let ready = c.poll(a.borrow(), 5, 80)
+            if ready < 0 { b.close(); return 20 }
+            if ready & 4 != 0 { let _ = c.read(mut keys) }
+            if !resized && c.size() == initial - (2u64 << 16) {
+                resized = true
+                std.sys.Stdio.eprintln("resized")
+            }
+            if resized && !keys.is_empty() { break }
+        }
+        if c.size() != initial - (2u64 << 16) { b.close(); return 29 }
+        if mode == "alt-cancel" {
+            b.close()
+            return if keys.view_of().eq(b"\x03") { 22 } else { 23 }
+        }
+        if !keys.view_of().eq(b"a") { b.close(); return 24 }
+    }
+    if mode == "reset" || mode == "alt-reset" {
+        b.reset()
+        if c.poll(a.borrow(), 1, 2000) != 1 { return 11 }
+        let data = std.bytes.Bytes.new()
+        return if (try a.read(mut data, 1)).is_err() { 19 } else { 12 }
+    }
+    defer b.close()
+    if c.poll(a.borrow(), 2, 2000) != 2 { return 13 }
+    let payload = std.bytes.Bytes.new()
+    for i in 0..16384 { payload.push_byte((i % 256).to_u8()) }
+    b.send(payload)?
+    b.finish()?
+    let got = std.bytes.Bytes.new()
+    while got.len() <= payload.len() {
+        if c.poll(a.borrow(), 1, 2000) != 1 { return 14 }
+        if a.read(mut got, 17)? == 0 { break }
+    }
+    if !got.view_of().eq(payload) { return 15 }
+    a.finish()?
+    if winconsole.socket_poll(b.borrow(), 1, 2000) != 1 || b.read(mut got, 1)? != 0 { return 16 }
+    if alternate { return 0 }
+    // Like a fresh shell picture, leave the host's alternate buffer before
+    // resizing the main console viewport.
+    if !c.write(b"\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
+    let size = c.size()
+    std.sys.Stdio.eprintln("ready")
+    let keys = std.bytes.Bytes.new()
+    for _ in 0..240 {
+        let ready = c.poll(a.borrow(), 4, 80)
+        if ready < 0 { return 20 }
+        if ready & 4 != 0 {
+            if c.read(mut keys) <= 0 { return 21 }
+            if mode == "cancel" { return if keys.view_of().eq(b"\x03") { 22 } else { 23 } }
+        }
+        if mode == "normal" && c.size() == size - (2u64 << 16) && keys.len() >= 5 {
+            return if keys.view_of().eq(b"a\x03\xe2\x9c\x93") { 0 } else { 24 }
+        }
+    }
+    if keys.is_empty() { return 25 }
+    if keys.len() < 5 { return 28 }
+    if c.size() == size { return 29 }
+    30
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
+        winconsole.Native, winstream.WinSock, winstream.Local } {
+        let args = std.os.args()
+        if args.len() != 1 { return 64 }
+        let c = winconsole.Console.open() ?? return 10
+        let result = exercise(mut c, args[0]) ?? 26
+        if !winconsole.Console.close(move c, b"\x1b[0m\x1b[?25h") { return 27 }
+        result
+    }
+}

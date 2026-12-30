@@ -13,15 +13,30 @@ priv fn stage_name(name: [u8]) -> std.bytes.Bytes needs { Native } fails { Error
 }
 
 priv fn lock(fd: i32) needs { std.os.Libc } fails { Error } {
-    let _ = std.os.Libc.flock(fd, 6) catch { std.os.Errno { .. } => fail Error.Busy }
+    let _ = std.os.Libc.flock(fd, 6) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail Error.Busy }
+            fail Error.Unsafe
+        }
+    }
 }
 
 priv fn stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8]) -> std.os.Fd
     needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
 {
+    open_stage(dir, name, part, version, b"", .None)?
+}
+
+priv fn open_stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8], scope: [u8], expected: Option<FileId>) -> std.os.Fd
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
     Grant.check()?
     let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
     let found = existing(dir, part)?
+    if expected is .Some(id) {
+        let .Some(st) = found else { fail .Changed }
+        if !matches_id(st, id) { fail .Changed }
+    }
     let file = if found is .Some(st) {
         if kind(st)? != REGULAR || std.sys.stat_nlink(st) != 1 || std.sys.stat_uid(st) != Native.owner() {
             fail Error.Unsafe
@@ -35,11 +50,19 @@ priv fn stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8]) -> std.o
     lock(fd)?
     let opened = file.fstat()?
     if found is .Some(st) {
-        if !same(st, opened) { fail .Busy }
+        if !same(st, opened) { fail .Changed }
         let marker = buffer(32)
+        let count = Native.marker(fd, c"user.shh.upload", mut marker.slice_mut(0, 32)) catch {
+            std.os.Errno { code } => {
+                if code != 61 { fail std.os.Errno { code } } // Linux ENODATA
+                0
+            }
+        }
+        if count.to_u64() != scope.len() || !std.bytes.eq(marker.view_of()[0..scope.len()], scope) { fail .Busy }
         let n = Native.marker(fd, c"user.shh.partial", mut marker.slice_mut(0, 32))?
         if n != 32 || !std.bytes.eq(marker, version) { fail .Changed }
     } else {
+        if scope.len() > 0 { let _ = Native.mark(fd, c"user.shh.upload", scope, 1)? }
         let _ = Native.mark(fd, c"user.shh.partial", version, 1)?
     }
     if std.bytes.eq(name, part) { fail .Unsafe }

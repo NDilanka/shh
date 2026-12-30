@@ -11,7 +11,12 @@ pub fn message(error: Error) -> str {
         .Changed => "source or destination changed; check the partial before retrying",
         .Mismatch => "file verification failed",
         .Unsafe => "unsafe file name, link or file type",
+        .LocalInUse => "Another copy to this file is still running on this machine. This attempt changed nothing.",
         .Busy => "another copy is using the destination",
+        .InUse => "Another copy to this file is still open. This attempt changed nothing.",
+        .NotAdmitted => "Busy. Nothing started.",
+        .Superseded => "A newer copy of this file took over. This attempt changed nothing.",
+        .Version => "incompatible file protocol; update both endpoints",
         .Hash => "could not hash file data",
         .Denied => "file access denied",
     }
@@ -52,11 +57,16 @@ priv layer Local(): Grant {
     fn check() fails { Error } {}
 }
 
-priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: [u8])
-    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+priv layer NoHandover(): Handover {
+    fn cancel_if_silent(_request: CancelRequest) -> CancelResult { .Unconfirmed }
+}
+
+priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: [u8],
+    writers: Writers, upload: Option<Upload>, source: [u8])
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
 {
     if sending {
-        send_tree(mut s, parent, name) catch {
+        send_tree(mut s, parent, name, source) catch {
             Error.Changed => {
                 s.send([CHANGED]) ?? ()
                 fail Error.Changed
@@ -64,7 +74,7 @@ priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: 
             _ => ?
         }
     } else {
-        receive_tree(mut s, parent, name) catch {
+        receive_tree(mut s, parent, name, writers, upload) catch {
             Error.Changed => {
                 s.send([CHANGED]) ?? ()
                 fail Error.Changed
@@ -76,7 +86,7 @@ priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: 
 
 pub fn params(p: Plan) -> Vec<u8> {
     let params = std.bytes.Bytes.new()
-    params.push_byte(1)
+    params.push_byte(FILE_VERSION)
     params.push_byte(p.direction)
     params.push_bytes(p.remote)
     params.into_vec()
@@ -90,8 +100,10 @@ pub fn run(mut p: Plan, mut s: link.Stream) -> link.Continuation
     defer cwd.close_quiet()
     let (parent, name) = split(cwd, p.local, true)?
     defer parent.close_quiet()
-    provide { Local } {
-        transfer(mut s, p.direction == UPLOAD, parent, name) catch {
+    let writers = Writers.new()
+    defer writers.close()
+    provide { Local, NoHandover } {
+        transfer(mut s, p.direction == UPLOAD, parent, name, writers, .None, p.local) catch {
             std.sys.IoError { .. } | Error.Disconnected => return .Unknown,
             _ => ?
         }
@@ -100,10 +112,11 @@ pub fn run(mut p: Plan, mut s: link.Stream) -> link.Continuation
 }
 
 priv fn allowed(request: link.Request) -> bool {
-    if request.kind != "file" || request.params.len() < 3 || request.params[0] != 1 { return false }
+    if request.kind != "file" || request.params.len() < 3 || request.params[0] != FILE_VERSION { return false }
     match request.params[1] {
         1 => request.principal.has("file.write"),
-        2 => request.principal.has("file.read"),
+        2 | 3 => request.principal.has("file.read"),
+        4 => request.principal.has("file.read") && request.principal.has("file.write"),
         _ => false,
     }
 }
@@ -111,9 +124,35 @@ priv fn allowed(request: link.Request) -> bool {
 pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Access>)
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
+    let writers = Writers.new()
+    defer writers.close()
+    provide { NoHandover } {
+        serve_guarded(mut s, request, access, writers, Attempt { connection: 0, stream: 0, handler: 1 })?
+    }
+}
+
+pub fn serve_guarded(mut s: link.Stream, request: link.Request, access: Option<link.Access>,
+    writers: Writers, attempt: Attempt)
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    serve_guarded_mode(mut s, request, access, writers, attempt, .Normal)?
+}
+
+pub fn serve_guarded_mode(mut s: link.Stream, request: link.Request, access: Option<link.Access>,
+    writers: Writers, attempt: Attempt, mode: CopyAdmission)
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if request.kind == "file" && request.params.len() > 0 && request.params[0] != FILE_VERSION {
+        s.refuse(426, message(.Version))?
+        fail .Version
+    }
     if access is .Some || !allowed(request) || (try Grant.check()).is_err() {
         s.refuse(403, "file access denied")?
         fail .Denied
+    }
+    if mode is .ConflictOnly && request.params[1] != UPLOAD {
+        s.refuse(429, message(.NotAdmitted))?
+        fail .NotAdmitted
     }
     let path = request.params.view_of()[2..]
     if (try validate_path(path, false)).is_err() {
@@ -126,6 +165,14 @@ pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Acce
             fail Error.Denied
         }
     }
+    if request.params[1] == CHECK_UPLOAD {
+        // Same relative name under a different grant is not the uploaded file.
+        let destination = Grant.root(request.principal, true) ?? ""
+        if destination.is_empty() || destination != root_path {
+            s.refuse(403, "file access denied")?
+            fail .Denied
+        }
+    }
     let root = std.os.DirFd.open_dir_nofollow(root_path) catch {
         std.os.Errno { code } => {
             s.refuse(403, "file root unavailable")?
@@ -133,6 +180,11 @@ pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Acce
         }
     }
     defer root.close_quiet()
+    if request.params[1] == CHECK_UPLOAD || request.params[1] == CHECK_DOWNLOAD {
+        s.accept()?
+        serve_check(mut s, root, root_path, path, request.params[1] == CHECK_DOWNLOAD)?
+        return
+    }
     let (parent, name) = split(root, path, false) catch {
         std.os.Errno { code } => {
             s.refuse(403, "parent directory unavailable")?
@@ -141,8 +193,12 @@ pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Acce
         _ => ?
     }
     defer parent.close_quiet()
+    let upload: Option<Upload> = if request.params[1] == UPLOAD {
+        .Some(Upload { attempt, mode, principal: request.principal.clone(), root: root_path.clone(),
+            root_id: file_id(root.borrow().fstat()?), path: bytes(path) })
+    } else { .None }
     s.accept()?
-    transfer(mut s, request.params[1] == DOWNLOAD, parent, name)?
+    transfer(mut s, request.params[1] == DOWNLOAD, parent, name, writers, upload, b"")?
 }
 
 test "parse selects one remote endpoint without decoding raw paths" {

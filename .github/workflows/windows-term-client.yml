@@ -4,6 +4,8 @@ on:
   push:
     branches: [terminal-windows]
     paths: ['term/**', '.github/workflows/windows-term-client.yml']
+  pull_request:
+    paths: ['term/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
 
 permissions:
   contents: read
@@ -15,18 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: 831de48c47a58cd657d463387f60e4b40ebf49db
-          path: console
-          sparse-checkout: win/terminal
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: 0648f28e4245ef07a4e8ea7343f3b724987ead1e
-          path: platform
-          sparse-checkout: win/stream
           persist-credentials: false
       - name: Exercise term.Client with a scripted peer in private consoles
         shell: pwsh
@@ -43,10 +33,10 @@ jobs:
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\term-client-cache"
           $trial = [System.IO.Directory]::CreateTempSubdirectory().FullName
           New-Item -ItemType Directory "$trial\adapter","$trial\link","$trial\term"
-          Copy-Item console/win/terminal/*.blood "$trial\adapter"
+          Copy-Item win/terminal/*.blood "$trial\adapter"
           Copy-Item link/*.blood "$trial\link"
           Copy-Item term/*.blood,term/linux.c "$trial\term"
-          Copy-Item -Recurse platform/win/stream $trial
+          Copy-Item -Recurse win/stream $trial
           Copy-Item -Recurse term/tests/windows $trial
           Copy-Item term/tests/windows.lock "$trial\package.lock"
           'Workspace { members: ["adapter", "stream", "windows", "link", "term"] }' | Set-Content "$trial\workspace.blood"
@@ -55,5 +45,5 @@ jobs:
           blood check
           blood lint
           blood build termprobe.main -o "$trial\termprobe.exe"
-          python "$env:GITHUB_WORKSPACE\console\win\terminal\check.py" "$trial\termprobe.exe"
+          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\termprobe.exe"
           python -c "import subprocess; assert subprocess.check_output(['termprobe.exe','history'],timeout=10) == b'a\x00b\r\n'; print('Binary history works without a console')"

@@ -1,0 +1,70 @@
+namespace remote
+
+test "two full devices cannot consume a third device's protected places" {
+    let q = regular_quota()
+    let protected: Set<u64> = Set.new()
+    for generation in 1..17 { protected.insert(generation) }
+    for i in 1..33 {
+        assert reserve_job(mut q, i, 1, protected)
+        assert reserve_job(mut q, i + 32, 2, protected)
+    }
+    assert !reserve_job(mut q, 65, 1, protected)
+    for i in 65..69 { assert reserve_job(mut q, i, 17, protected) }
+    assert !reserve_job(mut q, 69, 17, protected)
+    for generation in 3..17 {
+        assert reserve_job(mut q, 100 + generation, generation, protected)
+        assert reserve_job(mut q, 200 + generation, generation, protected)
+        assert !reserve_job(mut q, 300 + generation, generation, protected)
+    }
+    assert q.leases.len() == 96
+    assert release_job(mut q, 1)
+    assert !release_job(mut q, 1)
+    assert reserve_job(mut q, 401, 17, protected)
+    assert !reserve_job(mut q, 402, 1, protected)
+}
+
+test "control slots remain independent with a full shared pool" {
+    let protected: Set<u64> = Set.new()
+    protected.insert(1)
+    let status = control_quota()
+    let list = control_quota()
+    let copy = control_quota()
+    for generation in 17..21 { assert reserve_job(mut status, generation, generation, protected) }
+    assert !reserve_job(mut status, 21, 21, protected)
+    assert reserve_job(mut status, 1, 1, protected)
+    assert !reserve_job(mut status, 2, 1, protected)
+    assert reserve_job(mut list, 3, 1, protected)
+    assert reserve_job(mut copy, 4, 1, protected)
+    assert !reserve_job(mut list, 3, 2, protected)
+    assert !reserve_job(mut list, 0, 2, protected)
+    assert !reserve_job(mut list, 5, 0, protected)
+}
+
+test "a pending generation retains its reservation until cleanup completes" {
+    let devices: Vec<handshake.Device> = []
+    for generation in 1..18 {
+        devices.push(handshake.Device {
+            id: "fixture-$generation", generation, grant: handshake.Grant {}, last_used: 0,
+            revoked: generation == 1, pending: generation == 1,
+        })
+    }
+    let before = guaranteed(devices)
+    assert before.len() == 16 && before.contains(1) && !before.contains(17)
+    devices[0].pending = false
+    let after = guaranteed(devices)
+    assert after.len() == 16 && !after.contains(1) && after.contains(17)
+}
+
+test "a successor takes the exact released job seat without opening a new seat" {
+    let q = new_quota(1, 0, 1)
+    let protected: Set<u64> = Set.new()
+    protected.insert(1)
+    assert reserve_job(mut q, 7, 1, protected)
+    assert !replace_lease(mut q, 8, 11)
+    assert !replace_lease(mut q, 7, 0)
+    assert replace_lease(mut q, 7, 11)
+    assert !release_job(mut q, 7)
+    assert !reserve_job(mut q, 12, 1, protected)
+    assert release_job(mut q, 11)
+    assert reserve_job(mut q, 12, 1, protected)
+}

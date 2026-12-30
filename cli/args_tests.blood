@@ -32,6 +32,21 @@ test "exactly one copy endpoint is remote" {
     assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"
     assert parse(["cp", "a", "b"]).is_none()
     assert parse(["cp", "a:b", "b:c"]).is_none()
+    assert parse(["cp", "--check", "./a:b", "box:file"]) is .Some(Command { host, action: .CheckCopy(_) })
+        && host == "box"
+    assert parse(["cp", "--check", "box:file", "./out"]) is .Some(Command { action: .CheckCopy(_), .. })
+    assert parse(["cp", "--check", "box:file"]).is_none()
+    assert parse(["cp", "--check", "box:file", "other:file"]).is_none()
+    assert parse(["cp", "--check", "local", "local"]).is_none()
+}
+
+test "a complete pre-acceptance busy result is not an unknown command outcome" {
+    provide { std.sys.Host, std.os.Libc, WindowsResult, forward.Posix } {
+        let id = "0123456789abcdef0123456789abcdef"
+        let .Some(cmd) = parse(["--request", id.clone(), "box", "true"]) else { assert false; return }
+        assert report(cmd, id, .Some(.Busy)) == 255
+        assert forward.result_json(id, .Busy) == "{\"id\":\"$id\",\"state\":\"busy\"}"
+    }
 }
 
 test "host lock conflicts only with the same private state root" {

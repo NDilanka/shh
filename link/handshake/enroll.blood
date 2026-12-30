@@ -53,7 +53,7 @@ priv fn registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std
     move data
 }
 
-pub fn start(root: str, host: str, port: u16) -> Machine needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+pub fn start(root: str, host: str, port: u16) -> Machine needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
     let _ = private_address(host, port)?
     let lock = locked(root)?
     defer std.os.close_quiet(move lock)
@@ -74,7 +74,7 @@ pub fn start(root: str, host: str, port: u16) -> Machine needs { std.os.Libc, Op
     state.machine.clone()
 }
 
-pub fn set_port(root: str, port: u16) needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn set_port(root: str, port: u16) needs { std.os.Libc, std.sys.Clock } fails { Error, std.os.Errno } {
     if port == 0 { fail .Refused }
     let lock = locked(root)?
     defer std.os.close_quiet(move lock)
@@ -130,7 +130,7 @@ pub fn invite(root: str, grant: Grant) -> str needs { std.os.Libc, OpenSSL, std.
 /// enrollment, never an authenticated work session.
 pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
     needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
-    let lock = locked(root)?
+    let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
     if !credentials.machine.eq(data.machine.der) || credentials.key.len() != 32 { fail .Refused }
@@ -163,15 +163,27 @@ pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
     fail .Refused
 }
 
-pub fn devices(root: str) -> Vec<Device> needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn devices(root: str) -> Vec<Device> needs { std.os.Libc, std.sys.Clock } fails { Error, std.os.Errno } {
     let lock = locked(root)?
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
     data.devices.clone()
 }
 
-pub fn current(root: str, principal: link.Principal) -> Device needs { std.os.Libc } fails { Error, std.os.Errno } {
-    for d in devices(root)? {
+/// On a drive loop, None is temporary contention. Actual state errors fail.
+pub fn try_devices(root: str) -> Option<Vec<Device>> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let found = try_locked(root)?
+    let .Some(lock) = move found else { return .None }
+    defer std.os.close_quiet(move lock)
+    .Some(registry(root)?.devices.clone())
+}
+
+pub fn current(root: str, principal: link.Principal) -> Device needs { std.os.Libc } fails { Error } {
+    directory(root, false) catch { _ => fail Error.Refused }
+    // Writers replace the entire file atomically. Read a fresh snapshot, not
+    // the transaction lock: an offline lock holder cannot park the network.
+    let data = registry(root) catch { _ => fail Error.Refused }
+    for d in data.devices {
         if d.id == principal.device && d.generation == principal.generation && !d.revoked {
             return d.clone()
         }
@@ -180,7 +192,7 @@ pub fn current(root: str, principal: link.Principal) -> Device needs { std.os.Li
 }
 
 pub fn remove(root: str, id: str) -> link.Revocation needs { std.os.Libc } fails { Error, std.os.Errno } {
-    let lock = locked(root)?
+    let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
     for i in 0..data.devices.len() {
@@ -198,7 +210,7 @@ pub fn remove(root: str, id: str) -> link.Revocation needs { std.os.Libc } fails
 }
 
 pub fn completed(root: str, removal: link.Revocation) needs { std.os.Libc } fails { Error, std.os.Errno } {
-    let lock = locked(root)?
+    let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
     for i in 0..data.devices.len() {

@@ -1,0 +1,38 @@
+namespace winstream
+
+pub extern service WinSock {
+    @target(os: "windows")
+    priv fn peer(sock: u64, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 = "getpeername"
+}
+
+priv fn matches(fd: std.os.Fd, expected: std.sys.SocketAddr) -> bool needs { WinSock } {
+    let checked = std.os.with_win32_socket(fd.borrow()) { sock =>
+        let addr = std.os.sockaddr_in(0, 0)
+        let len = std.os.SockLen { len: 128 }
+        WinSock.peer(sock, mut addr, mut len) == 0
+            && (try std.os.sockaddr_decode(addr, len.len)) is .Ok(peer) && peer == expected
+    }
+    checked == .Some(true)
+}
+
+/// Windows has no Unix socketpair. The connector and accepted side must
+/// name each other before either endpoint is allowed to carry private bytes.
+pub layer Local: std.sys.Unix needs { std.sys.Unix, std.sys.Net, WinSock } {
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+            reuse_addr: false, backlog: 1,
+        })?
+        defer std.sys.Net.close_quiet(move listener)
+        let server = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let a = std.sys.Net.connect(server, .None)?
+        errdefer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.accept(listener)?
+        errdefer std.sys.Net.close_quiet(move b)
+        let client = std.sys.SocketAddr.localhost(std.sys.Net.local_port(a)?)
+        if std.sys.Net.local_port(b)? != server.port() || !matches(a, server) || !matches(b, client) {
+            fail std.sys.io(.Invalid, "private stream unavailable")
+        }
+        (move a, move b)
+    }
+    ..
+}

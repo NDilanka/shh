@@ -69,6 +69,7 @@ pub fn Route.params(route: Route) -> Vec<u8> fails { Error } {
         if route.reverse || route.unix() || route.destination.port != 0 { fail .InvalidCommand }
     } else if route.destination.path.is_empty() && route.destination.port == 0 { fail .InvalidCommand }
     let b = std.bytes.Bytes.new()
+    b.push_byte(2)
     b.push_byte(if route.reverse { 1 } else { 0 })
     route.listener.encode(mut b)?
     route.destination.encode(mut b)?
@@ -85,6 +86,10 @@ pub fn Route.allowed(route: Route, req: link.Request) -> bool {
     req.principal.has("forward.local")
 }
 
+pub fn forward_version(req: link.Request) -> bool {
+    !req.params.is_empty() && req.params[0] == 2
+}
+
 pub fn Endpoint.name(ep: Endpoint) -> Vec<u8> {
     if ep.path.is_empty() { return [] }
     std.bytes.of_str("${ep.path}\0")
@@ -98,6 +103,7 @@ pub struct Listener {
 }
 
 pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
+    if std.os.target() is .Windows { fail .Refused }
     let path = ep.name()
     let port: u16 = 0
     let inode: u64 = 0
@@ -108,7 +114,7 @@ pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
 
 pub fn Listener.close(mut l: Listener) needs { Posix } {
     close_fd(mut l.fd)
-    if l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
+    if !(std.os.target() is .Windows) && l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
     l.inode = 0
 }
 
@@ -146,6 +152,10 @@ pub fn Bindings.serve(mut b: Bindings, mut stream: link.Stream, request: link.Re
     route: Route, ports: Vec<u16>, cancel: i32)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
     let initial = b.owner.is_empty()
+    if !forward_version(request) {
+        stream.refuse(400, "unsupported forward version; use v2 on both ends")?
+        fail .Refused
+    }
     if !initial && b.owner != request.principal.device {
         stream.refuse(403, "forward owner mismatch")?
         fail .Refused

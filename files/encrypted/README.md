@@ -26,6 +26,7 @@ blood build files.encrypted.main -o ./build/file-trial
 blood build files.git.main -o ./build/git-remote-shh
 python3 files/encrypted/loopback.py python3 files/encrypted/parallel.py ./build/file-trial
 python3 files/encrypted/loopback.py python3 files/encrypted/endings.py ./build/file-trial
+python3 files/encrypted/loopback.py python3 files/encrypted/check.py ./build/file-trial
 python3 files/encrypted/loopback.py python3 files/test_copy.py ./build/file-trial --disk --files 12000 --mib 128 --cuts 6
 python3 files/encrypted/loopback.py python3 files/test_tools.py --exec-local ./build/file-trial --helper ./build/git-remote-shh --mib 128
 ```
@@ -37,21 +38,37 @@ The `--exec-local` argument selects the test dispatch convention (`argv` or
 A completed fixture requires both the authenticated pump and its worker
 to complete. `endings.py` also checks the actual client status separately.
 It contrasts clean half-closes with a missing final FIN after an upload
-receipt, download commit or command status. A short payload with a clean FIN
-must also fail without replacing an old file.
+receipt, download commit or command status. For both file cases the test
+waits until the old destination is replaced with the complete empty file.
+The client must still report failure on reset. A short payload with a clean
+FIN must fail without replacing the old file. There is no persisted copy
+receipt query: check actual destination bytes and metadata before deciding
+what to do after an ambiguous error. Never infer absence from a failed status.
+
+`check.py` exercises `file-trial cp --check SOURCE DEST`, including empty
+and nonempty post-placement resets, same-size and truncated destinations,
+source and parent replacement, concurrent mutation, stale partial evidence,
+loss of read rights, different grant roots and missing or malformed replies.
+It measures the entire loopback exchange for an 8 MiB comparison, not just
+the application digest, and checks that neither file's timestamps changed.
+This fixture is not the paired command dispatcher.
 
 ## Why `files.Native` can be shared
 
 `shareable` permits calls on independent workers; it does not make operations
 on the same file atomic or give a worker ownership of another worker's handles.
 
-- The only hash import is private. `digest` in `../wire.blood` supplies a
+- The hash imports are private. `digest` in `../wire.blood` supplies a
   fresh, writable 32-byte buffer every call, including for empty input. The
   [OpenSSL implementation](https://github.com/openssl/openssl/blob/openssl-3.5.10/crypto/sha/sha1_one.c)
   uses a shared static output only for a null output pointer. The pinned
   build has `OPENSSL_THREADS`. No mutable digest context, random state,
-  application cache or output buffer is shared by file workers. The process
+  application cache or output buffer is shared by file workers. Each
+  comparison owns its own EVP digest context and frees it on scope exit.
+  The process
   must not reconfigure or tear down OpenSSL while jobs are live.
+- Linux `getrandom` fills a caller-owned challenge buffer without a shared
+  generator in file code. A short fill cannot authorize a handover.
 - `readlinkat`, `symlinkat`, `utimensat` and the descriptor extended-attribute
   operations borrow caller-owned paths, buffers and descriptors for the
   duration of a call. They retain no pointers. Linux errno is thread-local.

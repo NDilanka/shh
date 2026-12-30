@@ -54,25 +54,26 @@ priv fn command_relay(mut stream: link.Stream, worker: i32, cancel: i32) -> Comm
 /// before it is sent. Unknown is never a reason to run again.
 pub fn serve_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
     record: CommandOutcome -> bool) -> CommandCompletion needs { Sys, std.sys.Net, std.sys.Process, std.sys.Fs } {
-    let (result, _) = command_flow(mut stream, launch, cancel, .None, record)
+    let (result, _) = command_flow(mut stream, launch, cancel, .None, { => true }, record)
     result
 }
 
 /// Durable mode for an authenticated host, after registry-backed admission.
 pub fn serve_reserved_command(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
-    reservation: CommandReservation, record: CommandOutcome -> bool) -> CommandCompletion
-    needs { Sys, std.sys.Net, std.sys.Process, std.sys.Fs, std.os.Libc } {
-    let (result, launched) = command_flow(mut stream, launch, cancel, .Some(reservation.clone()), record)
-    if !launched && (try commit_stop(reservation.worker, reservation.text)).is_err() {
+    move reservation: CommandReservation, record: CommandOutcome -> bool) -> CommandCompletion
+    needs { Sys, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let CommandReservation { record: saved } = move reservation
+    let (result, launched) = command_flow(mut stream, launch, cancel, .Some(saved.clone()), { => command_proof(saved) }, record)
+    if !launched && (try commit_stop(saved.worker, saved.text)).is_err() {
         return CommandCompletion {}
     }
-    if result.stopped { let _ = retire_command(reservation.worker) }
+    if result.stopped { let _ = retire_command(saved) }
     result
 }
 
 priv fn command_flow(mut stream: link.Stream, launch: CommandLaunch, cancel: i32,
-    reservation: Option<CommandReservation>, record: CommandOutcome -> bool) -> (CommandCompletion, bool)
-    needs { Sys, std.sys.Net, std.sys.Process, std.sys.Fs } {
+    reservation: Option<CommandRecord>, confirm: () -> bool, record: CommandOutcome -> bool) -> (CommandCompletion, bool)
+    needs { Sys, std.sys.Net, std.sys.Fs } {
     let unstarted = (CommandCompletion { stopped: true }, false)
     if !(std.os.target() is .Linux) || !valid_size(launch.size) || launch.program.is_empty() { return unstarted }
     if Sys.poll([cancel], 1, 0) != 0 || Sys.hungup(stream.borrow().raw_fd()) != 0 { return unstarted }
@@ -120,6 +121,7 @@ priv fn command_flow(mut stream: link.Stream, launch: CommandLaunch, cancel: i32
             command_relay(mut stream, worker, cancel) ?? .Unknown
         } else { .Unknown }
     }
+    stopped = stopped && confirm()
     if !stopped || result == .Unknown || !record(result) { return (CommandCompletion { stopped }, true) }
     let completion = CommandCompletion { outcome: result, stopped }
     let tail = std.bytes.Bytes.new()

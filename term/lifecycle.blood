@@ -154,6 +154,10 @@ priv fn commit_stop(w: link.Worker, expected: str) needs { std.os.Libc } fails {
 
 priv fn confirmed(dir: std.os.DirFd, w: link.Worker) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let text = launch(dir, w)?
+    matched_stop(dir, w, text)?
+}
+
+priv fn matched_stop(dir: std.os.DirFd, w: link.Worker, text: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     // Boot IDs can be virtualized or restored. Only the worker receipt counts.
     if read_record(dir, "${leaf(w)}.stopped")? != "stopped\n$text" { return false }
     // A concurrent reader may have observed rename before the writer's fsync.
@@ -175,6 +179,9 @@ pub fn forget(worker: link.Worker) needs { std.os.Libc } {
     defer dir.close_quiet()
     if !(confirmed(dir, worker) ?? false) { return }
     let base = leaf(worker)
+    if !absent(dir, "$base.control") {
+        if (try dir.unlink_at("$base.control", 0)).is_err() || (try dir.sync()).is_err() { return }
+    }
     if !absent(dir, "$base.stopped") {
         if (try dir.unlink_at("$base.stopped", 0)).is_err() || (try dir.sync()).is_err() { return }
     }

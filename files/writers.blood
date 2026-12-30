@@ -1,0 +1,205 @@
+namespace files
+
+@derive(Copy)
+pub struct Attempt {
+    pub connection: u64,
+    pub stream: u64,
+    pub handler: u64,
+}
+
+@derive(Copy)
+pub struct CancelRequest {
+    pub old: Attempt,
+    pub claimant: Attempt,
+    pub quiet_ns: u64,
+    pub drain_ns: u64,
+    pub expires_ns: u64,
+}
+
+@derive(Copy)
+pub enum CancelResult {
+    Active,
+    Stopped,
+    Unconfirmed,
+}
+
+@derive(Copy)
+pub enum CopyAdmission {
+    Normal,
+    ConflictOnly,
+}
+
+/// Only the network loop can check silence and wake one exact blocked stream.
+pub service Handover {
+    fn cancel_if_silent(request: CancelRequest) -> CancelResult
+}
+
+@derive(Copy)
+priv enum Phase { Opening, Receiving, Fencing, Drained, Committing }
+
+@derive(Copy)
+priv struct FileId {
+    priv dev: u64,
+    priv ino: u64,
+}
+
+priv struct Claim {
+    priv key: str,
+    priv scope: str,
+    priv version: str,
+    priv destination: str,
+}
+
+priv struct Slot {
+    priv claim: Claim,
+    priv owner: Attempt,
+    priv stage: FileId,
+    priv phase: Phase,
+    priv pending: Option<Attempt>,
+}
+
+/// Shared for the daemon lifetime. No descriptor operation or wait under this lock.
+pub struct Writers {
+    priv slots: std.sync.Mutex<Vec<Slot>>,
+}
+
+pub fn Writers.new() -> Writers {
+    Writers { slots: std.sync.Mutex.new<Vec<Slot>>([]) }
+}
+
+pub fn Writers.close(move w: Writers) {
+    let Writers { slots } = move w
+    let _ = slots.into_inner()
+}
+
+priv fn identical(a: Attempt, b: Attempt) -> bool {
+    a.handler == b.handler && a.connection == b.connection && a.stream == b.stream
+}
+
+priv fn reserved(slot: Slot, r: CancelRequest) -> bool {
+    if slot.pending is .Some(p) { identical(slot.owner, r.old) && identical(p, r.claimant) }
+    else { false }
+}
+
+@derive(Copy)
+priv enum Admission {
+    Open,
+    Wait(CancelRequest),
+    Busy,
+    Changed,
+}
+
+priv fn reserve(w: Writers, a: Attempt, claim: Claim, mode: CopyAdmission) -> Admission {
+    if a.handler == 0 { return .Busy }
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if slots[i].claim.key != claim.key { continue }
+            if !(slots[i].phase is .Receiving) || slots[i].pending is .Some
+                || slots[i].claim.scope != claim.scope || slots[i].owner.handler == a.handler {
+                return Admission.Busy
+            }
+            if slots[i].claim.version != claim.version || slots[i].claim.destination != claim.destination {
+                return Admission.Changed
+            }
+            slots[i].pending = .Some(a)
+            // A missed 5 s keepalive can leave 10 s between authenticated packets.
+            return Admission.Wait(CancelRequest {
+                old: slots[i].owner, claimant: a, quiet_ns: 12_000_000_000, drain_ns: 2_000_000_000,
+                expires_ns: std.perf.now_ns() + CLAIM_NS,
+            })
+        }
+        if mode is .ConflictOnly { return Admission.Busy }
+        slots.push(Slot { claim: claim.clone(), owner: a, stage: FileId { dev: 0, ino: 0 },
+            phase: .Opening, pending: .None })
+        Admission.Open
+    }
+}
+
+priv fn still_reserved(w: Writers, r: CancelRequest) -> bool {
+    w.slots.with { mut slots =>
+        for slot in slots {
+            if reserved(slot, r) && slot.phase is .Receiving { return true }
+        }
+        false
+    }
+}
+
+/// Called by the network loop at the final silence check, before interrupting the lane.
+pub fn fence(w: Writers, request: CancelRequest) -> bool {
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if reserved(slots[i], request) && slots[i].phase is .Receiving {
+                if std.perf.now_ns() >= request.expires_ns { return false }
+                slots[i].phase = .Fencing
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn abandon(w: Writers, request: CancelRequest) {
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if !reserved(slots[i], request) { continue }
+            if slots[i].phase is .Drained { let _ = slots.remove(i) ?? return }
+            else { slots[i].pending = .None }
+            return
+        }
+    }
+}
+
+priv fn inherit(w: Writers, request: CancelRequest, result: CancelResult) -> Option<FileId> {
+    if !(result is .Stopped) { return .None }
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if reserved(slots[i], request) && slots[i].phase is .Drained {
+                slots[i].owner = request.claimant
+                slots[i].pending = .None
+                slots[i].phase = .Opening
+                return Option<FileId>.Some(slots[i].stage)
+            }
+        }
+        Option<FileId>.None
+    }
+}
+
+priv fn receiving(w: Writers, a: Attempt, id: FileId) -> bool {
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if identical(slots[i].owner, a) && slots[i].phase is .Opening {
+                slots[i].stage = id
+                slots[i].phase = .Receiving
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn committing(w: Writers, a: Attempt) -> bool {
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if identical(slots[i].owner, a) && slots[i].phase is .Receiving {
+                slots[i].phase = .Committing
+                return true
+            }
+        }
+        false
+    }
+}
+
+// This must run after the descriptor closes, even on a reset during data transfer.
+priv fn release(w: Writers, a: Attempt) {
+    w.slots.with { mut slots =>
+        for i in 0..slots.len() {
+            if !identical(slots[i].owner, a) { continue }
+            if slots[i].phase is .Fencing && slots[i].pending is .Some {
+                slots[i].phase = .Drained
+            } else {
+                let _ = slots.remove(i) ?? return
+            }
+            return
+        }
+    }
+}

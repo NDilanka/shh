@@ -11,7 +11,7 @@ priv fn run_command(inbox: std.sync.Channel<link.Stream>, cmd: Command, job: str
     .NotStarted
 }
 
-priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId)
+priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId) -> Option<u64>
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native }
     fails { std.sys.IoError, quic.Error } {
     defer io.close()
@@ -20,18 +20,27 @@ priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId)
         let progress = pump.client(mut io, mut session, id)?
         session.drive_once(if progress { 0 } else { 2 })?
         while session.next_event() is .Some(ev) {
-            if ev is .ConnectionClosed { .. } | .StreamReset { .. } | .StreamStopSending { .. } { return }
+            if ev is .StreamReset { id: closed, error_code } && closed.raw() == id.raw() { return .Some(error_code) }
+            if ev is .ConnectionClosed { .. } { return .None }
+            if ev is .StreamStopSending { id: closed, error_code } && closed.raw() == id.raw() &&
+                error_code != files.SUPERSEDED_RESET { return .None }
         }
     }
+    .None
 }
 
-priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Outcome
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, quic.Native,
-        std.tasks.Tasks, std.sys.Process, forward.Posix } fails { std.sys.IoError, quic.Error } {
+priv fn work_stream(mut session: quic.Client, inbox: std.sync.Channel<link.Stream>)
+    -> (quic.StreamId, link.Stream) needs { std.sys.Net, std.sys.Unix, quic.Native }
+    fails { std.sys.IoError, quic.Error } {
     let id = session.open_bidi_stream()?
-    let inbox = std.sync.Channel.new<link.Stream>(1)
-    defer inbox.close_drain { move extra => extra.close() }
     let (stream, io) = link.pair()?
+    io.set_nonblocking(true) catch {
+        e => {
+            stream.close()
+            io.close()
+            fail e
+        }
+    }
     match move inbox.try_send(move stream) {
         .Ok(_) => (),
         .Err(.Full(extra)) | .Err(.Closed(extra)) => {
@@ -40,13 +49,50 @@ priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Out
             fail std.sys.io(.Invalid, "stream busy")
         }
     }
-    io.set_nonblocking(true) catch { e => { io.close(); fail e } }
+    (id, move io)
+}
+
+priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Outcome
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, quic.Native,
+        std.tasks.Tasks, std.sys.Process, forward.Posix } fails { std.sys.IoError, quic.Error } {
+    let inbox = std.sync.Channel.new<link.Stream>(1)
+    defer inbox.close_drain { move extra => extra.close() }
+    let (id, io) = work_stream(mut session, inbox)?
     scope {
         let worker = fork { run_command(inbox, cmd, job) }
         // After handoff even a failed opener may have reached the host.
-        let transport: Option<()> = try drive(move io, mut session, id)
+        let transport: Option<Option<u64>> = try drive(move io, mut session, id)
         let outcome = worker.join_ok()
-        if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Refused | .NotStarted) { return .Unknown }
+        if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Busy | .Refused | .NotStarted) { return .Unknown }
         outcome
+    }
+}
+
+priv fn show_check(result: files.Verification) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${result.message()}\n") ?? return error("could not write the comparison result.")
+    result.status()
+}
+
+priv fn compare_files(inbox: std.sync.Channel<link.Stream>, plan: files.Plan) -> files.Verification
+    needs { std.os.Libc, files.Native, std.sys.Net } {
+    let stream = inbox.recv() ?? return .Unreachable
+    defer stream.close()
+    files.check(plan, mut stream)
+}
+
+priv fn check_copy(mut session: quic.Client, plan: files.Plan) -> files.Verification
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, quic.Native,
+        std.tasks.Tasks, std.os.Libc, files.Native } fails { std.sys.IoError, quic.Error } {
+    let inbox = std.sync.Channel.new<link.Stream>(1)
+    defer inbox.close_drain { move extra => extra.close() }
+    let (id, io) = work_stream(mut session, inbox)?
+    scope {
+        let worker = fork { compare_files(inbox, plan) }
+        let transport: Option<Option<u64>> = try drive(move io, mut session, id)
+        let result = worker.join_ok()
+        if (transport.is_none() || transport is .Some(.Some(_))) && (result is .Matches | .Differs) {
+            return .Inconclusive
+        }
+        result
     }
 }

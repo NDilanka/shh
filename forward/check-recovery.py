@@ -90,6 +90,27 @@ async def check(args, unix=None, via=0, deny=False):
 
 async def main():
     assert [name for _, name in socket.if_nameindex()] == ["lo"]
+    with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket(type=socket.SOCK_DGRAM) as c:
+        for endpoint in (a, c):
+            endpoint.bind((loopback, 0))
+            endpoint.settimeout(3)
+        p = await asyncio.create_subprocess_exec(binary, "recover-deny", "jump",
+                                                str(a.getsockname()[1]), str(c.getsockname()[1]),
+                                                stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            ready = await asyncio.wait_for(p.stderr.readline(), 5)
+            assert ready.startswith(b"listening "), ready
+            a.sendto(b"first", (loopback, int(ready.split()[1])))
+            assert c.recv(64) == b"first"
+            p.stdin.write(b"cut")
+            await p.stdin.drain()
+            assert await asyncio.wait_for(p.wait(), 6) == 255
+            assert b"listening" not in await p.stderr.read()
+            print("jump grant change denied", flush=True)
+        finally:
+            if p.returncode is None:
+                p.kill()
+                await p.wait()
     with tempfile.TemporaryDirectory() as home:
         source, target = Path(home) / "source", Path(home) / "target"
         tcp = await asyncio.start_server(server, loopback, 0)

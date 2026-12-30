@@ -5,6 +5,19 @@ priv const QUERY: u8 = 33
 priv const FIRST: u8 = 1
 priv const CACHED: u8 = 2
 
+/// Reserve capacity only for the exact read-only form accepted by dispatch.
+pub fn is_status(request: link.Request) -> bool {
+    let params = request.params.view_of()
+    request.kind == "exec" && request.principal.has("exec") && params.len() == 33 &&
+        params[0] == QUERY && valid_id(std.text.from_utf8_slice(params[1..]) ?? "")
+}
+
+pub fn refuse_busy(mut stream: link.Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    stream.refuse(503, "host busy; this attempt did not start")?
+    let tail = std.bytes.Bytes.new()
+    if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+}
+
 priv fn envelope(id: str, cmd: [u8]) -> Vec<u8> fails { Error } {
     if !valid_id(id) { fail .InvalidCommand }
     let b = std.bytes.Bytes.new()
@@ -40,6 +53,7 @@ pub fn submit(mut stream: link.Stream, id: str, args: Vec<str>, shell: bool,
     stream.open("exec", envelope(id, cmd)?)?
     if stream.reply()? is .Refuse { code, .. } {
         let result = refused(mut stream)?
+        if code == 503 { return .Busy }
         if code == 507 && error >= 0 {
             let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
             defer guard.restore()
@@ -103,7 +117,7 @@ priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, sto
         stream.refuse(403, "exec not permitted")?
         fail .Refused
     }
-    if params.len() < 33 || (params[0] == QUERY && params.len() != 33)
+    if params.len() < 33 || (params[0] == QUERY && !is_status(request))
         || (params[0] == SUBMIT && !valid(params[33..])) {
         stream.refuse(400, "invalid command envelope")?
         fail .InvalidCommand
