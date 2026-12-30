@@ -141,7 +141,7 @@ priv fn sign_off(mut d: Device, who: str) needs { Sys } {
     if d.who == who { detach(mut d) }
 }
 
-priv fn open_device(mut next: Device, mut writer: Device, mut viewer: Device, mut history: Device, mut s: Session, worker: link.Worker) -> bool needs { Sys, std.sys.Random, std.sys.Fs } {
+priv fn open_device(mut next: Device, mut writer: Device, mut viewer: Device, mut history: Device, mut s: Session, worker: link.Worker, mut child: pty.Pty) -> bool needs { Sys, std.sys.Random, std.sys.Fs, pty.PtySys } {
     let n = receive(next.fd, mut next.request)
     if n == 0 || n == -1 { detach(mut next); return false }
     if next.request.len() < HEADER { return false }
@@ -156,7 +156,10 @@ priv fn open_device(mut next: Device, mut writer: Device, mut viewer: Device, mu
     let who = "${principal.number}:$id"
     let h = header(next.request.view_of()[at..])
     if h.kind == DESCRIBE {
-        let line = summary(worker, s, writer.fd >= 0 || viewer.fd >= 0, jobs(s.leader))
+        // A descendant can outlive the shell and keep the slave PTY open.
+        let line = if child.try_wait().is_some() {
+            remaining_line(worker, s.age)
+        } else { summary(worker, s, writer.fd >= 0 || viewer.fd >= 0, jobs(s.leader)) }
         let _ = Sys.write(next.fd, line)
         detach(mut next)
         return false
@@ -264,7 +267,7 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
         if d.fd >= 0 && !service(mut d, mut s, child, master, poll) { detach(mut d) }
         if viewer.fd >= 0 && !service(mut viewer, mut s, child, master, poll >> 6) { detach(mut viewer) }
         if (poll & 64) != 0 && next.fd >= 0 {
-            if open_device(mut next, mut d, mut viewer, mut history, mut s, worker) {
+            if open_device(mut next, mut d, mut viewer, mut history, mut s, worker, mut child) {
                 ack = next.fd
                 next.fd = -1
                 return 0
@@ -282,7 +285,10 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
                 detach(mut history)
             }
         }
-        if d.finished && d.reply.is_empty() { return 0 }
+        if d.finished && d.reply.is_empty() {
+            end_ipc(d.fd)
+            return 0
+        }
         if (poll & 4) != 0 && !child.is_eof() {
             data.clear()
             let n = child.read_some(mut data) catch { std.sys.IoError { .. } => return 255 }
@@ -301,6 +307,7 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
         if child.is_eof() && s.status.is_none() {
             if child.try_wait() is .Some(status) { s.status = .Some(code(status)) }
         }
+        if s.status.is_some() && d.fd < 0 { return 0 }
         if d.fd >= 0 && !next_output(mut d, mut s) { detach(mut d) }
         if viewer.fd >= 0 && !next_output(mut viewer, mut s) { detach(mut viewer) }
     }
@@ -310,21 +317,35 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
 /// Only trusted local launchers supply the program and environment.
 pub fn worker_loop(worker: link.Worker, shell: str, options: pty.SpawnOptions, ready: bool) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let text = reserve(worker) ?? return 255
+    run_registered(worker, shell, options, ready, text)
+}
+
+priv fn run_registered(worker: link.Worker, shell: str, options: pty.SpawnOptions, ready: bool, text: str) -> u8
+    needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if Sys.adopt() != 0 { return 255 }
+    let clock = std.time.Timer.start()
     let listener = Sys.unix(worker.socket, 1)
     if listener < 0 { return 255 }
-    defer {
-        let _ = Sys.close(listener)
-        let _ = try std.sys.Fs.remove(worker.socket)
+    let child = pty.Pty.spawn(shell, ["-l"], options) catch {
+        std.sys.IoError { .. } => {
+            let _ = Sys.close(listener)
+            let _ = (try std.os.unlink(worker.socket)).is_ok()
+            return 255
+        },
     }
-    let child = pty.Pty.spawn(shell, ["-l"], options) catch { std.sys.IoError { .. } => return 255 }
     let ack: i32 = -1
     let result = if ready && (try std.sys.Stdio.write_out("ready")).is_err() { 255u8 } else {
         supervise(worker, listener, shell, mut child, mut ack)
     }
     let status = child.kill_and_close()
+    let empty = wait_for_jobs(worker, listener, mut ack, clock)
+    let closed = Sys.close(listener) == 0
+    let unlinked = (try std.os.unlink(worker.socket)).is_ok()
+    let complete = empty && closed && unlinked && !(status is .Unknown) && (try commit_stop(worker, text)).is_ok()
     if ack >= 0 {
-        if !(status is .Unknown) { let _ = Sys.write(ack, "stopped") }
+        if complete { let _ = Sys.write(ack, "stopped") }
         let _ = Sys.close(ack)
     }
-    result
+    if complete { result } else { 255 }
 }

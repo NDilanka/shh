@@ -1,6 +1,9 @@
 namespace term
 
 pub shareable extern service Sys {
+    priv fn adopt() -> i32 = "shh_term_adopt";
+    priv fn reap() -> i32 = "shh_term_reap";
+    priv fn stop_child(pid: i32) -> i32 = "shh_term_stop_child";
     priv fn session(pid: u32) -> i32 = "shh_term_session";
     priv fn foreground(fd: i32) -> i32 = "shh_term_foreground";
     priv fn account(mut buf: [u8], field: i32) -> i32 = "shh_term_account";
@@ -8,6 +11,7 @@ pub shareable extern service Sys {
     priv fn accept(listener: i32) -> i32 = "shh_term_accept";
     priv fn nonblock(fd: i32) -> i32 = "shh_term_nonblock";
     priv fn close(fd: i32) -> i32 = "shh_term_close";
+    priv fn end(fd: i32) -> i32 = "shh_term_end";
     priv fn read(fd: i32, mut data: [u8]) -> i32 = "shh_term_read";
     priv fn write(fd: i32, data: [u8]) -> i32 = "shh_term_write";
     priv fn poll(fds: [i32], events: u32, ms: i32) -> i32 = "shh_term_poll";
@@ -32,4 +36,15 @@ priv fn flush(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { Sys } {
     let n = Sys.write(fd, buf.view_of())
     if n > 0 { buf.consume(n.to_u64()) }
     n > 0 || n == -2
+}
+
+// Closing AF_UNIX with a late screen acknowledgment still unread can reset
+// the relay and hide a real remote exit status. Exchange local half-closes
+// before releasing the worker socket, without waiting for a network RTT.
+priv fn end_ipc(fd: i32) needs { Sys } {
+    if Sys.end(fd) != 0 { return }
+    let tail = std.bytes.Bytes.new()
+    while tail.len() <= WINDOW && Sys.poll([fd], 1, 200) == 1 {
+        if receive(fd, mut tail) <= 0 { return }
+    }
 }

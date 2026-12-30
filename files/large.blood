@@ -10,7 +10,7 @@ priv fn version(st: std.sys.CStat) -> std.bytes.Bytes needs { Native } fails { E
     digest(value)?
 }
 
-priv fn send_file(mut s: link.Stream, dir: std.os.DirFd, e: Entry, st: std.sys.CStat)
+priv fn send_file(mut s: link.Stream, dir: std.os.DirFd, e: Entry, st: std.sys.CStat, source: [u8])
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let file = open_regular(dir, e.name, st)?
@@ -19,7 +19,9 @@ priv fn send_file(mut s: link.Stream, dir: std.os.DirFd, e: Entry, st: std.sys.C
     head.push_byte(REGULAR)
     encode(mut head, e)
     head.push_bytes(version(st)?)
+    if source.len() > 0 { head.push_bytes(digest(source)?) }
     s.send(head)?
+    if source.len() > 0 { await_ready(mut s)? }
     let at: u64 = 0
     while at < e.size {
         Grant.check()?
@@ -89,15 +91,31 @@ priv fn receive_windows(mut s: link.Stream, file: std.os.Fd, size: u64, partial:
     }
 }
 
-priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry)
+priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, single: bool)
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let token = take(mut s, 32)?
     let old = existing(dir, name)?
     if old is .Some(st) && kind(st)? != REGULAR { fail .Unsafe }
     let part = stage_name(name)?
-    let file = stage(dir, name, part, token)?
+    let file = stage(dir, name, part, token) catch {
+        Error.Busy => {
+            // A directory transfer might already have published earlier entries.
+            if single { fail Error.LocalInUse }
+            fail Error.Busy
+        },
+        _ => ?
+    }
     defer std.os.close_quiet(move file)
+    receive_data(mut s, dir, name, e, file, old)?
+    std.os.ftruncate(mut file, e.size)?
+    finish(dir, name, part, file, e, old)?
+    dir.sync()?
+}
+
+priv fn receive_data(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, file: std.os.Fd, old: Option<std.sys.CStat>)
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
     let partial = std.sys.stat_size(file.fstat()?).to_u64()
     if partial > e.size { fail .Mismatch }
     if old is .Some(before) {
@@ -109,7 +127,4 @@ priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry
     }
     s.send([DONE])?
     expect(mut s, COMMIT)?
-    std.os.ftruncate(mut file, e.size)?
-    finish(dir, name, part, file, e, old)?
-    dir.sync()?
 }

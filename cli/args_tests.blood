@@ -34,6 +34,15 @@ test "exactly one copy endpoint is remote" {
     assert parse(["cp", "a:b", "b:c"]).is_none()
 }
 
+test "a complete pre-acceptance busy result is not an unknown command outcome" {
+    provide { std.sys.Host, std.os.Libc, WindowsResult, forward.Posix } {
+        let id = "0123456789abcdef0123456789abcdef"
+        let .Some(cmd) = parse(["--request", id.clone(), "box", "true"]) else { assert false; return }
+        assert report(cmd, id, .Some(.Busy)) == 255
+        assert forward.result_json(id, .Busy) == "{\"id\":\"$id\",\"state\":\"busy\"}"
+    }
+}
+
 test "host lock conflicts only with the same private state root" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new_in("/tmp", "shh-lock")?

@@ -2,7 +2,7 @@ Package {
     name: "remote"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["umask", "shh_result_reserve", "shh_result_write"]
+        symbols: ["umask", "waitpid", "shh_result_reserve", "shh_result_write"]
         windows: Link {
             c_sources: ["win_result.c"]
             c_flags: ["-std=c11", "-O2"]

@@ -24,7 +24,9 @@ priv fn target() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, s
                 let data = std.bytes.Bytes.new()
                 let r = server.stream_read(conn_id, stream_id, mut data, 128)?
                 if r.fin && data.view_of().eq(b"fixture-marker-request") {
-                    let _ = server.stream_write(conn_id, stream_id, marker, true)?
+                    let _ = server.stream_write(conn_id, stream_id, marker.view_of()[0..48], true)?
+                } else if r.fin && data.view_of().eq(b"fixture-next-request") {
+                    let _ = server.stream_write(conn_id, stream_id, marker.view_of()[48..96], true)?
                 }
             }
         }
@@ -32,7 +34,7 @@ priv fn target() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, s
     }
 }
 
-priv fn origin() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, quic.Native }
+priv fn origin(resume: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, quic.Native }
     fails { quic.Error, std.sys.IoError } {
     let trust = file("trusted.pem")?
     let der = file("trusted.der")?
@@ -40,7 +42,8 @@ priv fn origin() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, s
     let location = try {
         let port = std.sys.Net.local_port(socket)?
         std.sys.Stdio.write_out("$port\n")?
-        let bytes = std.sys.Stdio.read_all_bytes(32)?
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut bytes)?
         let text = bytes.to_str() ?? ""
         let relay = std.num.parse_u64(text.trim()) ?? 0
         if relay == 0 || relay > 65535 { fail std.sys.io(.Invalid, "relay address") }
@@ -53,19 +56,35 @@ priv fn origin() needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, s
     }
     let c = quic.Client.connect_bound(move socket, std.sys.SocketAddr.localhost(location.1), config)?
     defer c.close(0, "done")
-    let _ = c.channel(der)?
+    let binding = c.channel(der)?
     let id = c.open_bidi_stream()?
     c.stream_write_all(id, b"fixture-marker-request", true)?
     let reply = std.bytes.Bytes.new()
     let _ = c.stream_read_to_end(id, mut reply, 128, 3000)?
     std.sys.Stdio.write_out(reply.view_of())?
+    if resume {
+        let next = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut next)? != 1 || !next.view_of().eq(b"1") {
+            fail std.sys.io(.Invalid, "missing resumption signal")
+        }
+        let second = c.open_bidi_stream()?
+        c.stream_write_all(second, b"fixture-next-request", true)?
+        reply.clear()
+        let _ = c.stream_read_to_end(second, mut reply, 128, 3000)?
+        if !c.channel(der)?.view_of().eq(binding.view_of()) {
+            fail std.sys.io(.Invalid, "inner connection changed")
+        }
+        std.sys.Stdio.write_out(reply.view_of())?
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, quic.Native } {
         let args = std.os.args()
         try {
-            if args.len() == 1 && args[0] == "target" { target()? } else { origin()? }
+            if args.len() == 1 && args[0] == "target" { target()? } else {
+                origin(args.len() == 1 && args[0] == "resume")?
+            }
             0
         } catch {
             quic.Error.TlsError { .. } => 77,

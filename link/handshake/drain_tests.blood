@@ -1,0 +1,133 @@
+namespace handshake
+
+priv fn datagram(sock: std.os.Fd, dest: std.sys.SocketAddr, data: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    assert std.sys.Net.send_to(sock, dest, data)? == data.len()
+}
+
+priv fn fill(sock: std.os.Fd, dest: std.sys.SocketAddr, count: u64)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..count { datagram(sock, dest, b"bad")? }
+}
+
+test "bounded drains require observed socket exhaustion and count discarded packets" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let seed = random_key()?
+        let der = leaf(seed)?
+        let cfg = quic.ServerConfig {
+            cert_pem: pem(false, der)?, key_pem: pem(true, seed)?, alpn: ["shh/1"],
+        }
+        let s = quic.Server.bind(std.sys.SocketAddr.localhost(0), cfg)?
+        defer s.close()
+        let dest = s.local_addr()
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        assert !s.drain_rx_now(0)?.empty && s.drain_rx_now(1)?.empty
+        fill(sock, dest, 320)?
+        let first = s.drain_rx_now(256)?
+        assert first.count == 256 && !first.empty
+        for _ in 0..48 {
+            fill(sock, dest, 17)?
+            let busy = s.drain_rx_now(17)?
+            assert busy.count == 17 && !busy.empty
+        }
+        let exact = s.drain_rx_now(64)?
+        assert exact.count == 64 && !exact.empty
+        let next = s.drain_rx_now(64)?
+        assert next.count == 0 && next.empty
+        assert s.next_event().is_none()
+    }
+}
+
+test "an old stream behind a full receive cycle advances before observed empty" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let seed = random_key()?
+        let der = leaf(seed)?
+        let cfg = quic.ServerConfig {
+            cert_pem: pem(false, der)?, key_pem: pem(true, seed)?, alpn: ["shh/1"],
+        }
+        let s = quic.Server.bind(std.sys.SocketAddr.localhost(0), cfg)?
+        defer s.close()
+        let remote = s.local_addr()
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        std.sys.Net.set_nonblocking(sock, true)?
+        let local = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sock)?)
+        let tls = quic.ClientTlsCtx.new(quic.ClientConfig {
+            alpn: ["shh/1"], server_name: "shhd.invalid", ca_pem: .Some(pem(false, der)?),
+        })?
+        defer tls.close()
+        let c = quic.Connection.client_with_tls(tls, "shhd.invalid", quic.TransportConfig {}, local, remote, std.sys.Clock.now())?
+        defer c.destroy()
+        let peer: u64 = 0
+        let data = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        let settle = std.sys.Clock.now() + 100_000_000
+        while peer == 0 || !c.is_handshake_completed() || std.sys.Clock.now() < settle {
+            let now = std.sys.Clock.now()
+            assert now < deadline
+            if c.next_expiry_ns() is .Some(exp) && exp <= now { c.handle_expiry(now)? }
+            data.clear()
+            while c.write_packet(mut data, now)? > 0 {
+                datagram(sock, remote, data)?
+                data.clear()
+            }
+            s.drive_once(1)?
+            while s.next_event() is .Some(ev) {
+                if ev is .PeerConnected { conn_id, .. } { peer = conn_id }
+            }
+            loop {
+                let info = std.sys.Net.recv_from(sock, mut data, 65536) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => break,
+                    e => fail e,
+                }
+                c.read_packet(data, local, info.addr, std.sys.Clock.now())?
+                data.clear()
+            }
+        }
+        let _ = c.open_bidi_stream()?
+        let id = c.open_bidi_stream()?
+        assert id.raw() == 4
+        for chunk in ["first", "later"] {
+            assert c.stream_write(id, chunk, false)? == chunk.len()
+            data.clear()
+            while c.write_packet(mut data, std.sys.Clock.now())? == 0 {
+                let now = std.sys.Clock.now()
+                assert now < deadline
+                if c.next_expiry_ns() is .Some(exp) && exp <= now { c.handle_expiry(now)? }
+            }
+            let received = s.conn_stats(peer)?.pkt_recv
+            if chunk == "later" { fill(sock, remote, 257)? }
+            datagram(sock, remote, b"")?
+            datagram(sock, remote, data)?
+            datagram(sock, remote, data)?
+            datagram(sock, remote, b"bad")?
+            if chunk == "later" {
+                let limited = s.drain_rx_now(256)?
+                assert limited.count == 256 && !limited.empty && s.conn_stats(peer)?.pkt_recv == received
+            }
+            let full = s.drain_rx_now(32)?
+            assert full.empty && full.count == (if chunk == "later" { 5 } else { 4 })
+            assert s.conn_stats(peer)?.pkt_recv == received + 1
+            let ready = false
+            while s.next_event() is .Some(ev) {
+                if ev is .StreamReadable { conn_id, stream_id, .. } {
+                    assert conn_id == peer && stream_id.raw() == 4
+                    ready = true
+                }
+            }
+            assert ready
+            let payload = std.bytes.Bytes.new()
+            let got = s.stream_read(peer, id, mut payload, 64)?
+            assert !got.fin && payload.view_of().eq(chunk)
+            datagram(sock, remote, data)?
+            datagram(sock, remote, b"junk")?
+            let ignored = s.drain_rx_now(8)?
+            assert ignored.count == 2 && ignored.empty
+            assert s.conn_stats(peer)?.pkt_recv == received + 1
+            assert s.next_event().is_none()
+        }
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "winstream"
+    caps: [.Net]
+    ffi: Ffi { symbols: ["getpeername"] }
+}

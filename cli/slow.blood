@@ -1,0 +1,59 @@
+namespace remote.slow
+
+priv fn closed(mut session: quic.Client) -> bool needs { quic.Native } {
+    while session.next_event() is .Some(ev) {
+        if ev is .ConnectionClosed { is_application: true, code: 2 } { return true }
+    }
+    false
+}
+
+priv fn confirmed(start: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.write_out("closed $elapsed\n")?
+    0
+}
+
+// Private fixture: no feature payload is sent and no reply is consumed.
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+    std.sys.Random, handshake.ClientStore, handshake.OpenSSL, quic.Native }
+    fails { std.os.Errno, std.sys.IoError, handshake.Error, quic.Error } {
+    let args = std.os.args()
+    if args.len() != 1 || !(args[0] is "partial" | "unread") { return 64 }
+    let bind = std.sys.Env.var("SHH_BIND") ?? return 64
+    let home = std.sys.Env.var("HOME") ?? return 64
+    let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return 64
+    let login = handshake.lookup("$home/.shh", "mybox")?
+    let session = handshake.dial(login, local)?
+    defer session.close(0, "test complete")
+    let id = session.open_bidi_stream()?
+    if args[0] == "partial" {
+        session.stream_write_all(id, b"\0\0", false)?
+    } else {
+        let job = std.enc.hex_str(std.sys.Random.bytes(16)?)
+        let request = link.opener("exec", std.bytes.of_str(" $job\u{1}echo late >> unread-effect\0"))?
+        let wire = std.bytes.Bytes.new()
+        wire.push_u32_be(request.len().to_u32())
+        wire.push_bytes(request)
+        session.stream_write_all(id, wire.view_of(), false)?
+    }
+    std.sys.Stdio.write_out("opened\n")?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 13_000_000_000 {
+        session.drive_once(20) catch {
+            quic.Error.Closed { is_application: true, code: 2, .. } => return confirmed(start)?,
+            quic.Error.Draining => {
+                if closed(mut session) { return confirmed(start)? }
+                fail quic.Error.Draining
+            },
+            e => fail e,
+        }
+        if closed(mut session) { return confirmed(start)? }
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, handshake.OpenSSL, handshake.LinuxStore, quic.Native } {
+        run() ?? 2
+    }
+}
