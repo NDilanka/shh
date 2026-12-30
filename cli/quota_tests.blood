@@ -54,3 +54,17 @@ test "a pending generation retains its reservation until cleanup completes" {
     let after = guaranteed(devices)
     assert after.len() == 16 && !after.contains(1) && after.contains(17)
 }
+
+test "a successor takes the exact released job seat without opening a new seat" {
+    let q = new_quota(1, 0, 1)
+    let protected: Set<u64> = Set.new()
+    protected.insert(1)
+    assert reserve_job(mut q, 7, 1, protected)
+    assert !replace_lease(mut q, 8, 11)
+    assert !replace_lease(mut q, 7, 0)
+    assert replace_lease(mut q, 7, 11)
+    assert !release_job(mut q, 7)
+    assert !reserve_job(mut q, 12, 1, protected)
+    assert release_job(mut q, 11)
+    assert reserve_job(mut q, 12, 1, protected)
+}

@@ -11,7 +11,7 @@ priv fn run_command(inbox: std.sync.Channel<link.Stream>, cmd: Command, job: str
     .NotStarted
 }
 
-priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId)
+priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId) -> Option<u64>
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native }
     fails { std.sys.IoError, quic.Error } {
     defer io.close()
@@ -20,9 +20,13 @@ priv fn drive(move io: link.Stream, mut session: quic.Client, id: quic.StreamId)
         let progress = pump.client(mut io, mut session, id)?
         session.drive_once(if progress { 0 } else { 2 })?
         while session.next_event() is .Some(ev) {
-            if ev is .ConnectionClosed { .. } | .StreamReset { .. } | .StreamStopSending { .. } { return }
+            if ev is .StreamReset { id: closed, error_code } && closed.raw() == id.raw() { return .Some(error_code) }
+            if ev is .ConnectionClosed { .. } { return .None }
+            if ev is .StreamStopSending { id: closed, error_code } && closed.raw() == id.raw() &&
+                error_code != files.SUPERSEDED_RESET { return .None }
         }
     }
+    .None
 }
 
 priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Outcome
@@ -44,7 +48,7 @@ priv fn execute(mut session: quic.Client, cmd: Command, job: str) -> forward.Out
     scope {
         let worker = fork { run_command(inbox, cmd, job) }
         // After handoff even a failed opener may have reached the host.
-        let transport: Option<()> = try drive(move io, mut session, id)
+        let transport: Option<Option<u64>> = try drive(move io, mut session, id)
         let outcome = worker.join_ok()
         if transport.is_none() && !(outcome is .Exit(_) | .Signal(_) | .Busy | .Refused | .NotStarted) { return .Unknown }
         outcome

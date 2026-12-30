@@ -77,11 +77,13 @@ SHH errors return 255 with a diagnostic on stderr, never fake program output. Af
 
 ## Concurrent work
 
-One paired device can run up to 32 regular jobs, and a host can admit up to 96. This includes active commands, terminal attachments and copies. A detached terminal does not occupy a handler. The oldest 16 devices have two protected places each, including devices whose removal is still pending. The other places are shared. `shhd devices` identifies devices using only the shared pool. Status and terminal list have separate bounded capacity.
+One paired device can run up to 32 regular jobs, and a host can admit up to 96. This includes active command, terminal attachment and copy handlers. A detached terminal worker does not occupy a handler. The oldest 16 devices have two protected places each, including devices whose removal is still pending. The other places are shared. `shhd devices` identifies devices using only the shared pool. Status, terminal list, forward setup, and matching upload handover use separately bounded paths.
 
-A confirmed busy result means this attempt did not start or enter a queue. Missing confirmation is not proof of no effect. Use the same command request ID and look up its status.
+A confirmed busy result means this attempt did not start. No queue will run it later. If a refusal did not arrive, that is not proof of no effect. Use the same command request ID and look up its status. A copy does not retry automatically. A replacement upload must be an explicit, matching restart. It cannot inherit a partial until the receiver confirms that the older writer has stopped.
 
-One device can keep up to 32 loopback listeners and the daemon up to 64. Idle listeners do not hold handlers. The host allows at most 256 forwarded connections, and one device can occupy at most 128. This preview grants **one forwarding target per device**.
+The guarded copy protocol requires compatible versions at both ends.
+
+A device may keep up to 32 loopback listeners and the daemon up to 64. An idle listener does not hold a handler. The host allows at most 256 forwarded connections, and no single device can occupy more than 128. This preview still grants **one forwarding target per device**; it does not grant a range of remote ports.
 
 ## Private integration test
 
@@ -96,6 +98,7 @@ python3 -B cli/check_capacity.py --jobs 96 --rounds 5
 blood build remote.slow.main -o build/slow
 python3 -B cli/check_net_load.py
 python3 -B cli/check_killed_upload.py
+python3 -B cli/check_busy_recovery.py --seconds 60
 ```
 
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.

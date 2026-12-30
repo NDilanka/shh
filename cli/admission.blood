@@ -1,7 +1,7 @@
 namespace remote
 
 @derive(Copy)
-priv enum Class { Work, Status, List, Forward, Refusal }
+priv enum Class { Work, Status, List, Forward, Handover, Refusal }
 
 priv struct Limits {
     priv protected: Set<u64> = Set.new()
@@ -10,6 +10,7 @@ priv struct Limits {
     priv list: Quota = control_quota()
     priv forward: Quota = new_quota(32, 32, 2)
     priv setup: Quota = new_quota(4, 8, 1)
+    priv handover: Quota = new_quota(1, 4, 1)
     priv refusal: Quota = new_quota(16, 16, 1)
     priv reading: Quota = new_quota(48, 64, 4)
 }
@@ -25,6 +26,7 @@ priv fn admit(mut limits: Limits, kind: Class, number: u64, generation: u64) -> 
             let _ = release_job(mut limits.forward, number)
             false
         },
+        .Handover => reserve_job(mut limits.handover, number, generation, limits.protected),
         .Refusal => reserve_job(mut limits.refusal, number, generation, limits.protected),
     }
 }
@@ -38,6 +40,7 @@ priv fn release(mut limits: Limits, kind: Class, number: u64) {
             let _ = release_job(mut limits.setup, number)
             release_job(mut limits.forward, number)
         },
+        .Handover => release_job(mut limits.handover, number),
         .Refusal => release_job(mut limits.refusal, number),
     }
 }
@@ -52,6 +55,7 @@ priv fn classify(request: link.Request) -> Class {
 priv linear struct Opening {
     priv peer: u64
     priv attempt: u64
+    priv id: quic.StreamId
     priv stream: link.Stream
     priv principal: link.Principal
     priv reader: link.Incoming
@@ -80,6 +84,7 @@ priv fn discard_job(move job: Dispatch) needs { std.sys.Net } {
 priv linear struct Running {
     priv peer: u64
     priv attempt: u64
+    priv stream: quic.StreamId
     priv kind: Class
     priv deadline: u64
     priv slot: u64
@@ -100,8 +105,10 @@ priv fn enqueue(ch: std.sync.Channel<Dispatch>, move stream: link.Stream, move d
 }
 
 priv fn dispatch(channel: std.sync.Channel<Dispatch>, peer: u64, attempt: u64, owner: u64, root: str,
-    shell: str, limit: i32, children: std.sync.Channel<u32>) -> Option<Listener>
-    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random } {
+    shell: str, limit: i32, children: std.sync.Channel<u32>, writers: files.Writers,
+    claims: std.sync.Channel<ClaimQuery>, reply: std.sync.Channel<ClaimReply>, slot: u64,
+    stream_id: u64, conflict_only: bool) -> Option<Listener>
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let job = channel.recv() ?? return .None
     let Dispatch { stream, decision } = move job
     // PoolTasks may fall back to running inline if a carrier cannot start.
@@ -115,7 +122,12 @@ priv fn dispatch(channel: std.sync.Channel<Dispatch>, peer: u64, attempt: u64, o
     }
     defer stream.close()
     match decision {
-        .Request(request) => handle(mut stream, request, root, shell, limit, children) ?? (),
+        .Request(request) => {
+            let handle_id = files.Attempt { connection: peer, stream: stream_id, handler: attempt }
+            provide { UploadHandover(claims, reply, slot) } {
+                handle(mut stream, request, root, shell, limit, children, writers, handle_id, conflict_only) ?? ()
+            }
+        },
         .Deny { code: 503, .. } => forward.refuse_busy(mut stream) ?? (),
         .Deny { code, message } => stream.refuse(code, message) ?? (),
     }
