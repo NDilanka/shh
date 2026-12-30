@@ -69,18 +69,31 @@ def case(host, client, stack, status, mode):
         probe.bind((HOST, 0))
         listen = f"{HOST}:{probe.getsockname()[1]}"
 
+    def startup_failure(process, first=b""):
+        try:
+            _, rest = process.communicate(timeout=1)
+        except sp.TimeoutExpired as err:
+            rest = err.stderr or b""
+        code = process.poll()
+        status = "still running" if code is None else f"exit {code}"
+        detail = (first + rest).decode(errors="replace").strip()
+        return f"host {status}, stderr: {detail!r}"
+
     def started(process, pending=None):
-        require(select.select([process.stderr], [], [], 6)[0], "no startup response")
+        if not select.select([process.stderr], [], [], 6)[0]:
+            raise RuntimeError(f"no startup response ({startup_failure(process)})")
         if pending:
             warning = process.stderr.readline()
             require(pending in warning and b"may still be running" in warning,
                     "missing worker-specific startup warning")
             print(warning.decode().strip(), flush=True)
-        ready = process.stderr.readline().strip() == f"shhd: listening on {listen}".encode()
-        return process, ready
+        first = process.stderr.readline()
+        ready = first.strip() == f"shhd: listening on {listen}".encode()
+        return process, ready, first
 
     def start(pending=None):
-        process = host.start("--listen", listen, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE)
+        # communicate() must still see stderr after the first startup line is read.
+        process = host.start("--listen", listen, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE, bufsize=0)
         stack.callback(stop, process)
         return started(process, pending)
 
@@ -112,9 +125,9 @@ def case(host, client, stack, status, mode):
                             "fixture", listen, program="/bin/sh", stdin=sp.PIPE, stdout=sp.DEVNULL,
                             stderr=sp.PIPE, bufsize=0)
         stack.callback(stop, daemon)
-        daemon, ready = started(daemon)
+        daemon, ready, _ = started(daemon)
     else:
-        daemon, ready = start()
+        daemon, ready, _ = start()
     require(ready, "host unavailable")
     invitation = host.run("invite", "--allow", "terminal,attach.read,attach.write,exec").stdout
     client.run("pair", "mybox", data=invitation)
@@ -171,7 +184,7 @@ def case(host, client, stack, status, mode):
         for attempt in range(2):
             daemon.stdin.write(b"restart\n")
             daemon.stdin.flush()
-            daemon, ready = started(daemon, session)
+            daemon, ready, _ = started(daemon, session)
             require(ready and lease_held(lease) and registration.exists(), "absent socket treated as proof")
             quarantined()
             if not attempt:
@@ -189,7 +202,7 @@ def case(host, client, stack, status, mode):
             stop(daemon)
             saved = registration.read_bytes()
             registration.write_bytes(b"invalid")
-            refused, ready = start()
+            refused, ready, _ = start()
             require(not ready and refused.wait(timeout=5) == 255, "corrupt registry accepted")
             registration.write_bytes(saved)
         if mode in ("pending", "launch"):
@@ -201,13 +214,13 @@ def case(host, client, stack, status, mode):
             else:
                 concurrent = host.start("remove", device.decode(), stdout=sp.PIPE, stderr=sp.PIPE)
                 stack.callback(stop, concurrent)
-                daemon, ready = start()
+                daemon, ready, _ = start()
                 if not ready:
                     require(b"listening" in daemon.stderr.readline(), "concurrent startup failed")
                 require(concurrent.wait(timeout=8) == 255, "concurrent removal wrongly completed")
                 stop(daemon)
             for attempt in range(2):
-                daemon, ready = start(session)
+                daemon, ready, _ = start(session)
                 require(ready and registration.exists(), "pending cleanup blocked restart")
                 quarantined()
                 if not attempt:
@@ -221,7 +234,7 @@ def case(host, client, stack, status, mode):
             eventually(lambda: device + b" removed " in host.run("devices").stdout)
         elif mode in ("restart", "corrupt"):
             stop(daemon)
-            daemon, ready = start()
+            daemon, ready, _ = start()
             require(ready, "restart before removal failed")
         if mode not in ("pending", "launch"):
             listed = client.run("list", "mybox").stdout
@@ -236,12 +249,13 @@ def case(host, client, stack, status, mode):
         answer, _ = live.communicate(b"later\n", timeout=5)
         require(live.returncode == 0 and answer == b"answer:later", "unrelated stream ended")
     stop(daemon)
-    daemon, ready = start()
+    daemon, ready, first = start()
     label = "live worker" if mode == "socket" else f"{mode} exit {status}"
     print(f"{label}: remove={removal.returncode}, pending={b'cleanup pending' in devices}, "
           f"restart={ready}, registered={registration.exists()}", flush=True)
-    require(ready and removal.returncode == 0 and device + b" removed " in devices,
-            "unconfirmed removal or restart")
+    if not ready:
+        raise RuntimeError(f"unconfirmed restart ({startup_failure(daemon, first)})")
+    require(removal.returncode == 0 and device + b" removed " in devices, "unconfirmed removal")
     require(not registration.exists() and not lease_held(lease), "registration or worker survived")
     require(client.run("other", "printf ok").stdout == b"ok", "second device failed after restart")
     client.run("list", "mybox", expected=255)
