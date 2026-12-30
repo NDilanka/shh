@@ -35,6 +35,35 @@ priv struct Incoming {
     priv sum: std.bytes.Bytes,
     priv old: Option<std.sys.CStat>,
     priv data: std.bytes.Bytes,
+    priv wanted: bool,
+}
+
+priv struct Batch {
+    priv entries: Vec<Incoming>,
+    priv declared: u64,
+}
+
+priv struct NextBatch {
+    priv tag: u8,
+    priv batch: Option<Batch>,
+    priv ready: bool,
+}
+
+priv enum BatchFault {
+    File(Error),
+    Filesystem(i32),
+    Wire(std.sys.IoError),
+}
+
+priv linear struct Publication {
+    priv dir: std.os.DirFd,
+    priv batch: Batch,
+}
+
+priv fn discard_publication(move job: Publication, writers: Writers, device: str) needs { std.os.Libc } {
+    let Publication { dir, .. } = move job
+    dir.close_quiet()
+    drop_folder_worker(writers, device)
 }
 
 priv fn unchanged(dir: std.os.DirFd, e: Entry, old: Option<std.sys.CStat>, hash: [u8]) -> bool
@@ -52,35 +81,52 @@ priv fn unchanged(dir: std.os.DirFd, e: Entry, old: Option<std.sys.CStat>, hash:
     matches(file, 0, e.size, hash)?
 }
 
-priv fn receive_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64)
-    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+priv fn batch_header(mut s: link.Stream, mut limits: Limits, depth: u64) -> Batch
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
 {
     let count = std.bytes.load_u16_le(take(mut s, 2)?, 0).to_u64()
     if count == 0 || count > GROUP { fail .Limit }
     let batch: Vec<Incoming> = []
-    let need = std.bytes.Bytes.new()
+    let declared: u64 = 0
     for _ in 0..count {
         let entry = header(mut s, mut limits, depth)?
         if entry.size > SMALL { fail .Limit }
+        declared += entry.size
         let sum = take(mut s, 32)?
+        batch.push(Incoming { entry, sum, old: .None, data: std.bytes.Bytes.new(), wanted: false })
+    }
+    Batch { entries: move batch, declared }
+}
+
+priv fn fetch_batch(mut s: link.Stream, dir: std.os.DirFd, mut batch: Batch)
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    Grant.check()?
+    let need = std.bytes.Bytes.new()
+    for i in 0..batch.entries.len() {
+        let entry = batch.entries[i].entry
         let old = existing(dir, entry.name)?
-        need.push_byte(if unchanged(dir, entry, old, sum)? { 0 } else { 1 })
-        batch.push(Incoming { entry, sum, old, data: std.bytes.Bytes.new() })
+        let wanted = !unchanged(dir, entry, old, batch.entries[i].sum)?
+        batch.entries[i].old = old
+        batch.entries[i].wanted = wanted
+        need.push_byte(if wanted { 1 } else { 0 })
     }
     s.send(need)?
-    for i in 0..count {
-        if need.byte(i) == 1 {
-            let data = take(mut s, batch[i].entry.size)?
-            if !std.bytes.eq(digest(data)?, batch[i].sum) { fail .Mismatch }
-            batch[i].data = move data
+    for i in 0..batch.entries.len() {
+        if batch.entries[i].wanted {
+            let data = take(mut s, batch.entries[i].entry.size)?
+            if !std.bytes.eq(digest(data)?, batch.entries[i].sum) { fail .Mismatch }
+            batch.entries[i].data = move data
         }
     }
-    s.send([DONE])?
-    expect(mut s, COMMIT)?
-    for i in 0..count {
-        let item = batch[i]
+}
+
+priv fn publish_batch(dir: std.os.DirFd, batch: Batch)
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    for item in batch.entries {
         let name = item.entry.name.view_of()
-        if need.byte(i) == 0 {
+        if !item.wanted {
             if item.old is .Some(before) { verify(dir, name, before)? }
         } else {
             let part = stage_name(name)?
@@ -91,4 +137,125 @@ priv fn receive_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits,
         }
     }
     dir.sync()?
+}
+
+priv fn batch_key(name: [u8]) -> Option<str> {
+    // Keep case aliases, native stage names and non-ASCII names on the serial path.
+    for b in name { if b >= 128 { return .None } }
+    let text = std.text.from_utf8_slice(name) catch { std.Malformed => return .None }
+    let key = std.text.ascii_lower_str(text)
+    if key.starts_with(".shh-part-") { return .None }
+    .Some(move key)
+}
+
+priv fn batch_names(batch: Batch) -> Option<Set<str>> {
+    let names: Set<str> = Set.new()
+    for item in batch.entries {
+        let .Some(key) = batch_key(item.entry.name) else { return .None }
+        let _ = names.insert(move key)
+    }
+    .Some(move names)
+}
+
+priv fn can_overlap(saving: Option<Set<str>>, old_bytes: u64, next: Batch) -> bool {
+    if old_bytes + next.declared > GROUP * SMALL { return false }
+    let .Some(names) = saving else { return false }
+    for item in next.entries {
+        let .Some(key) = batch_key(item.entry.name) else { return false }
+        if names.contains(key) { return false }
+    }
+    true
+}
+
+priv fn lookahead_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64,
+    saving: Option<Set<str>>, retained: u64) -> NextBatch
+    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let tag = byte(mut s)?
+    if tag != BATCH { return NextBatch { tag, batch: .None, ready: false } }
+    let next = batch_header(mut s, mut limits, depth)?
+    let ready = can_overlap(saving, retained, next)
+    if ready { fetch_batch(mut s, dir, mut next)? }
+    NextBatch { tag, batch: .Some(move next), ready }
+}
+
+priv fn save_batch(queue: std.sync.Channel<Publication>, writers: Writers, device: str) -> Result<(), BatchFault>
+    needs { std.os.Libc, Native, Grant }
+{
+    let .Ok(job) = move queue.try_recv() else { return .Err(.File(.Disconnected)) }
+    let Publication { dir, batch } = move job
+    defer drop_folder_worker(writers, device)
+    defer dir.close_quiet()
+    defer { let _ = move batch }
+    publish_batch(dir, batch) catch {
+        std.os.Errno { code } => return .Err(.Filesystem(code)),
+        e => return .Err(.File(e)),
+    }
+    .Ok(())
+}
+
+priv fn batch_fault(move fault: BatchFault) fails { Error, std.sys.IoError, std.os.Errno } {
+    match move fault {
+        .File(e) => fail e,
+        .Filesystem(code) => fail std.os.Errno { code },
+        .Wire(e) => fail e,
+    }
+}
+
+priv fn next_after_publish(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64,
+    move batch: Batch, writers: Writers, device: str) -> NextBatch
+    needs { std.sys.Net, std.os.Libc, Native, Grant, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if !claim_folder_worker(writers, device) {
+        publish_batch(dir, batch)?
+        let _ = move batch
+        let tag = byte(mut s)?
+        let next: Option<Batch> = if tag == BATCH { .Some(batch_header(mut s, mut limits, depth)?) } else { .None }
+        return NextBatch { tag, batch: move next, ready: false }
+    }
+    let names = batch_names(batch)
+    let retained: u64 = 0
+    for item in batch.entries { retained += item.data.len() }
+    let pinned = dir.open_dir_at_nofollow_bytes(b".") catch {
+        e => { drop_folder_worker(writers, device); fail e }
+    }
+    let queue = std.sync.Channel.new<Publication>(1)
+    defer queue.close_drain { move extra => discard_publication(move extra, writers, device) }
+    match move queue.try_send(Publication { dir: move pinned, batch: move batch }) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => { discard_publication(move extra, writers, device); fail Error.Busy },
+    }
+    scope {
+        let writer = fork { save_batch(queue, writers, device) }
+        let incoming: Result<NextBatch, BatchFault> = try {
+            .Ok(lookahead_batch(mut s, dir, mut limits, depth, names, retained)?)
+        } catch {
+            std.os.Errno { code } => .Err(.Filesystem(code)),
+            std.sys.IoError { kind, path } => .Err(.Wire(std.sys.io(kind, path))),
+            e => .Err(.File(e)),
+        }
+        // A failed lookahead cannot cancel publication of a batch already committed by the sender.
+        let .Ok(saved) = writer.join() else { fail Error.Disconnected }
+        if saved is .Err(err) { batch_fault(move err)? }
+        match move incoming {
+            .Ok(value) => move value,
+            .Err(err) => { batch_fault(move err)?; fail Error.Disconnected },
+        }
+    }
+}
+
+priv fn receive_batches(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64, writers: Writers, device: str) -> u8
+    needs { std.sys.Net, std.os.Libc, Native, Grant, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let batch = batch_header(mut s, mut limits, depth)?
+    fetch_batch(mut s, dir, mut batch)?
+    loop {
+        s.send([DONE])?
+        expect(mut s, COMMIT)?
+        let next = next_after_publish(mut s, dir, mut limits, depth, move batch, writers, device)?
+        let NextBatch { tag, batch: upcoming, ready } = move next
+        let .Some(candidate) = move upcoming else { return tag }
+        batch = move candidate
+        if !ready { fetch_batch(mut s, dir, mut batch)? }
+    }
 }

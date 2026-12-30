@@ -63,7 +63,7 @@ priv layer NoHandover(): Handover {
 
 priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: [u8],
     writers: Writers, upload: Option<Upload>, source: [u8])
-    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno }
 {
     if sending {
         send_tree(mut s, parent, name, source) catch {
@@ -94,7 +94,7 @@ pub fn params(p: Plan) -> Vec<u8> {
 
 /// Run only on an accepted stream. A lost final receipt is not permission to repeat a rename.
 pub fn run(mut p: Plan, mut s: link.Stream) -> link.Continuation
-    needs { std.sys.Net, std.os.Libc, Native } fails { Error, std.os.Errno }
+    needs { std.sys.Net, std.os.Libc, Native, std.tasks.Tasks } fails { Error, std.os.Errno }
 {
     let cwd = std.os.DirFd.open_dir_nofollow(".")?
     defer cwd.close_quiet()
@@ -122,7 +122,7 @@ priv fn allowed(request: link.Request) -> bool {
 }
 
 pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Access>)
-    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+    needs { std.sys.Net, std.os.Libc, Native, Grant, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let writers = Writers.new()
     defer writers.close()
@@ -133,14 +133,14 @@ pub fn serve(mut s: link.Stream, request: link.Request, access: Option<link.Acce
 
 pub fn serve_guarded(mut s: link.Stream, request: link.Request, access: Option<link.Access>,
     writers: Writers, attempt: Attempt)
-    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno }
 {
     serve_guarded_mode(mut s, request, access, writers, attempt, .Normal)?
 }
 
 pub fn serve_guarded_mode(mut s: link.Stream, request: link.Request, access: Option<link.Access>,
     writers: Writers, attempt: Attempt, mode: CopyAdmission)
-    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
+    needs { std.sys.Net, std.os.Libc, Native, Grant, Handover, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno }
 {
     if request.kind == "file" && request.params.len() > 0 && request.params[0] != FILE_VERSION {
         s.refuse(426, message(.Version))?

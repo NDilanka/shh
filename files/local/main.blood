@@ -16,7 +16,7 @@ priv layer Fixture(): files.Grant {
 }
 
 priv fn initiate(move client: link.Stream, mut p: files.Plan)
-    needs { files.Native, std.sys.Net, std.os.Libc }
+    needs { files.Native, std.sys.Net, std.os.Libc, std.tasks.Tasks }
     fails { files.Error, std.os.Errno, std.sys.IoError }
 {
     defer client.close()
@@ -26,7 +26,7 @@ priv fn initiate(move client: link.Stream, mut p: files.Plan)
 }
 
 priv fn exercise(source: [u8], target: [u8]) -> u8
-    needs { Processes, files.Native, std.sys.Net, std.sys.Unix, std.os.Libc }
+    needs { Processes, files.Native, std.sys.Net, std.sys.Unix, std.os.Libc, std.tasks.Tasks }
     fails { files.Error, std.os.Errno, std.sys.IoError }
 {
     let p = files.parse(source, target)?
@@ -61,7 +61,7 @@ priv fn exercise(source: [u8], target: [u8]) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { Processes, files.Native, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc, std.sys.SystemEnv } {
+    provide { Processes, files.Native, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let .Some(source) = std.sys.Env.arg_bytes(0) else { return 255 }
         let .Some(target) = std.sys.Env.arg_bytes(1) else { return 255 }
         exercise(source, target) catch {

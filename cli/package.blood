@@ -19,6 +19,6 @@ Package {
         Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
         Dep { name: "winstore", caps: [.Net, .Clock, .Fs], allow_ffi: true },
         Dep { name: "winstream", caps: [.Net], allow_ffi: true },
-        Dep { name: "files", caps: [.Net], allow_ffi: true },
+        Dep { name: "files", caps: [.Net, .Scheduler], allow_ffi: true },
     ]
 }
