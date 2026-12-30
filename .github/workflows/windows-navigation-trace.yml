@@ -58,5 +58,5 @@ jobs:
           }
           $failures = @()
           try { Test-Navigation "$root\before" baseline } catch { $failures += 'baseline'; Write-Host $_ }
-          try { Test-Navigation $root regression } catch { $failures += 'draft'; Write-Host $_ }
+          try { Test-Navigation $root draft } catch { $failures += 'draft'; Write-Host $_ }
           if ($failures.Count) { throw "Navigation checks failed: $failures" }
