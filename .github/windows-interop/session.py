@@ -169,6 +169,11 @@ def terminal_child(client, native_dir, directory, mode, session, expected_pid, v
                     expect(r"^CTRL_READY$")
                     time.sleep(0.15)
                     type_keys(native, source, "\x03")
+                    def shell_back():
+                        lines = [row["text"].rstrip() for row in screen(native, output)[2] if row["text"].strip()]
+                        return bool(lines) and lines[-1] == "shh-linux$"
+
+                    eventually(shell_back, "Ctrl-C did not return to the Linux prompt")
                     command(r"""printf 'CTRL_EXIT=%s\n' "$?" """.strip())
                     expect(r"^CTRL_EXIT=130$")
                     replace_file(directory / "first-terminal.json",
@@ -316,10 +321,11 @@ def paired(wsl, distro, address, local, version, artifact, directory, client, na
             session = first["session"]
             pid = first["pid"]
             require(re.fullmatch(r"[a-f0-9]{32}", session) and isinstance(pid, int) and pid > 1, "invalid terminal proof")
-            detached = session.encode() + b"  detached"
-            eventually(lambda: detached in checked([client, "list", ALIAS], "list detached terminal").stdout,
-                       "original Linux terminal did not detach")
-            print(f"Typed into a Linux shell, verified remote resize to {first['rows']}x{first['cols']}, Ctrl-C exit 130 and detach", flush=True)
+            # A killed UDP client cannot report a graceful close. An explicit
+            # attach supersedes its old writer without waiting for QUIC idle expiry.
+            listed = SESSION.findall(checked([client, "list", ALIAS], "list the original terminal").stdout)
+            require(any(identity == session.encode() for identity, _ in listed), "original Linux terminal disappeared")
+            print(f"Typed into a Linux shell, verified remote resize to {first['rows']}x{first['cols']}, Ctrl-C exit 130 and client exit", flush=True)
 
             attached = start_terminal(client, native_dir, directory, "attach", session, pid, version)
             with attached:
