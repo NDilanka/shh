@@ -10,7 +10,7 @@ import sys
 import time
 from contextlib import ExitStack
 
-from check import Screen, flags, handle, kernel, keyboard, screen_buffer
+from check import Screen, flags, handle, kernel, keyboard, probe_line, screen_buffer
 
 
 kernel.CreateEventW.restype = w.HANDLE
@@ -79,14 +79,14 @@ def run(exe, case):
             udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             if case == "replace":
                 for payload in (b"old", b"new"):
-                    tag, port = child.stderr.readline().split()
+                    tag, port = probe_line(child, "replacement UDP port").split()
                     assert tag == b"udp"
                     udp.sendto(payload, ("127.0.0.1", int(port)))
             else:
-                tag, tcp_port, udp_port = child.stderr.readline().split()
+                tag, tcp_port, udp_port = probe_line(child, "loopback ports").split()
                 assert tag == b"ports"
                 tcp = stack.enter_context(socket.create_connection(("127.0.0.1", int(tcp_port)), timeout=5))
-                assert child.stderr.readline().strip() == b"ready"
+                assert probe_line(child, "wait readiness") == b"ready"
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
 
@@ -118,7 +118,7 @@ def run(exe, case):
                 elif case == "cancel-live":
                     signal(cancel)
                 elif case == "blocking":
-                    assert child.stderr.readline().strip() == b"restored"
+                    assert probe_line(child, "blocking-mode restoration") == b"restored"
                     time.sleep(0.10)
                     tcp.sendall(b"b")
             status = child.wait(timeout=9)
@@ -137,10 +137,19 @@ elif len(sys.argv) == 4:
     probe, baseline, current = sys.argv[1:]
     cases = ["typing", "ctrl-c", "resize", "udp", "stream", "both", "writable", "fin",
              "reset", "replace", "cancel", "cancel-live", "timer", "invalid", "blocking"]
+    failed = []
     for exe, case in [(probe, case) for case in cases] + [(baseline, "idle-before"), (current, "idle-after")]:
-        p = subprocess.run([sys.executable, __file__, "--child", exe, case], timeout=25,
-                           creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
-        assert p.returncode == 0, (case, p.stdout, p.stderr)
-        print(p.stdout.decode().strip(), flush=True)
+        try:
+            p = subprocess.run([sys.executable, __file__, "--child", exe, case], timeout=25,
+                               creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
+            if p.returncode:
+                failed.append(case)
+                print(case, p.stderr.decode(errors="replace").strip(), flush=True)
+            else:
+                print(p.stdout.decode().strip(), flush=True)
+        except subprocess.TimeoutExpired:
+            failed.append(case)
+            print(f"{case}: private-console launcher timed out", flush=True)
+    assert not failed, failed
 else:
     raise SystemExit("usage: wait-check.py WAIT_PROBE OLD_IDLE_PROBE NEW_IDLE_PROBE")

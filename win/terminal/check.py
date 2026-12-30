@@ -4,8 +4,10 @@ from ctypes import wintypes as w
 import io
 import msvcrt
 import os
+from queue import Queue, Empty
 import subprocess
 import sys
+from threading import Thread
 
 
 class Point(ctypes.Structure):
@@ -50,6 +52,15 @@ def flags(file):
     value = w.DWORD()
     assert kernel.GetConsoleMode(handle(file), ctypes.byref(value))
     return value.value
+
+
+def probe_line(proc, phase):
+    line = Queue(1)
+    Thread(target=lambda: line.put(proc.stderr.readline()), daemon=True).start()
+    try:
+        return line.get(timeout=7).strip()
+    except Empty as exc:
+        raise AssertionError(f"probe did not report {phase}, process status {proc.poll()}") from exc
 
 
 def keyboard(file, text):
@@ -98,7 +109,7 @@ def inspect_and_resize(screen, probe=None):
         resize = f"\x1b[8;{rect.bottom - rect.top + 1};{rect.right - rect.left + 1}t"
         assert kernel.WriteConsoleW(output, resize, len(resize), ctypes.byref(count), None)
         assert count.value == len(resize)
-        assert probe.stderr.readline().strip() == b"resized", probe.wait(timeout=3)
+        assert probe_line(probe, "resize") == b"resized", probe.poll()
     else:
         assert kernel.SetConsoleWindowInfo(output, True, ctypes.byref(rect)), kernel.GetLastError()
     check = Screen()
@@ -121,7 +132,7 @@ def run(exe, mode, expected):
         proc = subprocess.Popen([exe, mode], stdin=source, stdout=out, stderr=subprocess.PIPE)
         try:
             if mode != "reset":
-                assert proc.stderr.readline().strip() == b"ready", proc.poll()
+                assert probe_line(proc, "initial paint") == b"ready", proc.poll()
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
                 if alternate:

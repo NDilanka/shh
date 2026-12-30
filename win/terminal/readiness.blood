@@ -53,6 +53,15 @@ priv fn mask(interest: SocketInterest) -> i32 {
     }
 }
 
+priv fn write_level(socket: u64, interest: SocketInterest) -> bool needs { Native } fails { WaitError } {
+    if !(interest is .Stream { write: true, .. }) { return false }
+    // FD_WRITE is reissued after a blocked send, not after every successful send.
+    // A one-shot registration on an already-connected bridge needs its current level.
+    let e = Event { socket, requested: std.sys.WSA_POLLWRNORM }
+    if Native.wait(mut e, 1, 0) < 0 || e.ready & std.sys.WSA_POLLNVAL != 0 { fail .Collect }
+    e.ready & std.sys.WSA_POLLWRNORM != 0
+}
+
 priv fn timeout_ms(deadline: Option<u64>) -> u32 {
     let .Some(end) = deadline else { return INFINITE }
     let now = std.perf.now_ns()
@@ -86,7 +95,11 @@ priv fn arm(interests: [SocketInterest], at: u64, mut waiters: Vec<u64>, extras:
             fail WaitError.Arm
         }
         waiters.push(event)
-        let waited = try arm(interests, at + 1, mut waiters, extras, deadline, mut ready)
+        let writable = try write_level(socket, interest)
+        let waited = try {
+            let end: Option<u64> = if writable? { .Some(0) } else { deadline }
+            arm(interests, at + 1, mut waiters, extras, end, mut ready)?
+        }
         let native = NetworkEvents {}
         let collected = Native.enum_events(socket, event, mut native)
         if Native.select_event(socket, 0, 0) != 0 { fail WaitError.Disarm }
@@ -98,13 +111,16 @@ priv fn arm(interests: [SocketInterest], at: u64, mut waiters: Vec<u64>, extras:
         }
         waited?
         if collected != 0 { fail WaitError.Collect }
+        let read = native.events & FD_READ != 0
+        let write = native.events & FD_WRITE != 0
+        let closed = native.events & FD_CLOSE != 0
         ready.sockets[at] = SocketReady {
-            read: native.events & FD_READ != 0,
-            write: native.events & FD_WRITE != 0,
-            closed: native.events & FD_CLOSE != 0,
-            read_error: native.errors[0],
-            write_error: native.errors[1],
-            close_error: native.errors[5],
+            read,
+            write: write || writable?,
+            closed,
+            read_error: if read { native.errors[0] } else { 0 },
+            write_error: if write { native.errors[1] } else { 0 },
+            close_error: if closed { native.errors[5] } else { 0 },
         }
     } ?? fail WaitError.Invalid
 }
