@@ -5,7 +5,6 @@ priv const IDLE_NS: u64 = 1_000_000_000
 priv const BONUS_POOL: u32 = 2
 priv const CLIENT_POOL: u32 = 3
 
-@derive(Copy)
 pub struct Credit {
     priv bucket: u32 = 0
     priv enabled: bool = false
@@ -17,6 +16,9 @@ pub struct Credit {
     priv request: bool = false
     priv offer: u64 = 0
     priv expiry: u64 = 0
+    priv review_at: u64 = 0
+    priv recall: bool = false
+    priv recalled: bool = false
 }
 
 priv fn pool(s: Slot) -> u32 { if s.ticket == 0 { CLIENT_POOL } else { BONUS_POOL } }
@@ -83,17 +85,33 @@ pub fn Slot.adjust(mut s: Slot, now: u64, mut local: u64) needs { Posix } {
     if s.peer_window > s.bonus.floor && s.credit > 0 && s.bonus.expiry == 0 {
         s.bonus.expiry = std.u64.saturating_add(now, IDLE_NS)
     }
+    if s.bonus.shared > 0 && now >= s.bonus.review_at {
+        s.bonus.review_at = std.u64.saturating_add(now, IDLE_NS)
+        // Reclaim loans before the last large allocation would fail.
+        if Posix.add(pool(s), 0) >= 512 ||
+            (s.bonus.bucket != 0 && Posix.add(s.bonus.bucket, 0) >= 256) {
+            s.bonus.recall = true
+        }
+    }
 }
 
-pub fn Slot.credit_due(s: Slot) -> Option<u64> {
-    if s.phase is .Copying && s.bonus.enabled && s.peer_window > s.bonus.floor && s.credit > 0 {
+priv fn Slot.return_due(s: Slot) -> Option<u64> {
+    if s.phase is .Copying && s.bonus.recalled && s.peer_window > s.bonus.floor && s.credit > 0 {
         return .Some(s.bonus.expiry)
     }
     .None
 }
 
+pub fn Slot.credit_due(s: Slot) -> Option<u64> {
+    let returned = s.return_due()
+    if s.phase is .Copying && s.bonus.shared > 0 && s.bonus.review_at <= (returned ?? s.bonus.review_at) {
+        return .Some(s.bonus.review_at)
+    }
+    returned
+}
+
 pub fn Slot.credit_control(s: Slot) -> bool {
-    s.bonus.request || s.bonus.offer > 0 || s.acknowledge > 0
+    s.bonus.request || s.bonus.recall || s.bonus.offer > 0 || s.acknowledge > 0
 }
 
 pub fn Slot.credit_message(mut s: Slot, body: [u8]) needs { Posix } fails { Error } {
@@ -102,6 +120,8 @@ pub fn Slot.credit_message(mut s: Slot, body: [u8]) needs { Posix } fails { Erro
     } else if body.len() == 1 && body[0] != 0 && s.peer_window + body[0].to_u64() <= 255 {
         s.peer_window += body[0].to_u64()
         s.credit += body[0].to_u64()
+    } else if s.bonus.enabled && body.eq(b"\x01\0") {
+        s.bonus.recalled = s.peer_window > s.bonus.floor
     } else if body.len() == 2 && body[0] == 0 {
         let count = body[1].to_u64()
         if count == 0 {
@@ -127,15 +147,21 @@ pub fn Slot.credit_frame(mut s: Slot, mut frame: Frame, now: u64) -> bool {
         frame.bytes[PREFIX] = 0
         frame.bytes[PREFIX + 1] = 0
         s.bonus.request = false
+    } else if s.bonus.recall {
+        frame.header(CREDIT, 3)
+        frame.bytes[PREFIX] = 1
+        frame.bytes[PREFIX + 1] = 0
+        s.bonus.recall = false
     } else if s.acknowledge > 0 {
         frame.header(CREDIT, 1)
         s.acknowledge -= 1
-    } else if s.credit_due() is .Some(expiry) && now >= expiry {
+    } else if s.return_due() is .Some(expiry) && now >= expiry {
         // Only the sender knows which granted credits are unused. Returning
         // them in stream order cannot invalidate bytes already in flight.
         let count = std.num.min(s.credit, s.peer_window - s.bonus.floor)
         s.credit -= count
         s.peer_window -= count
+        if s.peer_window == s.bonus.floor { s.bonus.recalled = false }
         frame.header(CREDIT, 3)
         frame.bytes[PREFIX] = 0
         frame.bytes[PREFIX + 1] = count.to_u8()

@@ -266,16 +266,19 @@ with its actual u16 port after acceptance. Payload records use the same header
 as commands; byte one of the body identifies one of 256 sockets. Tags 10–15
 are OPEN (u16 target port, u8 receive window), READY (u8 receive window),
 DATA, CREDIT, FIN and CLOSE. OPEN and READY start with a small fixed window.
-The client advertises two as an adaptive capability; the host sends an
+The client advertises two as an adaptive capability; the host sends
 a zero demand control in reply. A fixed v2 peer never sends that control, so
 mixed builds keep the independent initial windows, with no adaptive messages.
 An empty CREDIT returns one drained block. A nonzero byte grants that many *additional*
 blocks, up to 255 total. A two-byte CREDIT `(0,0)` reports exhaustion of a
 bulk sender's entire window. Grow only after the target drains a full window
 of blocks of at least 16 KiB, up to 128 blocks, limited by available budget.
-After a second without sending DATA, return unused credits as `(0,count)`.
-The original credit remains reserved, and ordered return cannot revoke bytes
-in flight. Keep memory for undelivered bytes until drained or disconnected.
+Keep expanded windows while the shared pool has space. The receiver requests
+release with `(1,0)` when outstanding shared grants reach 512 globally or
+256 in the device bucket. A sender that hasn't sent DATA for one second
+returns unused credits as `(0,count)`. Review at most once per second per flow.
+The original credit remains reserved. Ordered returns cannot revoke bytes
+in flight; undelivered bytes keep their memory until drained or disconnected.
 No v1 fallback.
 CLOSE must cross both ways before slot reuse.
 FIN closes only one writing half after all queued data reaches the socket.
