@@ -1,0 +1,239 @@
+namespace handshake
+
+@derive(Copy, std.Json)
+priv enum AttemptPhase {
+    Prepared
+    Pending
+    Confirmed
+    Released
+}
+
+@derive(std.Json)
+priv struct Attempt {
+    priv phase: AttemptPhase
+    priv id: str
+    priv offer: Vec<u8>
+}
+
+pub linear struct PairLock {
+    priv fd: std.os.Fd
+    priv dir: std.os.DirFd
+    priv root: str
+    priv alias: str
+}
+
+pub fn PairLock.open(root: str, alias: str) -> PairLock needs { std.os.Libc } fails { Error, std.os.Errno } {
+    if !std.os.linux() { fail .Refused }
+    check_alias(alias)?
+    directory(root, true)?
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let fd = std.os.lock_file("$root/pair-lock-$alias") catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail Error.Busy }
+            fail std.os.Errno { code }
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    check_file(fd.fstat()?)?
+    let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    PairLock { fd: move fd, dir: move dir, root: root.clone(), alias: alias.clone() }
+}
+
+pub fn PairLock.close(move p: PairLock) needs { std.os.Libc } {
+    let PairLock { fd, dir, .. } = move p
+    std.os.DirFd.close_quiet(move dir)
+    std.os.close_quiet(move fd)
+}
+
+priv fn PairLock.record(p: PairLock) -> str { "alias-${p.alias}.cbor" }
+priv fn PairLock.note(p: PairLock) -> str { "pair-${p.alias}.json" }
+
+priv fn device_id(l: Login) -> str needs { OpenSSL } fails { Error } {
+    std.enc.hex_str(digest(public_key(l.seed)?)?)
+}
+
+priv fn save_attempt(p: PairLock, a: Attempt) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    persist("${p.root}/${p.note()}", a)?
+}
+
+priv fn PairLock.read(p: PairLock) -> (Option<Attempt>, Option<Login>)
+    needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let note = read_record<Attempt>("${p.root}/${p.note()}")?
+    let bytes = read_bytes("${p.root}/${p.record()}", 16384)?
+    let login: Option<Login> = if bytes is .Some(data) {
+        .Some(decode_login(p.alias, data) catch { _ => fail Error.Refused })
+    } else { .None }
+    if note is .Some(a) {
+        if a.id.len() != 64 || (a.phase is .Prepared | .Pending && a.offer.len() != 32) ||
+            (a.phase is .Confirmed | .Released && !a.offer.is_empty()) { fail .Refused }
+        for i in 0..a.id.len() {
+            let c = a.id.byte(i)
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail .Refused }
+        }
+        if login is .Some(l) {
+            if device_id(l)? != a.id { fail .Refused }
+        } else if a.phase is .Pending | .Confirmed { fail .Refused }
+    }
+    (move note, move login)
+}
+
+priv fn PairLock.sync(p: PairLock) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.fsync(p.dir.borrow_dir().raw_fd())?
+}
+
+priv fn publish_attempt_key(p: PairLock, login: Login) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    // An anonymous inode cannot leave a second copy of the pending key after a crash.
+    let linux_tmpfile = 0o20000000 | std.os.o_directory()
+    let fd = std.os.open(p.root, std.os.O_WRONLY | linux_tmpfile, 0o600)?
+    defer std.os.close_quiet(move fd)
+    let record = encode_login(p.alias, login)
+    std.os.write_all(fd, record)?
+    std.os.sync(fd)?
+    let proc = std.os.DirFd.open_dir("/proc/self/fd")?
+    defer std.os.DirFd.close_quiet(move proc)
+    let link = "${fd.borrow().raw_fd()}"
+    let at_symlink_follow = 0x400
+    proc.borrow_dir().link_at_bytes(link, p.dir.borrow_dir(), p.record(), at_symlink_follow)?
+    check_file(fd.fstat()?)?
+    p.sync()?
+}
+
+priv fn finish_releasing(p: PairLock, id: str) needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let (a, login) = p.read()?
+    let .Some(saved) = a else { fail .Refused }
+    if saved.id != id || !(saved.phase is .Released) { fail .Refused }
+    p.sync()?
+    if login.is_some() {
+        p.dir.unlink_at(p.record(), 0)?
+        p.sync()?
+    }
+    p.dir.unlink_at(p.note(), 0)?
+    p.sync()?
+}
+
+priv fn PairLock.release(p: PairLock, id: str) needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let (a, _) = p.read()?
+    let .Some(saved) = a else { fail .Refused }
+    if saved.id != id || !(saved.phase is .Prepared | .Pending) { fail .Refused }
+    save_attempt(p, Attempt { phase: .Released, id: id.clone(), offer: [] })?
+    finish_releasing(p, id)?
+}
+
+pub enum LocalPairStatus {
+    Empty
+    Pending(str)
+    Confirmed
+    Legacy
+}
+
+pub fn PairLock.status(p: PairLock) -> LocalPairStatus needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let (note, saved) = p.read()?
+    if note is .Some(a) {
+        if a.phase is .Prepared | .Pending { return .Pending(a.id.clone()) }
+        if a.phase is .Confirmed { return .Confirmed }
+        return .Empty
+    }
+    if saved.is_some() { .Legacy } else { .Empty }
+}
+
+pub fn PairLock.clear(p: PairLock, id: str) needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    p.release(id)?
+}
+
+priv fn PairLock.confirm(p: PairLock, id: str) needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let (a, l) = p.read()?
+    let .Some(attempt) = a else { fail .Refused }
+    if attempt.id != id || !(attempt.phase is .Pending) || l.is_none() { fail .Refused }
+    save_attempt(p, Attempt { phase: .Confirmed, id: id.clone(), offer: [] })?
+}
+
+pub enum PairResult {
+    Paired
+    Recovered
+    AlreadyPaired
+    Legacy
+    OtherHost
+    InvalidInvitation
+    Busy
+    NotEnrolled
+    Pending(str)
+    LocalError
+}
+
+@derive(Copy)
+priv enum PairAnswer {
+    Accepted
+    NotEnrolled
+    Unknown
+}
+
+priv fn pair_answer(l: Login, local: std.sys.SocketAddr, offer: [u8]) -> PairAnswer
+    needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let outcome: Option<quic.Client> = try { dial_attempt(l, local, offer) catch {
+        Error.NotEnrolled => return .NotEnrolled,
+        _ => ?,
+    } }
+    let .Some(session) = move outcome else { return .Unknown }
+    session.close(0, "pairing checked")
+    .Accepted
+}
+
+priv fn PairLock.run(p: PairLock, new: Login, local: std.sys.SocketAddr) -> PairResult
+    needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Error, std.os.Errno } {
+    let (note, saved) = p.read()?
+    let offer = digest(new.invite)?.into_vec()
+    if note is .Some(a) {
+        if a.phase is .Confirmed { return .AlreadyPaired }
+        if a.phase is .Released {
+            finish_releasing(p, a.id)?
+        } else if saved is .Some(prior) && prior.der != new.der {
+            return .OtherHost
+        } else if a.phase is .Prepared {
+            p.release(a.id)?
+        } else if saved is .Some(prior) {
+            match pair_answer(prior, local, a.offer) {
+                .Accepted => {
+                    p.confirm(a.id) ?? return .Pending(a.id.clone())
+                    return .Recovered
+                },
+                .Unknown => return .Pending(a.id.clone()),
+                .NotEnrolled => {
+                    p.release(a.id)?
+                    if a.offer == offer { return .NotEnrolled }
+                },
+            }
+        }
+    } else if saved.is_some() { return .Legacy }
+
+    let l = new.clone()
+    l.seed = random_key()?.into_vec()
+    let id = device_id(l)?
+    save_attempt(p, Attempt { phase: .Prepared, id: id.clone(), offer: offer.clone() })?
+    publish_attempt_key(p, l)?
+    save_attempt(p, Attempt { phase: .Pending, id: id.clone(), offer: move offer })?
+    match pair_answer(l, local, b"") {
+        .Accepted => {
+            p.confirm(id) ?? return .Pending(move id)
+            .Paired
+        },
+        .NotEnrolled => {
+            p.release(id)?
+            .NotEnrolled
+        },
+        .Unknown => .Pending(move id),
+    }
+}
+
+pub fn pair_linux(root: str, alias: str, invitation: str, local: std.sys.SocketAddr) -> PairResult
+    needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let l = parse_invite(invitation) ?? return .InvalidInvitation
+    let lock = PairLock.open(root, alias) catch {
+        Error.Busy => return .Busy,
+        Error.Refused | Error.Identity | Error.Protocol | Error.NotEnrolled | Error.Unknown |
+            std.os.Errno { .. } => return .LocalError,
+    }
+    defer lock.close()
+    lock.run(l, local) ?? .LocalError
+}

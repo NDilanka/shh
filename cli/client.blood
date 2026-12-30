@@ -15,6 +15,7 @@ shh · Secure Human Handshake
 Experiment only. Private test networks only. Never falls back to SSH.
 
   shh pair NAME                Pair using a private invitation, not a password
+  shh pair-clear NAME          Clear a local unfinished attempt (Linux)
   shh NAME                     Open a terminal
   shh list NAME                List terminals
   shh attach NAME ID           Return to a terminal
@@ -83,7 +84,7 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
 
 priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     needs { handshake.ClientStore, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Clock,
-        std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
+        std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     let bytes = if std.sys.Stdio.is_tty(0) {
         std.sys.Tty.prompt_no_echo("Paste invitation: ", 10928) ?? return error("cannot hide input. Nothing sent. Use a private pipe.")
     } else {
@@ -91,6 +92,7 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     }
     defer bytes.zeroize()
     let text = bytes.to_str() ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
+    if std.os.linux() { return pair_on_linux(root, name, local, text.trim()) }
     let login = handshake.prepare(root, name, text.trim()) ?? return error("cannot reserve $name. Nothing sent. Check the invitation, name and private storage.")
     let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
         handshake.Error.Busy => return error("host identity store busy. Pairing did not start. The invitation is still usable if unexpired, with a different name. $name remains reserved."),
@@ -101,6 +103,53 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     }
     session.close(0, "enrolled")
     std.sys.Stdio.eprintln("shh: paired $name.")
+    0
+}
+
+priv fn pair_on_linux(root: str, name: str, local: std.sys.SocketAddr, invitation: str) -> u8
+    needs { handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+    match handshake.pair_linux(root, name, invitation, local) {
+        .Paired => {
+            std.sys.Stdio.eprintln("shh: paired $name.")
+            0
+        },
+        .Recovered => {
+            std.sys.Stdio.eprintln("shh: $name was already paired. The invitation you just entered was not sent.")
+            0
+        },
+        .AlreadyPaired => error("$name is already paired. Nothing sent. Use that name or choose another."),
+        .Legacy => error("$name has an older pairing record. It was not changed. Use the existing name or choose another."),
+        .OtherHost => error("$name belongs to an unfinished attempt for another machine. Nothing sent. Choose another name or use shh pair-clear $name."),
+        .InvalidInvitation => error("invalid invitation. Nothing sent. Copy the full invitation."),
+        .Busy => error("another pairing action is using $name. Nothing sent. Wait for it to finish."),
+        .NotEnrolled => error("the host confirmed $name was not enrolled. Get a fresh invitation and use the same name."),
+        .Pending(id) => error("could not confirm pairing for $name (device $id). The name is still reserved. Try pairing again with a fresh invitation from the same host. If that host is unavailable, use shh pair-clear $name."),
+        .LocalError => error("could not confirm the local pairing state for $name. Check your private SHH storage and try the same name again."),
+    }
+}
+
+priv fn clear_pair(root: str, name: str) -> u8 needs { std.os.Libc, handshake.OpenSSL, std.sys.Stdio, std.sys.Tty } {
+    if !std.os.linux() { return error("pair-clear is available on Linux only. Nothing changed.") }
+    let lock = handshake.PairLock.open(root, name) catch {
+        handshake.Error.Busy => return error("$name is in use by another pairing action. Nothing changed."),
+        handshake.Error.Refused | handshake.Error.Identity | handshake.Error.Protocol | handshake.Error.NotEnrolled |
+            handshake.Error.Unknown | std.os.Errno { .. } => return error("cannot check the pairing state for $name. Nothing cleared."),
+    }
+    defer lock.close()
+    let status = lock.status() ?? return error("cannot verify the unfinished attempt for $name. Nothing cleared.")
+    let id = match move status {
+        .Pending(id) => move id,
+        .Confirmed => return error("$name is already paired. It was not cleared."),
+        .Legacy => return error("$name has an older pairing record. It was not cleared."),
+        .Empty => return error("$name has no unfinished attempt."),
+    }
+    if !std.sys.Stdio.is_tty(0) { return error("use an interactive terminal to clear $name. Nothing cleared.") }
+    std.sys.Stdio.eprintln("shh: clear the local attempt for $name (device $id)? This does not revoke the device. A backup may still hold its key.")
+    let reply = std.sys.Tty.prompt_no_echo("Type clear to continue: ", 32) ?? return error("confirmation unavailable. Nothing cleared.")
+    let response = reply.to_str() ?? ""
+    if response.trim() != "clear" { return error("nothing cleared.") }
+    lock.clear(id) ?? return error("could not confirm that the local attempt for $name was cleared.")
+    std.sys.Stdio.eprintln("shh: cleared the local attempt for $name. Check shhd devices on the host. If $id is listed, use shhd remove $id there.")
     0
 }
 
@@ -124,6 +173,7 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
         let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
         "$home/.shh"
     }
+    if cmd.action is .PairClear { return clear_pair(root, cmd.host) }
     let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"
     let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. Nothing ran. Use a local IP.")
     let name = cmd.host

@@ -1,0 +1,206 @@
+namespace handshake
+
+priv fn recover_frame(l: Login, nonce: [u8], signed: [u8], sent: [u8]) -> std.bytes.Bytes
+    needs { OpenSSL } fails { Error, std.sys.IoError } {
+    let e = cbor.Encoder.new()
+    e.map(3)
+    e.text("key")
+    e.bytes(public_key(l.seed)?)
+    e.text("offer")
+    e.bytes(sent)
+    e.text("proof")
+    e.bytes(sign_proof("pair-recover", l.der, l.seed, nonce, signed)?)
+    let request = link.opener("pair-recover", e.finish())?
+    let data = std.bytes.Bytes.new()
+    data.push_u32_be(request.len().to_u32())
+    data.push_bytes(request)
+    move data
+}
+
+priv fn recovery_for(l: Login) -> Credentials needs { OpenSSL } fails { Error, cbor.Error, std.sys.IoError } {
+    let nonce = random_key()?
+    let offer = digest(l.invite)?
+    credentials(recover_frame(l, nonce, offer, offer)?, l.der, nonce)?
+}
+
+priv fn authorize_at(root: str, c: Credentials, now: i64) -> Option<Device>
+    needs { OpenSSL, std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = lock_now(root)?
+    defer std.os.close_quiet(move lock)
+    authorize_locked(root, c, now)?
+}
+
+priv fn definitive(root: str, c: Credentials, now: i64) -> bool
+    needs { OpenSSL, std.os.Libc } fails { Error, std.os.Errno } {
+    try { let _ = authorize_at(root, c, now)?; false } catch {
+        Error.NotEnrolled => true,
+        e => fail e,
+    }
+}
+
+test "pair recovery binds the hash, operation and connection to the exact key" {
+    provide { OpenSSL } {
+        let host = leaf(random_key()?)?
+        let key = random_key()?
+        let offer = random_key()?
+        let different = random_key()?
+        let nonce = random_key()?
+        let l = Login { host: "127.0.0.1", port: 4321, der: host.into_vec(), seed: key.into_vec(), invite: [] }
+        let frame = recover_frame(l, nonce, offer, offer)?
+        assert credentials(frame, l.der, nonce)?.recovery.view_of().eq(offer.view_of())
+        let changed_hash: Option<Credentials> = try credentials(recover_frame(l, nonce, offer, different)?, l.der, nonce)
+        let changed_binding: Option<Credentials> = try credentials(frame, l.der, different)
+        assert changed_hash.is_none() && changed_binding.is_none()
+        let old_proof = prove(false, l.der, l.seed, nonce)?
+        assert !verify_proof("pair-recover", l.der, public_key(l.seed)?, nonce, old_proof, offer)?
+    }
+}
+
+test "recovery fences just the original offer if absence wins the lock" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-pending-fence")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let client = "${temp.path()}/client"
+        let _ = start(host, "127.0.0.1", 4321)?
+        let original = prepare(client, "old", invite(host, Grant {})?)?
+        let neighbor = prepare(client, "new", invite(host, Grant {})?)?
+        let before = registry(host)?
+        assert before.offers.len() == 2 && before.devices.is_empty()
+        let now = before.offers[0].issued
+        let proof = recovery_for(original)?
+        {
+            let held = lock_now(host)?
+            defer std.os.close_quiet(move held)
+            let busy = try { let _ = authorize_at(host, proof, now)?; false } catch {
+                Error.Busy => true,
+                e => fail e,
+            }
+            assert busy && registry(host)?.offers.len() == 2
+        }
+        assert definitive(host, proof, now)?
+        let after = registry(host)?
+        assert after.offers.len() == 1 && after.offers[0].hash == before.offers[1].hash
+        assert after.devices.is_empty()
+        assert definitive(host, proof_for(original)?, now)?
+        assert authorize_at(host, proof_for(neighbor)?, now)?.is_none()
+        assert devices(host)?.len() == 1
+        let restarted = start(host, "127.0.0.1", 4321)?
+        assert restarted.der == original.der
+        assert definitive(host, proof_for(original)?, now)?
+    }
+}
+
+test "an expired offer is removed before rejection, even if the clock goes backward" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-pending-expiry")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let client = "${temp.path()}/client"
+        let _ = start(host, "127.0.0.1", 4321)?
+        let old = prepare(client, "old", invite(host, Grant {})?)?
+        let original = proof_for(old)?
+        let state = registry(host)?
+        let issued = state.offers[0].issued
+        let ambiguous = state.clone()
+        ambiguous.offers.push(state.offers[0].clone())
+        persist("$host/host.json", ambiguous)?
+        let refused = try { let _ = authorize_at(host, original, issued + 300)?; false } catch {
+            Error.Refused => true,
+            e => fail e,
+        }
+        assert refused && registry(host)?.offers.len() == 2
+        persist("$host/host.json", state)?
+        assert definitive(host, original, issued + 300)?
+        assert registry(host)?.offers.is_empty()
+        assert definitive(host, original, issued)?
+        assert devices(host)?.is_empty()
+    }
+}
+
+test "recovery never cancels offers for an active or removed key" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-pending-member")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let client = "${temp.path()}/client"
+        let _ = start(host, "127.0.0.1", 4321)?
+        let old = prepare(client, "old", invite(host, Grant {})?)?
+        let other = prepare(client, "other", invite(host, Grant {})?)?
+        let issued = registry(host)?.offers[0].issued
+        assert authorize_at(host, proof_for(old)?, issued)?.is_none()
+        let active = device_id(old)?
+        assert authorize_at(host, recovery_for(old)?, issued)?.is_some()
+        let secret = digest(other.invite)?
+        let nonce = random_key()?
+        let request = recover_frame(old, nonce, secret, secret)?
+        let copied = credentials(request, old.der, nonce)?
+        assert authorize_at(host, copied, issued)?.is_some()
+        assert registry(host)?.offers.len() == 1
+        let _ = remove(host, active)?
+        let another = prepare(client, "after", invite(host, Grant {})?)?
+        let next = digest(another.invite)?
+        let revoked = credentials(recover_frame(old, nonce, next, next)?, old.der, nonce)?
+        let refused = try { let _ = authorize_at(host, revoked, issued)?; false } catch {
+            Error.Refused => true,
+            e => fail e,
+        }
+        assert refused && registry(host)?.offers.len() == 1
+        assert devices(host)?[0].revoked
+    }
+}
+
+test "prepared and released local records recover without deleting a different key" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-pending-local")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let client = "${temp.path()}/client"
+        let _ = start(host, "127.0.0.1", 4321)?
+        let code = invite(host, Grant {})?
+        let l = parse_invite(code)?
+        l.seed = random_key()?.into_vec()
+        let offer = digest(l.invite)?.into_vec()
+        let id = device_id(l)?
+        {
+            let lock = PairLock.open(client, "name")?
+            defer lock.close()
+            save_attempt(lock, Attempt { phase: .Prepared, id: id.clone(), offer: offer.clone() })?
+            assert lock.status()? is .Pending(found) && found == id
+            assert (try lookup(client, "name")).is_err()
+            let busy = try {
+                let extra = PairLock.open(client, "name")?
+                extra.close()
+                false
+            } catch { Error.Busy => true, e => fail e }
+            assert busy
+        }
+        {
+            let lock = PairLock.open(client, "name")?
+            defer lock.close()
+            publish_attempt_key(lock, l)?
+            assert lookup(client, "name")?.seed == l.seed
+            let wrong_id: Option<()> = try lock.clear("different")
+            assert wrong_id.is_none()
+            save_attempt(lock, Attempt { phase: .Released, id: id.clone(), offer: [] })?
+        }
+        {
+            let lock = PairLock.open(client, "name")?
+            defer lock.close()
+            finish_releasing(lock, id)?
+            assert lock.status()? is .Empty
+            assert (try lookup(client, "name")).is_err()
+        }
+        let old = prepare(client, "legacy", code)?
+        let lock = PairLock.open(client, "legacy")?
+        defer lock.close()
+        assert lock.status()? is .Legacy
+        let not_pending: Option<()> = try lock.clear(device_id(old)?)
+        assert not_pending.is_none()
+        assert lookup(client, "legacy")?.seed == old.seed
+    }
+}

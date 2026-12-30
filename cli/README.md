@@ -18,7 +18,11 @@ The last line returns 255: **mybox is not paired. Nothing ran.** Check the name 
 
 ## Pair for a specific job
 
-Start `shhd --listen 127.0.0.1:0` as an ordinary account in a disposable environment. In another trusted console on the host run `shhd invite --allow exec`. Copy the whole invitation privately. On the client run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing name cannot be replaced. If pairing was interrupted, check `shhd devices` before requesting another invitation.
+Start `shhd --listen 127.0.0.1:0` as an ordinary account in a disposable environment. In another trusted console on the host run `shhd invite --allow exec`. Copy the whole invitation privately. On the client run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing pairing cannot be replaced.
+
+On Linux, if pairing is not confirmed, get a fresh invitation **from the same host** and run `shh pair mybox` again. SHH first checks the unfinished attempt against the saved host. If that device is already enrolled, the new invitation is not sent. If the host can confirm the old key was not enrolled and the old invitation can no longer be used, SHH can use the fresh invitation. A timeout, an older host, or a reply SHH cannot verify leaves the name reserved. Do not retry under that name with an invitation from a different host.
+
+If you cannot reach the host, `shh pair-clear mybox` asks before removing the exact local unfinished attempt. It refuses a confirmed pairing or an older record. Clearing does not revoke the device, and a backup may still hold its private key. Check `shhd devices` and remove the reported device ID if it is listed. Do not delete the files by hand. Linux pairing requires a private home on a filesystem that supports linking an unnamed temporary file; SHH refuses to send credentials if it cannot save the key safely.
 
 The default client bind address is loopback. Inside a closed private network, specify the host's address in `--listen` and set `SHH_BIND` to the client's own private address. Neither end accepts a wildcard. Keep the same host port across restarts. The client stores aliases in `$HOME/.shh`, the server stores records in `$HOME/.shhd`. Both must be private (0700), below trusted directories. `shhd` takes a nonblocking exclusive OS lock on `shhd.lock` there before startup and holds it for its lifetime. Never delete or replace the lock file. A second start is refused before it can invalidate invitations.
 
@@ -84,7 +88,7 @@ One paired device can run up to 32 regular jobs, and a host can admit up to 96. 
 
 A confirmed busy result means this attempt did not start. No queue will run it later. If a refusal did not arrive, that is not proof of no effect. Use the same command request ID and look up its status. A copy does not retry automatically. A replacement upload must be an explicit, matching restart. It cannot inherit a partial until the receiver confirms that the older writer has stopped.
 
-An authenticated identity-store busy reply occurs before a work stream starts. SHH retries only that sign-in reply, at most twice. If it is still busy, try the operation again later. A pairing that stops on this reply does not spend the invitation, although the original alias remains reserved. Use the same still-valid invitation with a different name. Do not remove the reserved record to make an uncertain pairing look new.
+An authenticated identity-store busy reply occurs before a work stream starts. SHH retries only that sign-in reply, at most twice. If it is still busy, try the operation again later. A pairing that stops on this reply does not spend the invitation, although the original alias remains reserved. On Linux, follow the unfinished-pairing steps above.
 
 An active download holds a local lock. A second download to that file exits 255 without writing to it. Let the original finish or stop it deliberately before retrying. The guarded upload and download protocol requires compatible versions at both ends.
 

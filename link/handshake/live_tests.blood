@@ -1,7 +1,7 @@
 namespace handshake
 
 priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready: std.sync.Channel<u64>,
-    stop: std.sync.Atomic<u64>, revoking: std.sync.Channel<link.Revocation>) -> u64
+    stop: std.sync.Atomic<u64>, revoking: std.sync.Channel<link.Revocation>, fault: std.sync.Atomic<u64>) -> u64
     needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
     let s = quic.Server.bind(std.sys.SocketAddr.localhost(0), cfg) catch {
         e => { let _ = ready.send(0); fail e }
@@ -18,6 +18,31 @@ priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready
             if ev is .PeerClosed { conn_id, .. } { let _ = peers.remove(conn_id) }
             if ev is .StreamReadable { conn_id, stream_id, .. } {
                 let .Some(peer) = peers.remove(conn_id) else { continue }
+                let interruption = fault.load(.Acquire)
+                if stream_id.raw() == 0 && interruption != 0 {
+                    let request = std.bytes.Bytes.new()
+                    assert s.stream_read(conn_id, stream_id, mut request, 1024)?.fin
+                    let binding = s.channel(conn_id)?
+                    let verified: Option<Credentials> = try credentials(request, machine.der, binding)
+                    let .Some(c) = verified else { assert false; continue }
+                    fault.store(0, .Release)
+                    if interruption == 1 {
+                        s.close_conn(conn_id, 2, "interrupted before commit")?
+                    } else if interruption == 2 {
+                        let enrolled: Option<Option<Device>> = try authorize(root, c)
+                        assert enrolled is .Some(.None)
+                        s.close_conn(conn_id, 2, "interrupted after commit")?
+                    } else {
+                        let refused: bool = try { let _ = authorize(root, c)?; false } catch {
+                            Error.NotEnrolled => true,
+                            Error.Identity | Error.Protocol | Error.Refused | Error.Busy | Error.Unknown | std.os.Errno { .. } => false,
+                        }
+                        assert refused
+                        let prefix = "\x00\x00\x00\x0d\x6cnot-enrolle"
+                        assert s.stream_write(conn_id, stream_id, prefix, true)? == prefix.len()
+                    }
+                    continue
+                }
                 let result: Option<Option<link.Principal>> = try peer.readable(mut s, stream_id, root, machine)
                 if result.is_none() {
                     let _ = try s.close_conn(conn_id, 2, "refused")
@@ -70,8 +95,9 @@ test "live enrollment, fresh sign-in and selective device removal" {
         let removing = std.sync.Channel.new<link.Revocation>(1)
         defer removing.release()
         let stop = std.sync.Atomic.new(0u64)
+        let fault = std.sync.Atomic.new(0u64)
         scope {
-            let task = fork { exercise_host(host, machine, config, ready, stop, removing) ?? std.u64.MAX }
+            let task = fork { exercise_host(host, machine, config, ready, stop, removing, fault) ?? std.u64.MAX }
             errdefer { stop.store(1, .Release); let _ = task.join() }
             let port = ready.recv()?
             assert port != 0
@@ -112,6 +138,66 @@ test "live enrollment, fresh sign-in and selective device removal" {
             }
             stop.store(1, .Release)
             assert task.join_ok() == 1
+        }
+    }
+}
+
+test "lost and partial pairing replies keep the exact reservation and resolve without replay" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, quic.Native, std.os.Libc, LinuxStore, std.sys.SystemFs,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-recovery-wire")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let client = "${temp.path()}/client"
+        let machine = start(host, "127.0.0.1", 0)?
+        let config = quic.ServerConfig {
+            cert_pem: pem(false, machine.der)?, key_pem: pem(true, machine.seed)?, alpn: ["shh/1"],
+        }
+        let ready = std.sync.Channel.new<u64>(1)
+        defer ready.release()
+        let removing = std.sync.Channel.new<link.Revocation>(1)
+        defer removing.release()
+        let stop = std.sync.Atomic.new(0u64)
+        let fault = std.sync.Atomic.new(0u64)
+        scope {
+            let task = fork { exercise_host(host, machine, config, ready, stop, removing, fault) ?? std.u64.MAX }
+            errdefer { stop.store(1, .Release); let _ = task.join() }
+            let port = ready.recv()?
+            assert port != 0
+            set_port(host, port.to_u16())?
+            let local = std.sys.SocketAddr.localhost(0)
+            let before = invite(host, Grant {})?
+            fault.store(1, .Release)
+            let .Pending(old) = pair_linux(client, "before", before, local) else { assert false; return }
+            assert devices(host)?.is_empty()
+            let old_offer = registry(host)?.offers[0].hash.clone()
+            let next = invite(host, Grant {})?
+            assert pair_linux(client, "before", next, local) is .Paired
+            assert registry(host)?.offers.is_empty()
+            assert devices(host)?.len() == 1 && devices(host)?[0].id != old
+            assert std.enc.hex_str(digest(parse_invite(before)?.invite)?) == old_offer
+
+            let after = invite(host, Grant {})?
+            fault.store(2, .Release)
+            let .Pending(enrolled) = pair_linux(client, "after", after, local) else { assert false; return }
+            assert devices(host)?.len() == 2 && devices(host)?[1].id == enrolled
+            let unused = invite(host, Grant {})?
+            let retained = registry(host)?.offers[0].hash.clone()
+            assert pair_linux(client, "after", unused, local) is .Recovered
+            assert registry(host)?.offers.len() == 1 && registry(host)?.offers[0].hash == retained
+            assert pair_linux(client, "after", unused, local) is .AlreadyPaired
+            assert pair_linux(client, "uses-unused", unused, local) is .Paired
+
+            fault.store(3, .Release)
+            let .Pending(unchanged) = pair_linux(client, "partial", unused, local) else { assert false; return }
+            assert device_id(lookup(client, "partial")?)? == unchanged
+            assert devices(host)?.len() == 3
+            let fresh = invite(host, Grant {})?
+            assert pair_linux(client, "partial", fresh, local) is .Paired
+            assert devices(host)?.len() == 4 && devices(host)?[3].id != unchanged
+            stop.store(1, .Release)
+            assert task.join_ok() == 0
         }
     }
 }
