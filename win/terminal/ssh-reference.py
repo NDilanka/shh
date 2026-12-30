@@ -51,20 +51,31 @@ def console(peer):
                 port, pub = value.split(" ", 1)
                 assert 1 <= int(port) <= 65535
                 assert re.fullmatch(r"ecdsa-sha2-nistp256 [A-Za-z0-9+/=]+", pub)
-                env = {k: v for k, v in os.environ.items()
-                       if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"}}
+                env = {k: v for k, v in os.environ.items() if k.upper() in {
+                    "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT", "PROGRAMDATA",
+                }}
                 env.update(HOME=scratch, USERPROFILE=scratch, APPDATA=scratch, LOCALAPPDATA=scratch)
                 env["SHH_REFERENCE_PIN"] = "shh-fixture " + pub
                 read_pin = sp.list2cmdline([sys.executable, str(Path(__file__).resolve()), "--pin"])
-                with sp.Popen([
-                    "ssh.exe", "-v", "-E", log, "-tt", "-F", "none", "-p", port, "-l", "fixture",
+                stock = Path(env["WINDIR"]) / "System32" / "OpenSSH" / "ssh.exe"
+                args = [
+                    "-tt", "-F", "none", "-p", port, "-l", "fixture",
                     "-o", "HostKeyAlias=shh-fixture", "-o", "HostKeyAlgorithms=ecdsa-sha2-nistp256",
                     "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no",
                     "-o", "UserKnownHostsFile=none", "-o", "GlobalKnownHostsFile=none",
                     "-o", f"KnownHostsCommand={read_pin}", "-o", "UpdateHostKeys=no",
                     "-o", "IdentityAgent=none", "-o", "IdentityFile=none", "-o", "BatchMode=yes",
                     "-o", "PreferredAuthentications=none", "-o", "ConnectTimeout=5", "127.0.0.1",
-                ], stdin=source, stdout=out, stderr=sp.PIPE, env=env, cwd=scratch) as ssh:
+                ]
+                config = sp.run([stock, "-G", *args], env=env, cwd=scratch, capture_output=True, timeout=5)
+                if config.returncode:
+                    problem = config.stderr.decode("utf-8", "replace")
+                    kinds = [m for m in ("Bad configuration option", "garbage at end of line",
+                                         "unsupported option", "No user exists", "Failed to get") if m in problem]
+                    raise AssertionError(f"stock SSH config exits {config.returncode}: {kinds}, {len(problem)} stderr bytes")
+                assert b"stricthostkeychecking true" in config.stdout, "host-key verification not enforced"
+                with sp.Popen([stock, "-v", "-E", log, *args], stdin=source, stdout=out,
+                              stderr=sp.PIPE, env=env, cwd=scratch) as ssh:
                     try:
                         for phase, on in enumerate((False, True, False, True)):
                             expect_screen(out, str(phase), ssh)
