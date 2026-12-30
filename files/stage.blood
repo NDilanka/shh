@@ -13,7 +13,12 @@ priv fn stage_name(name: [u8]) -> std.bytes.Bytes needs { Native } fails { Error
 }
 
 priv fn lock(fd: i32) needs { std.os.Libc } fails { Error } {
-    let _ = std.os.Libc.flock(fd, 6) catch { std.os.Errno { .. } => fail Error.Busy }
+    let _ = std.os.Libc.flock(fd, 6) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail Error.Busy }
+            fail Error.Unsafe
+        }
+    }
 }
 
 priv fn stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8]) -> std.os.Fd
@@ -45,7 +50,7 @@ priv fn open_stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8], sco
     lock(fd)?
     let opened = file.fstat()?
     if found is .Some(st) {
-        if !same(st, opened) { fail .Busy }
+        if !same(st, opened) { fail .Changed }
         let marker = buffer(32)
         let count = Native.marker(fd, c"user.shh.upload", mut marker.slice_mut(0, 32)) catch {
             std.os.Errno { code } => {

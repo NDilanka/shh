@@ -11,6 +11,7 @@ pub fn message(error: Error) -> str {
         .Changed => "source or destination changed; check the partial before retrying",
         .Mismatch => "file verification failed",
         .Unsafe => "unsafe file name, link or file type",
+        .LocalInUse => "Another copy to this file is still running on this machine. This attempt changed nothing.",
         .Busy => "another copy is using the destination",
         .InUse => "Another copy to this file is still open. This attempt changed nothing.",
         .NotAdmitted => "Busy. Nothing started.",

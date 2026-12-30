@@ -22,6 +22,7 @@ mkdir -p host
 ./copy-local box:example received
 cmp README.md received
 python3 files/test_copy.py ./copy-local --disk
+python3 files/test_download.py ./copy-local
 python3 files/test_copy.py ./copy-local --files 100000 --mib 1024 --cuts 12
 ```
 
@@ -70,6 +71,10 @@ concurrent writes, permission failures and attempts to redirect a copy.
   account. A changed source version, an unmarked collision, a hard link or
   an active writer stops the copy. Inspect and move aside stale partials
   before deliberately starting over. Never remove an unknown collision.
+  A competing single-file download returns `files.Error.LocalInUse` before
+  writing. Display `files.message` and exit 255, without an additional
+  unknown-result warning. A running or stalled local writer keeps the lock.
+  Let it finish or stop it yourself, then repeat the command to resume.
   Verify every content block, flush each file, atomically rename, then flush
   the parent directory before acknowledging. Publication is per file, **not**
   a transaction over the tree. A failure after rename can leave a complete
