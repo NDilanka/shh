@@ -3,12 +3,13 @@ namespace forward
 priv layer ProbeRunner: TerminalRunner needs { std.sys.Fs } {
     fn available() -> bool { true }
 
-    fn run(mut _stream: link.Stream, launch: TerminalLaunch, _cancel: i32,
+    fn run(mut _stream: link.Stream, _principal: link.Principal, request: Option<str>,
+        launch: TerminalLaunch, _cancel: i32,
         record: TerminalOutcome -> bool) -> TerminalCompletion fails { std.sys.IoError } {
         assert launch.program == "probe" && launch.args.len() == 3 && launch.args[2].is_empty()
         let marker = launch.args[1]
         assert !std.sys.Fs.exists(marker)?
-        std.sys.Fs.write_durable(marker, b"one", .Stable)?
+        std.sys.Fs.write_durable(marker, std.bytes.of_str(if request.is_none() { "tool" } else { "one" }), .Stable)?
         let outcome: TerminalOutcome = match launch.args[0] {
             "exit" => .Exit(255),
             "signal" => .Signal(15),
@@ -20,7 +21,7 @@ priv layer ProbeRunner: TerminalRunner needs { std.sys.Fs } {
 }
 
 @derive(Copy)
-priv enum PtyCase { Disabled, ExecOnly, TerminalOnly, Submit, Repeat, Query, DifferentSize, PipeConflict }
+priv enum PtyCase { Disabled, ExecOnly, TerminalOnly, Submit, Tool, Repeat, Query, DifferentSize, PipeConflict }
 
 priv fn pty_host_trial(mut stream: link.Stream, which: PtyCase, mode: str, store: str)
     needs { Posix, TerminalRunner, std.sys.Net, std.sys.Process } fails { Error } {
@@ -49,7 +50,7 @@ priv fn pty_host_trial(mut stream: link.Stream, which: PtyCase, mode: str, store
         let completion = serve_terminal_submit(mut stream, request, "/bin/sh", store, -1, 4) catch {
             std.sys.IoError { .. } => fail .Io, _ => ?,
         }
-        if which is .Submit {
+        if which is .Submit | .Tool {
             let .Some(done) = completion else { fail .Protocol }
             assert done.stopped == (mode != "error")
             assert done.outcome is .Unknown || mode != "error"
@@ -81,6 +82,9 @@ priv fn pty_claim_case(which: PtyCase, id: str, mode: str, marker: str, store: s
             TerminalSubmit.Result(status(mut client, id)?)
         } else if which is .PipeConflict {
             TerminalSubmit.Result(submit(mut client, id, args, false, -1, 1, 2)?)
+        } else if which is .Tool {
+            let job = ToolCommand { params: command(args, false)?, input: -1, tty: .Force }
+            begin_tool_terminal(mut client, job, size)?
         } else { begin_terminal_submit(mut client, id, args, false, size)? }
         result
     }
@@ -104,6 +108,18 @@ test "disabled or unauthorized terminal requests leave the ID unclaimed" {
         }
         assert pty_claim_case(.Submit, id, "exit", marker, store.path())? is .Run
         assert Posix.count(dir, 2) == 1 && std.sys.Fs.read_text(marker)? == "one"
+    }
+}
+
+test "tool PTY passes no ID to its runner and never claims the command ledger" {
+    provide { std.sys.Host, Posix, ProbeRunner, std.tasks.PoolTasks } {
+        let store = std.r#test.TempDir.with_prefix("pty-claims")?
+        defer store.close_quiet()
+        let marker = "${store.path()}/effect"
+        let absent = "${store.path()}/no-ledger"
+        let id = "0123456789abcdef0123456789abcdef"
+        assert pty_claim_case(.Tool, id, "exit", marker, absent)? is .Run
+        assert std.sys.Fs.read_text(marker)? == "tool" && !std.sys.Fs.exists(absent)?
     }
 }
 

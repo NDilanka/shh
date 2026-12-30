@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
     bind(passwd, "/etc/passwd")
     store = root / "store"
     store.mkdir(mode=0o700)
+    fixture_device = "a" * 64
     env = dict(PATH=os.environ["PATH"], HOME=str(root), LANG="C.UTF-8",
                SHH_TEST_TERMINAL_STORE=str(store), TMPDIR=str(root))
 
@@ -118,6 +119,15 @@ with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
             os.close(read_fd)
             os.close(write_fd)
 
+    for cmd, expected, output in [("printf 'tool\\n'; exit 17", 17, b"tool\r\n"),
+                                  ("kill -TERM $$", 143, b"")]:
+        one_shot = sp.run([exe, "-tt", "fixture", cmd], input=b"", cwd=root,
+                          env=dict(env, SHH_TEST_TERMINAL_REPORT="1"), capture_output=True, timeout=12)
+        assert one_shot.returncode == expected and one_shot.stdout == output, one_shot.stderr
+        assert one_shot.stderr == b"fixture stopped=true\n" and not list(store.iterdir()), one_shot.stderr
+        assert not list((root / "store-runs").iterdir())
+    print("QUIC tool PTY: exact exit and signal, no result claim or leftover launch")
+
     typed, result = invoke(1, "stty size; printf 'out\\n'; printf 'err\\n' >&2; exit 255", 255)
     assert typed == {"id": f"{1:032x}", "state": "exit", "code": 255}
     assert result.stdout == b"24 80\r\nout\r\nerr\r\n" and b"fixture stopped=true" in result.stderr
@@ -131,13 +141,13 @@ with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
     fallback = sp.run([exe, "-t", "fixture", "test ! -t 0 && printf 'pipe\\n'"], env=settings(6),
                       input=b"", cwd=root, capture_output=True, check=True, timeout=12)
     assert fallback.stdout == b"pipe\n" and b"input is not a terminal; using ordinary exec" in fallback.stderr
-    assert not (store / f"pty-fixture.1.{6:032x}").exists()
+    assert not (store / f"{fixture_device}.1.{6:032x}").exists()
 
     marker = root / "denied"
     command = f"printf once >> {shlex.quote(str(marker))}"
     for variant, state in [("disabled", "not_started"), ("exec", "refused"), ("terminal", "refused")]:
         typed, result = invoke(3, command, 255, SHH_TEST_TERMINAL_RIGHTS=variant)
-        assert typed["state"] == state and not marker.exists() and not (store / f"pty-fixture.1.{3:032x}").exists()
+        assert typed["state"] == state and not marker.exists() and not (store / f"{fixture_device}.1.{3:032x}").exists()
         if variant == "disabled":
             assert b"this attempt did not start" in result.stderr
     isolated = root / "without-worker"
@@ -146,7 +156,7 @@ with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
     shutil.copy2(exe, copied)
     typed, result = invoke(3, command, 255, executable=copied)
     assert typed["state"] == "not_started" and b"this attempt did not start" in result.stderr
-    assert not marker.exists() and not (store / f"pty-fixture.1.{3:032x}").exists()
+    assert not marker.exists() and not (store / f"{fixture_device}.1.{3:032x}").exists()
     typed, _ = invoke(3, command, 0)
     assert marker.read_bytes() == b"once"
     query(3, typed)
@@ -162,7 +172,7 @@ with tempfile.TemporaryDirectory(dir=exe.parent) as tmp:
                            pass_fds=(read_fd,), capture_output=True, timeout=12)
         assert cancelled.returncode == 255 and b'"state":"refused"' in cancelled.stderr
         assert b"fixture stopped=" not in cancelled.stderr and not marker.exists()
-        assert not (store / f"pty-fixture.1.{10:032x}").exists()
+        assert not (store / f"{fixture_device}.1.{10:032x}").exists()
     finally:
         os.close(read_fd)
         os.close(write_fd)

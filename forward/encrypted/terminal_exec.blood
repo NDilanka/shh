@@ -28,7 +28,8 @@ priv fn adapt(outcome: term.CommandOutcome) -> forward.TerminalOutcome {
     }
 }
 
-pub layer PtyRunner: forward.TerminalRunner needs { term.Sys, std.sys.Net, std.sys.Process, std.sys.Fs } {
+pub layer PtyRunner(runs: str): forward.TerminalRunner
+    needs { term.Sys, std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Random } {
     fn available() -> bool {
         let exe = std.sys.Fs.read_link("/proc/self/exe") ?? return false
         let dir = std.path.parent(exe) ?? return false
@@ -36,11 +37,17 @@ pub layer PtyRunner: forward.TerminalRunner needs { term.Sys, std.sys.Net, std.s
         worker.kind is .File && worker.mode & 0o111 != 0
     }
 
-    fn run(mut stream: link.Stream, launch: forward.TerminalLaunch, cancel: i32,
+    fn run(mut stream: link.Stream, principal: link.Principal, request_id: Option<str>,
+        launch: forward.TerminalLaunch, cancel: i32,
         record: forward.TerminalOutcome -> bool) -> forward.TerminalCompletion
         fails { std.sys.IoError } {
         let cmd = term.CommandLaunch { program: launch.program.clone(), args: launch.args.clone(), size: launch.size }
-        let completed = term.serve_command(mut stream, cmd, cancel) { observed => record(adapt(observed)) }
+        let reservation = term.reserve_command(runs, principal, request_id) catch {
+            std.os.Errno { .. } => fail std.sys.io(.Denied, "fixture command reservation"),
+        }
+        let completed = term.serve_reserved_command(mut stream, cmd, cancel, move reservation) { observed =>
+            record(adapt(observed))
+        }
         forward.TerminalCompletion { outcome: adapt(completed.outcome), stopped: completed.stopped }
     }
 }
@@ -55,7 +62,9 @@ priv fn dispatch(handler: std.sync.Channel<link.Stream>, store: str, mode: str, 
         "terminal" => ["terminal"],
         _ => ["exec", "terminal"],
     }
-    let principal = link.Principal { device: "pty-fixture", generation: 1, rights }
+    let principal = link.Principal {
+        device: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", generation: 1, rights,
+    }
     let request = stream.request(principal) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Denied {
@@ -78,7 +87,7 @@ priv fn dispatch(handler: std.sync.Channel<link.Stream>, store: str, mode: str, 
     }
 }
 
-priv enum Plan { Query, Pipe(forward.ToolCommand), Pty(forward.ToolCommand) }
+priv enum Plan { Query, Pipe(forward.ToolCommand), Pty { tool: forward.ToolCommand, fixture_script: str } }
 
 priv fn use_stream(mut stream: link.Stream, plan: Plan, id: str, move c: Option<term.CommandClient>, drop: bool)
     -> forward.Outcome needs { forward.Posix, term.Sys, term.Tty, std.sys.Net, std.sys.Process, std.sys.Stdio,
@@ -90,12 +99,17 @@ priv fn use_stream(mut stream: link.Stream, plan: Plan, id: str, move c: Option<
             .Pipe(tool) => match forward.run_tool(mut stream, tool)? {
                 .Code(n) => .Exit(n), .Signal(n) => .Signal(n),
             },
-            .Pty(_) => .NotStarted,
+            .Pty { .. } => .NotStarted,
         },
         .Some(local) => {
             defer { let _ = local.close() }
-            let .Pty(tool) = plan else { return .NotStarted }
-            match forward.begin_tool_terminal(mut stream, id, tool, local.size())? {
+            let .Pty { tool, fixture_script } = plan else { return .NotStarted }
+            let submitted = if id.is_empty() {
+                forward.begin_tool_terminal(mut stream, tool, local.size())?
+            } else {
+                forward.begin_terminal_submit(mut stream, id, [fixture_script.clone()], true, local.size())?
+            }
+            match submitted {
                 .Result(outcome) => outcome,
                 .Run if drop => {
                     let output = std.bytes.Bytes.new()
@@ -164,11 +178,11 @@ priv fn prepare(args: Vec<str>) -> Option<Plan> needs { std.sys.Env, std.sys.Std
         std.sys.Stdio.eprintln("shh: input is not a terminal; using ordinary exec")
         return .Some(.Pipe(job.without_tty() ?? return .None))
     }
-    .Some(.Pty(move job))
+    .Some(.Pty { tool: move job, fixture_script: args[args.len() - 1].clone() })
 }
 
 priv fn fixture() -> u8
-    needs { forward.Posix, forward.TerminalRunner, term.Sys, term.Tty, std.sys.Env, std.sys.Random,
+    needs { forward.Posix, forward.TerminalRunner, term.Sys, term.Tty, std.sys.Env,
         std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Poll,
         terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native, handshake.OpenSSL, quic.Native, std.tasks.Tasks,
         FixtureCut } {
@@ -186,19 +200,19 @@ priv fn fixture() -> u8
     let cut_fd = if cut == 0 { -1 } else { cut.to_i32() }
     let query = args[0] == "status" && args.len() == 2
     let id = if query { args[1].clone() } else {
-        std.sys.Env.var("SHH_TEST_TERMINAL_ID") ?? std.enc.hex_str(std.sys.Random.bytes(16) ?? return 255)
+        std.sys.Env.var("SHH_TEST_TERMINAL_ID") ?? ""
     }
-    if !forward.valid_id(id) { return 255 }
+    if (query || !id.is_empty()) && !forward.valid_id(id) { return 255 }
     let plan = if query { Plan.Query } else { prepare(args) ?? return 255 }
-    let c: Option<term.CommandClient> = if plan is .Pty(job) {
-        .Some(term.CommandClient.open(job.tty() is .Force) ?? return 255)
+    let c: Option<term.CommandClient> = if plan is .Pty { tool, .. } {
+        .Some(term.CommandClient.open(tool.tty() is .Force) ?? return 255)
     } else { .None }
     let result = attempt(plan, id, store, mode, cancel_fd, cut_fd, drop, report, move c) ?? .Unknown
     if query {
         std.sys.Stdio.write_out("${forward.result_json(id, result)}\n") ?? return 255
         return 0
     }
-    if report { std.sys.Stdio.eprintln(forward.result_json(id, result)) }
+    if report && !id.is_empty() { std.sys.Stdio.eprintln(forward.result_json(id, result)) }
     match result {
         .Exit(n) => n,
         .Signal(n) => 128 + n,
@@ -210,6 +224,11 @@ priv fn fixture() -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host, forward.Posix, FixtureCut, term.Sys, term.Tty, terminal.HostSys,
         std.os.Libc, std.os.ExitCleanup, winconsole.Native, handshake.OpenSSL, quic.Native, std.tasks.PoolTasks } {
-        provide { PtyRunner } { fixture() }
+        let store = std.sys.Env.var("SHH_TEST_TERMINAL_STORE") ?? return 255
+        let runs = "$store-runs"
+        std.os.mkdir(runs, 0o700) catch {
+            std.os.Errno { code } => if code != std.os.EEXIST { return 255 },
+        }
+        provide { PtyRunner(runs) } { fixture() }
     }
 }

@@ -171,7 +171,7 @@ then the original command bytes on submit only. After acceptance, byte 1
 enters the normal command stream. Byte 2 returns just state and value bytes
 (1 exit, 2 signal, 3 not started, 4 running, 5 unknown, 6 refused).
 
-### One tracked command in a PTY
+### One command in a PTY
 
 The terminal submit variant remains an `exec` stream. Its params are byte
 34, the 32-byte request ID, a big-endian u64 terminal size (`rows << 16 |
@@ -180,15 +180,24 @@ and exact command; it uses the same device, generation, ID and store as
 ordinary exec. Status stays an `exec`-only, read-only query. A duplicate
 returns a cached result without opening or attaching to a terminal.
 
+Tool PTY params are byte 35, the same big-endian size, then the original
+command bytes. They carry no request ID and never read or write the command
+ledger. A tool cannot query or reattach to this command. A lost result means
+exit 255, without re-running the command.
+
 On the host, use `is_terminal_submit(request)` to choose
 `serve_terminal_submit(mut stream, request, shell, store, cancel, limit)`
-with a `forward.TerminalRunner` layer that calls `term.serve_command`.
+with a `forward.TerminalRunner` layer. Reserve the exact launch under the
+host registry lock and call `term.serve_reserved_command`. The runner receives
+the current principal and an optional request ID. For tool PTY it gets
+`.None`; it still reserves a private launch and proves teardown.
 Both the `exec` and `terminal` rights must be current before claiming; the
 runner's cancellation fd lets revocation stop a released job. Hosts without
 the layer use the ordinary dispatcher, which refuses 501 with “this attempt
 did not start” before claiming the ID. The layer's `available()` check does
-the same when its local worker is missing. The runner's record callback stores
-the typed outcome before a final reply. An unconfirmed run stays `Unknown`,
+the same when its local worker is missing. For tracked requests, the runner's
+record callback stores the typed outcome before a final reply. For tools the
+callback does not write a ledger entry. An unconfirmed run stays `Unknown`,
 never a request to retry. `TerminalCompletion.stopped` is separate, live
 cleanup evidence from the runner. `None` means no runner was called by this
 request, not that any previous job stopped.
