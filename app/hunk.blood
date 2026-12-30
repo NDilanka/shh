@@ -71,16 +71,28 @@ priv fn nearby(ops: Vec<u8>, i: u64) -> bool {
 priv fn visible_line(line: str) -> str {
     if line == "" { return "↵" }
     if line.starts_with(" ") || line.ends_with(" ") || line.contains("  ") {
-        return escape(std.text.replace(line, " ", "·"))
+        return std.text.replace(visible(line, false), " ", "·")
     }
-    escape(line)
+    visible(line, false)
+}
+
+priv fn file_line(lines: Vec<str>, i: u64) -> str {
+    let line = lines[i]
+    if i+1 < lines.len() && line.ends_with("\r") { return "${visible_line(line[0..line.len()-1])}⟦CRLF⟧" }
+    visible_line(line)
 }
 
 priv fn hunk(before: str, after: str) -> Diff fails { Invalid } {
     let a = before.split("\n")
     let b = after.split("\n")
     if count_lines(a) > 4096 || count_lines(b) > 4096 { fail Invalid {} }
-    let ops = edits(a, b)?
+    let endings = before != after && std.text.replace(before, "\r\n", "\n") == std.text.replace(after, "\r\n", "\n")
+    let ops: Vec<u8> = []
+    if endings {
+        for i in 0u64..count_lines(a) {
+            if a[i] == b[i] { ops.push(0) } else { ops.push(1); ops.push(2) }
+        }
+    } else { ops = edits(a, b)? }
     let removed = 0u64
     let added = 0u64
     let skipped = 0u64
@@ -94,13 +106,13 @@ priv fn hunk(before: str, after: str) -> Diff fails { Invalid } {
                 skipped = 0
             }
             if op == 1 {
-                html.push("<code class='removed'>− ${visible_line(a[k-added])}</code>")
+                html.push("<code class='removed'>− ${file_line(a, k-added)}</code>")
                 removed += 1
             } else if op == 2 {
-                html.push("<code class='added'>+ ${visible_line(b[k-removed])}</code>")
+                html.push("<code class='added'>+ ${file_line(b, k-removed)}</code>")
                 added += 1
             } else {
-                html.push("<code>  ${visible_line(a[k-added])}</code>")
+                html.push("<code>  ${file_line(a, k-added)}</code>")
             }
         }
         if skipped > 0 && html != "" { html.push("<small>… $skipped unchanged</small>") }
@@ -113,7 +125,10 @@ priv fn hunk(before: str, after: str) -> Diff fails { Invalid } {
             html.push("<small>Previously no final newline</small>")
         }
     }
-    Diff { html, additions: added, removals: removed, lines: ops.len() }
+    let note = if endings { "<small>Only line endings changed</small>" } else if before != after && without_space(before) == without_space(after) {
+        "<small>Only whitespace changed</small>"
+    } else { "" }
+    Diff { html: "$note$html", additions: added, removals: removed, lines: ops.len() }
 }
 
 test "separate edits collapse only unchanged lines and expose whitespace" {
@@ -124,4 +139,11 @@ test "separate edits collapse only unchanged lines and expose whitespace" {
     assert hunk("", "\n")?.html.contains("+ ↵")
     assert hunk("a\nb\na", "b\na\nb")?.additions == 1
     assert hunk("x\n", "x\n")?.html == ""
+}
+
+test "CRLF-only and spacing-only edits remain visible" {
+    let ending = hunk("café\n", "café\r\n")?
+    assert ending.html.contains("Only line endings changed") && ending.html.contains("⟦CRLF⟧")
+    assert hunk("a b", "a  b")?.html.contains("Only whitespace changed")
+    assert hunk("café", "cafe\u{301}")?.additions == 1
 }

@@ -1,0 +1,91 @@
+namespace decisions
+
+priv fn display(value: str, multiline: bool, marks: u8) -> str {
+    let out = ""
+    let i = 0u64
+    let start = 0u64
+    while i < value.len() {
+        let d = std.text.decode_char(value, i)
+        let c: u32 = d.c
+        if c == 10 && multiline { i += 1; continue }
+        let hidden = obscured(c)
+        let emoji = c >= 0x1f000 && c <= 0x1faff
+        let mark = marks == 1 || marks == 2 && c >= 128
+        if !hidden && !emoji && !mark { i += d.len; continue }
+        out.push(value[start..i])
+        if !hidden && !(mark && c >= 0x300 && c <= 0x36f) { out.push(value[i..i+d.len]) }
+        if c == 13 && multiline && i+1 < value.len() && value.byte(i+1) == 10 {
+            out.push("⟦CRLF⟧")
+        } else {
+            out.push("⟦U+")
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), if c > 0xfffff { 6 } else if c > 65535 { 5 } else { 4 })
+            out.push("⟧")
+        }
+        i += d.len
+        start = i
+    }
+    out.push(value[start..value.len()])
+    escape(out)
+}
+
+priv fn visible(value: str, multiline: bool) -> str {
+    display(value, multiline, 0)
+}
+
+priv fn contains_non_ascii(text: str) -> bool {
+    for i in 0u64..text.len() { if text.byte(i) >= 128 { return true } }
+    false
+}
+
+priv fn file_label(path: str, span: str) -> str fails { Invalid } {
+    let ends = span.split(":")
+    if ends.len() != 2 { fail Invalid {} }
+    let first = std.num.parse_u64(ends[0]) ?? 257
+    let last = std.num.parse_u64(ends[1]) ?? 257
+    if first > last || last > path.len() || !path.is_char_boundary(first) || !path.is_char_boundary(last) {
+        fail Invalid {}
+    }
+    let label = path[first..last]
+    let marks = if contains_non_ascii(label) { 2u8 } else { 1u8 }
+    "${visible(path[0..first], false)}${display(label, false, marks)}${visible(path[last..path.len()], false)}"
+}
+priv fn without_space(value: str) -> str {
+    let i = 0u64
+    let out = ""
+    while i < value.len() {
+        let d = std.text.decode_char(value, i)
+        if !std.text.is_whitespace(d.c) { out.push(value[i..i+d.len]) }
+        i += d.len
+    }
+    out
+}
+
+priv fn text_limit(value: str) -> bool {
+    let count = 0u64
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if c == 10 { count = 0; continue }
+        if c == 13 && i+1 < value.len() && value.byte(i+1) == 10 { continue }
+        if c & 192 != 128 { count += 1 }
+        if count > 160 { return false }
+    }
+    true
+}
+
+test "hidden scalars and literal marker glyphs render distinctly" {
+    assert visible("a\u{202e}b\u{200b}\u{a0}\t\r\n", true) == "a⟦U+202E⟧b⟦U+200B⟧⟦U+00A0⟧⟦U+0009⟧⟦CRLF⟧\n"
+    assert visible("⟦U+202E⟧", false) != visible("\u{202e}", false)
+    assert visible("café සටහන් العربية 🧪", false) == "café සටහන් العربية 🧪⟦U+1F9EA⟧"
+    assert visible("\u{10ffff}", false) == "⟦U+10FFFF⟧"
+    assert visible("file\nname", false) == "file⟦U+000A⟧name"
+}
+
+priv fn utf8_facts(label: str, text: str) -> str {
+    if contains_non_ascii(text) { "<code>$label UTF-8 bytes: ${std.enc.hex_str(text)}</code>" } else { "" }
+}
+
+test "only a look-alike span gets extra codepoint markers" {
+    assert file_label("cafe\u{301}.txt", "3:6")? == "cafe⟦U+0301⟧.txt"
+    assert file_label("c\u{43e}nfig.ini", "1:3")? == "cо⟦U+043E⟧nfig.ini"
+    assert file_label("config.ini", "1:2")? == "co⟦U+006F⟧nfig.ini"
+}

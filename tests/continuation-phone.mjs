@@ -41,7 +41,7 @@ async function test(kind){
     assert.equal(submissions.length,1);
     assert(!exists(t.job,'next/decision'));
     const overview=page.locator('.inputs');
-    const details=page.locator('details');
+    const details=page.locator('article.details > details');
     const picks=overview.getByRole('link');
     const approve=button('approve');
     const deny=button('deny');
@@ -61,7 +61,7 @@ async function test(kind){
     assert(!(await page.locator('main').innerText()).includes(t.expected));
     if(['binary','complex','long'].includes(kind)){
       await page.getByText('Read only',{exact:true}).waitFor();
-      await page.getByText(/too large/).waitFor();
+      await page.getByText(kind==='binary'?/contains binary data/:/too large/).waitFor();
       assert.equal(await approve.count(),0);
       assert.equal(await deny.count(),0);
       assert.equal(await picks.count(),0);
@@ -90,7 +90,10 @@ async function test(kind){
         assert.equal(await picks.count(),0);
         assert(await approve.isEnabled());
       }else if(kind==='many'){
+        assert.equal(await picks.count(),5);
+        await overview.getByText('15 more files',{exact:true}).click();
         assert.equal(await picks.count(),20);
+        await page.locator('main h1').focus();
         assert.equal(await overview.getByRole('heading',{level:3}).count(),20);
         const tree=await overview.ariaSnapshot();
         assert(tree.includes('navigation "Changed files"')&&tree.includes('heading "file-19.txt"')&&tree.includes('End of changes'));
@@ -101,7 +104,7 @@ async function test(kind){
         assert.equal(await page.locator(':focus').innerText(),'file-01.txt');
         assert(await approve.isDisabled());
         // Tab through the review to the end without a pointer.
-        for(let i=0;i<24&&!(await end.evaluate(el=>el===document.activeElement));i++)await page.keyboard.press('Tab');
+        for(let i=0;i<25&&!(await end.evaluate(el=>el===document.activeElement));i++)await page.keyboard.press('Tab');
         assert(await end.evaluate(el=>el===document.activeElement));
         await page.getByRole('status').getByText('Ready to approve').waitFor();
         assert(!(await page.locator('.review-bar').ariaSnapshot()).includes('[disabled]'));

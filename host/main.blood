@@ -28,7 +28,7 @@ priv fn wait_for_answer(first: str, files: str, project: Option<Project>) -> str
     if ongoing && previous == "" { put("session", p.session)? }
     let n = if project is .Some(managed) { managed.n } else { 1u64 }
     let q = scoped_question(p, files, Scope { generation: n })?
-    let readonly = files.starts_with("X2\t") || ongoing && !legible(p.command, false)
+    let readonly = files.starts_with("X2\t") || project is .Some && too_wide(p.command)
     if readonly { put("read-only", digest(q))? }
     put("question", q)?
     if readonly { return "read-only" }

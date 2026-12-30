@@ -14,12 +14,12 @@ priv fn lines_changed(before: str, after: str) -> str {
     let html = ""
     if old_end > start {
         let old = ""
-        for i in start..old_end { old.push("− ${escape(a[i])}\n") }
+        for i in start..old_end { old.push("− ${visible(a[i], false)}\n") }
         html.push("<code class='removed'>$old</code>")
     }
     if new_end > start {
         let now = ""
-        for i in start..new_end { now.push("+ ${escape(b[i])}\n") }
+        for i in start..new_end { now.push("+ ${visible(b[i], false)}\n") }
         html.push("<code class='added'>$now</code>")
     }
     html

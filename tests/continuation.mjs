@@ -7,6 +7,20 @@ import {createServer} from 'node:net';
 import {device,read,write,fixture,launch,stop,clean,pair,post,hostBinary,until,exists} from './harness.mjs';
 import {model} from './model.mjs';
 
+export const utfCase={
+  'café.txt':['Menu du café\n','Menu du café : crème brûlée\n'],
+  'cafe\u0301.txt':['Café fermé\n','Café ouvert\n'],
+  'සටහන්.txt':['පැරණි සටහන්\n','නව සටහන්\n'],
+  'العربية.txt':['مرحبا\n','مرحبا بالعالم\n'],
+  'config.ini':['profile = tests\n','profile = local\n'],
+  'c\u043enfig.ini':['profile = demo\n','profile = safe\n'],
+  'example.js':['// Show a harmless example\n','// Direction marker \u202eexample\u202c\n'],
+  'labels.txt':['Version one\n','Version\u200b one\n'],
+  'multi\r\nline.txt':['before\n','after\n'],
+  'spaces.txt':['one two\n','one\u00a0two\n'],
+  'start.ini':['name=local\ncount=2\n','name=local\r\ncount=2\r\n'],
+  'status.md':['Pending\n','Ready 🧪\n'],
+};
 export async function setup(kind){
   const job=fixture(),store=join(job,'managed');
   mkdirSync(store,{mode:0o700});
@@ -19,11 +33,12 @@ export async function setup(kind){
   });
   listener.listen(0,'127.0.0.1');
   await once(listener,'listening');
-  const real='python3 step.py';
+  const real=kind==='unicode'?'# vérification 🧪\r\npython3 step.py':'python3 step.py';
   const command=kind==='binary'?'printf "\\0" > blob':kind==='large'?'truncate -s 49153 blob':
-    kind==='invisible'?'printf "\\033" > hidden':kind==='long'?'printf "%200s" hello > wide':real;
+    kind==='invalid'?'printf "\\377" > broken.txt':kind==='invisible'?'printf "\\033" > hidden':kind==='long'?'printf "%200s" hello > wide':real;
   const close=await model(job,[command,real]);
   const source=join(job,'work');
+  if(kind==='unicode')for(const [path,[before]] of Object.entries(utfCase))write(source,path,before);
   if(kind==='multi'){
     write(source,'config.ini','[worker]\nqueue = tests\nworkers = 2\nretry = off\n');
     write(source,'obsolete.txt','Old steps\n');
@@ -36,6 +51,8 @@ export async function setup(kind){
   write(source,'step.py',`import socket,os,time
 from pathlib import Path
 s=socket.create_connection(('127.0.0.1',${listener.address().port}))
+${kind==='unicode'?['from base64 import b64decode',...Object.entries(utfCase).map(([name,[,text]])=>
+    `Path(b64decode('${Buffer.from(name).toString('base64')}').decode()).write_bytes(b64decode('${Buffer.from(text).toString('base64')}'))`)].join('\n'):''}
 ${kind==='oversize'?"if 'step' in Path('notes.txt').read_text(): open('full','wb').truncate(1073741825)":''}
 ${kind==='multi'?`Path('config.ini').write_text('[worker]\\nqueue = tests\\nworkers = 4\\nretry = off\\n')
 Path('notes.txt').chmod(0o700)
@@ -84,15 +101,24 @@ async function exercise(kind){
     assert.equal(decode(second.split('|')[3]),real);
     assert.equal(t.alive(),0);
     assert.equal(t.actions(),command===real?1:0);
-    const [tag,base,hash,rev]=proof.split('\t');
+    const [tag,base,hash,rev,reason]=proof.split('\t');
     assert(base===expected&&hash!==expected&&rev===first.split('|')[1]);
     const v2=cli('--current');
     assert(v2.startsWith('2 '));
     assert(!exists(job,'next/decision')&&!exists(job,'next/accepted'));
     assert.equal(await post(job,a),receipt);
     assert.equal(t.actions(),command===real?1:0);
+    if(kind==='invisible'){
+      assert.equal(tag,'B2');
+      assert.deepEqual(files,['M\t\t0600\t68696464656e\t\t1b','']);
+      assert((await post(job,dev.sign(`A1!${dev.key}!deny!${second}`))).startsWith('R1!applied!'));
+      assert.equal(t.actions(),0);
+      console.log(kind,'valid control byte signed exactly');
+      return;
+    }
     if(command!==real){
       assert.equal(tag,'X2');
+      assert.equal(reason,kind==='binary'?'binary':kind==='invalid'?'utf8':'bounds');
       assert.deepEqual(files,['']);
       const response=await post(job,dev.sign(`A1!${dev.key}!approve!${second}`));
       assert(response.startsWith('R1!unavailable!'));
@@ -182,5 +208,5 @@ async function exercise(kind){
   }finally{await t.finish()}
 }
 if(import.meta.url===new URL('file://'+process.argv[1]).href){
-  for(const kind of process.argv.length>2?process.argv.slice(2):['approve','change','deny','binary','large','invisible','long','oversize'])await exercise(kind);
+  for(const kind of process.argv.length>2?process.argv.slice(2):['approve','change','deny','binary','invalid','large','invisible','long','oversize'])await exercise(kind);
 }

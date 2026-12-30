@@ -4,10 +4,12 @@ priv fn file_mode(st: std.sys.Stat) -> str {
     "0${st.mode / 64 % 8}${st.mode / 8 % 8}${st.mode % 8}"
 }
 
-priv fn children(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn children(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let names: Vec<str> = []
     if dir != "" {
-        for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+        let list = std.sys.Fs.list_lossless(dir)?
+        if list.invalid.len() != 0 { fail std.Malformed { at: 0 } }
+        for e in list.entries { names.push(e.name.clone()) }
         names.sort()
     }
     names
@@ -21,7 +23,7 @@ priv struct Comparison {
 }
 
 priv fn compare_trees(c: Comparison, mut rows: str)
-    needs { std.sys.Fs } fails { std.sys.IoError, Unavailable } {
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unavailable } {
     let before = c.before
     let after = c.after
     let prefix = c.prefix
@@ -63,7 +65,7 @@ priv fn compare_trees(c: Comparison, mut rows: str)
 }
 
 priv fn project_summary(run: str) -> str needs { std.sys.Fs }
-    fails { std.sys.IoError, Unavailable } {
+    fails { std.sys.IoError, std.Malformed, Unavailable } {
     let dir = std.sys.Fs.resolve("$run/workspace")?
     let n = if std.sys.Fs.exists("$run/resume")? { 2u64 } else { 1u64 }
     let before = tree_path(dir, n)?
