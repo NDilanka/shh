@@ -228,7 +228,74 @@ def controlling_tty():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def exercise(host, client, stack, commands_only, seconds):
+def identity_busy(host, client, stack, device, daemon, listen):
+    client.run("pair", "other", data=host.run("invite", "--allow", "exec").stdout)
+    invitation = host.run("invite", "--allow", "exec").stdout
+    live = client.start("other", "printf ready; read line; printf 'answer:%s' \"$line\"",
+                        stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+    stack.callback(stop, live)
+    require(select.select([live.stdout], [], [], 5)[0] and live.stdout.read(5) == b"ready",
+            "second device did not open a live stream")
+    root = host.home / ".shhd"
+    registry = (root / "host.json").read_bytes()
+    request = secrets.token_hex(16)
+    with (root / "identity.lock").open("rb") as lock, tempfile.TemporaryFile() as result:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        read = host.run("devices", expected=255)
+        require(not read.stdout and b"identity store busy" in read.stderr, "claimed an empty device list")
+        # The receive loop must have already attempted its periodic scan.
+        started = time.monotonic()
+        answer, _ = live.communicate(b"during-lock\n", timeout=1.5)
+        require(live.returncode == 0 and answer == b"answer:during-lock", "existing work stalled")
+        print(f"Existing authenticated work answered in {(time.monotonic() - started) * 1000:.0f} ms while locked.",
+              flush=True)
+        fd = result.fileno()
+        refused = client.run("--request", request, "--result-fd", str(fd), "mybox",
+                             "printf bad > forbidden", expected=255, fds=(fd,))
+        result.seek(0)
+        require(json.load(result) == {"id": request, "state": "busy"} and not refused.stdout
+                and b"did not start" in refused.stderr and b"Retry" in refused.stderr,
+                "exec was not explicitly safe to retry")
+        print(refused.stderr.decode().strip(), flush=True)
+        query = client.run("status", "mybox", request, expected=255)
+        require(json.loads(query.stdout) == {"id": request, "state": "busy"} and b"No status query sent" in query.stderr,
+                "status contention looked like an unknown outcome")
+        listing = client.run("list", "mybox", expected=255)
+        require(not listing.stdout and b"Nothing started. Try again." in listing.stderr,
+                "feature opener contention was not distinguished")
+        checked = client.run("cp", "--check", "mybox:file", "absent", expected=255)
+        require(not checked.stdout and b"Nothing started. Try again." in checked.stderr,
+                "copy comparison contention was not distinguished")
+        pair = client.run("pair", "reserved", data=invitation, expected=255)
+        require(not pair.stdout and b"invitation is still usable" in pair.stderr
+                and b"reserved remains reserved" in pair.stderr, "pairing contention lost its recovery advice")
+        print(pair.stderr.decode().strip(), flush=True)
+        offer = host.run("invite", "--allow", "exec", expected=255)
+        require(not offer.stdout and b"No invitation issued" in offer.stderr, "invite did not report no effect")
+        remove = host.run("remove", device, expected=255)
+        require(not remove.stdout and b"did not change access" in remove.stderr, "remove did not report no effect")
+        require(registry == (root / "host.json").read_bytes() and not (host.home / "forbidden").exists(),
+                "contended work changed durable state")
+    retained = client.home / ".shh/alias-reserved.cbor"
+    original = retained.read_bytes()
+    client.run("pair", "reserved", data=invitation, expected=255)
+    require(retained.read_bytes() == original, "a repeat attempt overwrote the reserved alias")
+    client.run("pair", "recovered", data=invitation)
+    require(client.run("recovered", "printf accepted").stdout == b"accepted", "original invitation was spent")
+    retry = client.run("--request", request, "mybox", "printf bad > forbidden")
+    require(not retry.stdout and (host.home / "forbidden").read_bytes() == b"bad", "same-ID retry did not execute")
+    print("Final Busy meant no work or changes. Same request ID and original invitation worked after unlock.",
+          flush=True)
+    require(b"device removed" in host.run("remove", device).stderr, "ordinary revocation no longer completed")
+    stop(daemon)
+    with (root / "identity.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        startup = host.run("--listen", listen, expected=255)
+        require(not startup.stdout and b"identity store busy. Service did not start." in startup.stderr,
+                "startup contention did not report no service")
+
+
+def exercise(host, client, stack, commands_only, seconds, busy_identity):
     share = host.home / "share"
     share.mkdir()
     with network(host.pid):
@@ -265,6 +332,9 @@ def exercise(host, client, stack, commands_only, seconds):
     devices = re.findall(rb"\b[0-9a-f]{64}\b", host.run("devices").stdout)
     require(len(devices) == 1, "expected exactly one enrolled device")
     print("shh pair mybox  |  paired once; second use refused", flush=True)
+    if busy_identity:
+        identity_busy(host, client, stack, devices[0].decode(), daemon, listen)
+        return
 
     if not commands_only:
         master, slave = pty.openpty()
@@ -331,6 +401,42 @@ def exercise(host, client, stack, commands_only, seconds):
     client.run("cp", "mybox:file", "received")
     require((client.home / "received").read_bytes() == payload, "wrong download")
     print(f"shh cp  |  {len(payload)} bytes matched on upload and download", flush=True)
+    fixed_atime = 1_600_000_000_000_000_000
+    paths = (client.home / "source", client.home / "received", share / "file")
+    for path in paths:
+        os.utime(path, ns=(fixed_atime, path.stat().st_mtime_ns))
+
+    def stamps():
+        return [(s.st_ino, s.st_size, s.st_atime_ns, s.st_mtime_ns, s.st_ctime_ns)
+                for s in (path.stat() for path in paths)]
+
+    before = stamps()
+    require(client.run("cp", "--check", "source", "mybox:file").stdout == b"content matches now\n",
+            "upload comparison did not confirm current bytes")
+    require(client.run("cp", "--check", "mybox:file", "received").stdout == b"content matches now\n",
+            "download comparison did not confirm current bytes")
+    client.run("pair", "read-only", data=host.run("invite", "--allow", "file.read",
+                                                "--root", "/home/test/share").stdout)
+    require(client.run("cp", "--check", "read-only:file", "received").stdout == b"content matches now\n",
+            "download comparison incorrectly required write permission")
+    denied = client.run("cp", "--check", "source", "read-only:file", expected=255)
+    require(denied.stdout == b"no permission for a read-only comparison\n",
+            "upload comparison did not require write permission")
+    unreachable = client.run("cp", "--check", "source", "absent:file", expected=255)
+    require(unreachable.stdout == b"peer unreachable\n", "comparison did not identify an unpaired peer")
+    absent = client.run("cp", "--check", "mybox:file", "absent-file", expected=255)
+    require(b"inconclusive" in absent.stdout and not (client.home / "absent-file").exists(),
+            "comparison created a missing destination")
+    require(stamps() == before and list(share.iterdir()) == [share / "file"],
+            "comparison changed file metadata or created a stage")
+    different = bytes([payload[0] ^ 1]) + payload[1:]
+    (client.home / "received").write_bytes(different)
+    before = stamps()
+    result = client.run("cp", "--check", "mybox:file", "received", expected=1)
+    require(result.stdout == b"content differs now\n" and stamps() == before,
+            "comparison did not report a same-size mismatch without changes")
+    require((client.home / "received").read_bytes() == different, "comparison replaced the mismatch")
+    print("shh cp --check  |  equal, different, denied and unreachable; no copy or file changes", flush=True)
 
     listener = client.start("-N", "-L", f"{port}:{dest}", "mybox", stdin=sp.DEVNULL)
     stack.callback(stop, listener)
@@ -385,7 +491,9 @@ def exercise(host, client, stack, commands_only, seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-isolation", action="store_true")
-    parser.add_argument("--commands-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--commands-only", action="store_true")
+    mode.add_argument("--identity-busy", action="store_true")
     parser.add_argument("--seconds", choices=[3, 60], type=int, default=60)
     args = parser.parse_args()
     require(os.getuid() != 0, "run as an ordinary user")
@@ -401,7 +509,7 @@ def main():
         client = Endpoint(Path(base), 1, "shh")
         print("Two private networks, ordinary users, SSH absent", flush=True)
         if not args.check_isolation:
-            exercise(host, client, stack, args.commands_only, args.seconds)
+            exercise(host, client, stack, args.commands_only, args.seconds, args.identity_busy)
 
 
 if __name__ == "__main__":

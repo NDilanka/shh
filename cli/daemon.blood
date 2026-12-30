@@ -45,8 +45,11 @@ Experiment only. Private test networks only.
         if port > 65535 { return host_error("invalid port. Use 0 to choose a free port. Nothing started.") }
         let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
         if !shell.starts_with("/") { return host_error("expected an absolute account shell. Nothing started.") }
-        let ok: Option<()> = try listen(root, shell, address[0], port.to_u16(), limit.to_i32())
-        if ok.is_none() { return host_error("cannot serve. Check for an existing daemon, private state permissions and the listen address.") }
+        let started: Option<()> = try { listen(root, shell, address[0], port.to_u16(), limit.to_i32()) catch {
+            handshake.Error.Busy => return host_error("identity store busy. Service did not start. Try again."),
+            _ => ?,
+        } }
+        if started.is_none() { return host_error("cannot serve. Check for an existing daemon, private state permissions and the listen address.") }
         return 0
     }
     if args.len() >= 3 && args.len() % 2 == 1 && args[0] == "invite" && args[1] == "--allow" {
@@ -70,12 +73,20 @@ Experiment only. Private test networks only.
                 return host_error("unsupported right. No invitation issued.")
             }
         }
-        let code = handshake.invite(root, grant) ?? return host_error("invitation unavailable. Check the service and permissions.")
+        let offer: Option<str> = try { handshake.invite(root, grant) catch {
+            handshake.Error.Busy => return host_error("identity store busy. No invitation issued. Try again."),
+            _ => ?,
+        } }
+        let .Some(code) = offer else { return host_error("invitation unavailable. Check the service and permissions.") }
         std.sys.Stdio.write_out("$code\n") ?? return host_error("invitation output failed. Wait for expiry before issuing another.")
         return 0
     }
     if args.len() == 1 && args[0] == "devices" {
-        let list = handshake.devices(root) ?? return host_error("cannot read devices. Check the host account and state directory.")
+        let scanned: Option<Vec<handshake.Device>> = try { handshake.devices(root) catch {
+            handshake.Error.Busy => return host_error("identity store busy. No device list read. Try again."),
+            _ => ?,
+        } }
+        let .Some(list) = scanned else { return host_error("cannot read devices. Check the host account and state directory.") }
         let protected = guaranteed(list)
         for d in list {
             let state = if d.pending { "cleanup pending" } else if d.revoked { "removed" } else { "active" }
@@ -95,14 +106,20 @@ Experiment only. Private test networks only.
         return 0
     }
     if args.len() == 2 && args[0] == "remove" && hex_id(args[1], 64) {
-        let removal = revoke_access(root, args[1]) ?? return host_error("removal not confirmed. Check shhd devices.")
+        let revoked: Option<link.Revocation> = try { revoke_access(root, args[1]) catch {
+            handshake.Error.Busy => return host_error("identity store busy. This attempt did not change access. Try again."),
+            _ => ?,
+        } }
+        let .Some(removal) = revoked else { return host_error("removal not confirmed. Check shhd devices.") }
         let end = std.sys.Clock.now() + 5_000_000_000
         while std.sys.Clock.now() < end {
-            let list = handshake.devices(root) ?? break
-            for d in list {
-                if d.id == removal.device && d.generation == removal.generation && d.revoked && !d.pending {
-                    std.sys.Stdio.eprintln("shhd: device removed.")
-                    return 0
+            let scan = handshake.try_devices(root) ?? break
+            if scan is .Some(list) {
+                for d in list {
+                    if d.id == removal.device && d.generation == removal.generation && d.revoked && !d.pending {
+                        std.sys.Stdio.eprintln("shhd: device removed.")
+                        return 0
+                    }
                 }
             }
             std.time.sleep(std.time.nanos(50_000_000))

@@ -44,7 +44,11 @@ priv fn tool_client(args: Vec<str>) -> u8
             let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. No command sent.")
             let notice = call.tool_notice()
             if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
-            let session = handshake.dial(login, local) ?? return error("could not sign in. No command sent.")
+            let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+                handshake.Error.Busy => return error("host identity store busy. No command sent. Try again."),
+                _ => ?,
+            } }
+            let .Some(session) = move connected else { return error("could not sign in. No command sent.") }
             defer session.close(0, "done")
             execute_tool(mut session, job)
         },
