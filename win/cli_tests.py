@@ -63,4 +63,4 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     job = json.loads(receipt)
     assert re.fullmatch("[0-9a-f]{32}", job["id"]) and job["state"] == "connection"
     assert json.loads(invoke("status", "lab", job["id"]).stdout) == job
-    print("Native help, disabled file and forwarding modes, refusals and result descriptor passed")
+    print("Native help, copy paths, disabled comparison and forwarding, refusals and result descriptor passed")

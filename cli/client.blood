@@ -124,7 +124,7 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
     handshake.ClientStore, handshake.OpenSSL, quic.Native, forward.Posix, std.tasks.Tasks,
     term.Sys, term.Tty, files.Native, terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winstore.Native,
-    winfileclient.Copy } {
+    winfiles.Native, std.sys.FsSys } {
     let deadline = sign_in_deadline(std.sys.Clock.now())
     if std.os.target() is .Windows && args.len() >= 2 && args[0] == "cp" && args[1] == "--check" {
         return error("copy comparison is not available on Windows. Nothing sent.")
@@ -200,7 +200,7 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
         forward.Posix, handshake.OpenSSL, handshake.LinuxStore, quic.Native, std.tasks.PoolTasks,
-        Mask, WindowsResult, term.Sys, term.Tty, files.Native, winstore.Native, winfileclient.NoWindowsCopy } {
+        Mask, WindowsResult, term.Sys, term.Tty, files.Native, winstore.Native, winfiles.Native, std.sys.FsSys } {
         let _ = Mask.umask(0o077)
         client(std.os.args())
     }

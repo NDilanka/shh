@@ -1,27 +1,5 @@
 namespace winfileclient
 
-priv const PATH: u64 = 1
-priv const SOURCE: u64 = 2
-priv const STAGE: u64 = 3
-
-priv linear struct Guards {
-    priv path: Option<winfiles.LocalPath>
-    priv source: Option<winfiles.SourceGuard>
-    priv stage: Option<winfiles.StageGuard>
-}
-
-pub linear struct CopyScope {
-    priv cwd: Option<str>
-    priv guards: std.sync.Shared<std.sync.Mutex<Guards>>
-}
-
-priv fn close_guards(move guards: Guards) needs { winfiles.Native } {
-    let Guards { path, source, stage } = move guards
-    match move source { .Some(s) => winfiles.close_source_guard(move s), .None => () }
-    match move stage { .Some(s) => winfiles.close_stage_guard(move s), .None => () }
-    match move path { .Some(p) => winfiles.close_path(move p), .None => () }
-}
-
 priv fn local_error(move e: winfiles.Error) -> files.Error {
     match move e {
         .Name | .CaseAlias => .Invalid,
@@ -34,160 +12,62 @@ priv fn local_error(move e: winfiles.Error) -> files.Error {
     }
 }
 
-priv fn metadata(m: files.LocalMetadata) -> winfiles.LocalMetadata {
-    winfiles.LocalMetadata { size: m.size, mode: m.mode, times: m.times }
-}
-
-priv fn keep_path(mut slots: Guards, local: [u8], direction: files.LocalDirection, cwd: str) -> files.LocalPath
-    needs { winfiles.Native, std.os.Libc } fails { files.Error } {
-    if slots.path.is_some() { fail .Unsafe }
-    let mode: winfiles.LocalDirection = if direction is .Send { .Send } else { .Receive }
-    let path = winfiles.resolve(local, mode, cwd) catch {
+priv fn upload(plan: files.Plan, path: winfiles.LocalPath, mut stream: link.Stream)
+    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc }
+    fails { files.Error, std.sys.IoError, std.os.Errno } {
+    let source = winfiles.open_source(path) catch {
         std.os.Errno { .. } => fail files.Error.Denied,
         e => fail local_error(move e),
     }
-    let previous = std.mem.replace(mut slots.path, .Some(move path))
-    match move previous { .Some(p) => winfiles.close_path(move p), .None => () }
-    files.local_path(PATH)
+    defer winfiles.close_source(move source)
+    let meta = source.metadata
+    files.windows_send_payload(plan, source.file, source.leaf,
+        files.LocalMetadata { size: meta.size, mode: meta.mode, times: meta.times },
+        source.version, mut stream)?
+    winfiles.verify_source(path, source) catch {
+        std.os.Errno { .. } => fail files.Error.Changed,
+        e => fail local_error(move e),
+    }
+    files.windows_commit_upload(mut stream)?
 }
 
-priv fn keep_source(mut slots: Guards, move item: winfiles.LocalSource) -> files.LocalSource
-    needs { winfiles.Native, std.os.Libc } fails { files.Error } {
-    let (file, leaf, meta, version, guard) = item.into_parts()
-    errdefer winfiles.close_source_guard(move guard)
-    let name = std.bytes.Bytes.new()
-    name.push_str(leaf)
-    let value = files.LocalMetadata { size: meta.size, mode: meta.mode, times: meta.times }
-    let source = files.local_source(move file, move name, value, version, SOURCE)?
-    let previous = std.mem.replace(mut slots.source, .Some(move guard))
-    match move previous { .Some(g) => winfiles.close_source_guard(move g), .None => () }
-    move source
+priv fn download(plan: files.Plan, path: winfiles.LocalPath, pin: [u8], mut stream: link.Stream)
+    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc }
+    fails { files.Error, std.sys.IoError, std.os.Errno } {
+    let offer = files.windows_read_offer(plan, pin, mut stream)?
+    let m = offer.metadata
+    let metadata = winfiles.LocalMetadata { size: m.size, mode: m.mode, times: m.times }
+    winfiles.validate_metadata(metadata) catch { e => fail local_error(move e) }
+    let stage = winfiles.acquire(path, offer.leaf_name, m.size, offer.source_version, offer.binding) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
+    }
+    defer winfiles.close_stage(move stage)
+    files.windows_receive_payload(offer, mut stage.file, stage.prefix, stage.size, mut stream)?
+    let result = winfiles.publish(path, stage, metadata) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
+    }
+    let publication = if result is .Installed { files.Publication.Installed } else { files.Publication.Unknown }
+    files.windows_confirm_download(publication, mut stream)
 }
 
-priv fn keep_stage(mut slots: Guards, move item: winfiles.LocalStage) -> files.LocalStage
-    needs { winfiles.Native, std.os.Libc } fails { files.Error } {
-    let (file, prefix, size, guard) = item.into_parts()
-    errdefer winfiles.close_stage_guard(move guard)
-    let stage = files.local_stage(move file, prefix, size, STAGE)?
-    let previous = std.mem.replace(mut slots.stage, .Some(move guard))
-    match move previous { .Some(g) => winfiles.close_stage_guard(move g), .None => () }
-    move stage
-}
-
-pub layer Local(scope: CopyScope): files.LocalFile
-    needs { winfiles.Native, std.os.Libc } {
-    fn resolve(local: [u8], direction: files.LocalDirection) -> files.LocalPath fails { files.Error } {
-        let .Some(cwd) = scope.cwd else { fail files.Error.Denied }
-        scope.guards.with_mutex { mut slots => try keep_path(mut slots, local, direction, cwd) }?
+/// Run on an accepted stream, with the DER pin from that stream's authenticated login.
+pub fn transfer(plan: files.Plan, pin: [u8], cwd: str, mut stream: link.Stream) -> link.Continuation
+    needs { winfiles.Native, std.sys.Net, std.os.Libc } fails { files.Error, std.os.Errno } {
+    if !(std.os.target() is .Windows) { fail .Unsafe }
+    let direction: winfiles.LocalDirection = if plan.local_direction() is .Send { .Send } else { .Receive }
+    let path = winfiles.resolve(plan.local_operand(), direction, cwd) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
     }
-
-    fn open_source(path: files.LocalPath) -> files.LocalSource fails { files.Error } {
-        scope.guards.with_mutex { mut slots => try {
-            if path.cookie != PATH || slots.source.is_some() || slots.stage.is_some() { fail files.Error.Unsafe }
-            let .Some(local) = slots.path else { fail files.Error.Unsafe }
-            let item = winfiles.open_source(local) catch {
-                std.os.Errno { .. } => fail files.Error.Denied,
-                e => fail local_error(move e),
-            }
-            keep_source(mut slots, move item)?
-        } }?
-    }
-
-    fn verify_source(path: files.LocalPath, source: files.LocalSource) fails { files.Error } {
-        scope.guards.with_mutex { mut slots => try {
-            if path.cookie != PATH || source.cookie != SOURCE { fail files.Error.Unsafe }
-            let .Some(local) = slots.path else { fail files.Error.Unsafe }
-            let .Some(guard) = slots.source else { fail files.Error.Unsafe }
-            winfiles.verify_open_source(local, source.file, guard) catch {
-                std.os.Errno { .. } => fail files.Error.Changed,
-                e => fail local_error(move e),
-            }
-        } }?
-    }
-
-    fn validate_metadata(value: files.LocalMetadata) fails { files.Error } {
-        winfiles.validate_metadata(metadata(value)) catch { e => fail local_error(move e) }
-    }
-
-    fn acquire(path: files.LocalPath, remote_leaf: [u8], size: u64, source_version: [u8], binding: [u8])
-        -> files.LocalStage fails { files.Error } {
-        scope.guards.with_mutex { mut slots => try {
-            if path.cookie != PATH || slots.stage.is_some() || slots.source.is_some() { fail files.Error.Unsafe }
-            let .Some(local) = slots.path else { fail files.Error.Unsafe }
-            let item = winfiles.acquire(local, remote_leaf, size, source_version, binding) catch {
-                std.os.Errno { .. } => fail files.Error.Denied,
-                e => fail local_error(move e),
-            }
-            keep_stage(mut slots, move item)?
-        } }?
-    }
-
-    fn publish(path: files.LocalPath, stage: files.LocalStage, value: files.LocalMetadata)
-        -> files.Publication fails { files.Error } {
-        scope.guards.with_mutex { mut slots => try {
-            if path.cookie != PATH || stage.cookie != STAGE { fail files.Error.Unsafe }
-            let .Some(local) = slots.path else { fail files.Error.Unsafe }
-            let .Some(guard) = slots.stage else { fail files.Error.Unsafe }
-            let result = winfiles.publish_open_stage(local, stage.file, guard, metadata(value)) catch {
-                std.os.Errno { .. } => fail files.Error.Denied,
-                e => fail local_error(move e),
-            }
-            if result is .Installed { files.Publication.Installed } else { files.Publication.Unknown }
-        } }?
-    }
-
-    fn close_path(move path: files.LocalPath) {
-        let cookie = path.into_cookie()
-        if cookie == PATH {
-            let item = scope.guards.with_mutex { mut slots => std.mem.replace(mut slots.path, .None) }
-            match move item { .Some(local) => winfiles.close_path(move local), .None => () }
-        }
-    }
-
-    fn close_source(move source: files.LocalSource) {
-        let (file, cookie) = source.into_parts()
-        std.os.close_quiet(move file)
-        if cookie == SOURCE {
-            let item = scope.guards.with_mutex { mut slots => std.mem.replace(mut slots.source, .None) }
-            match move item { .Some(guard) => winfiles.close_source_guard(move guard), .None => () }
-        }
-    }
-
-    fn close_stage(move stage: files.LocalStage) {
-        let (file, cookie) = stage.into_parts()
-        std.os.close_quiet(move file)
-        if cookie == STAGE {
-            let item = scope.guards.with_mutex { mut slots => std.mem.replace(mut slots.stage, .None) }
-            match move item { .Some(guard) => winfiles.close_stage_guard(move guard), .None => () }
-        }
-    }
-}
-
-pub fn start(move cwd: Option<str>) -> CopyScope {
-    let guards = std.sync.Shared.new_mutex(Guards { path: .None, source: .None, stage: .None })
-    CopyScope { cwd: move cwd, guards: move guards }
-}
-
-pub fn close(move scope: CopyScope) needs { winfiles.Native } {
-    let CopyScope { guards, .. } = move scope
-    guards.release_mutex_with { move remaining => close_guards(move remaining) }
-}
-
-pub service Copy {
-    fn transfer(plan: files.Plan, pin: [u8], mut stream: link.Stream) -> link.Continuation
-        fails { files.Error, std.os.Errno }
-}
-
-pub layer NativeCopy: Copy needs { files.LocalFile, std.sys.Net, std.os.Libc } {
-    fn transfer(plan: files.Plan, pin: [u8], mut stream: link.Stream) -> link.Continuation
-        fails { files.Error, std.os.Errno } {
-        files.run_windows(plan, pin, mut stream)?
-    }
-}
-
-pub layer NoWindowsCopy: Copy {
-    fn transfer(_p: files.Plan, _pin: [u8], mut _s: link.Stream) -> link.Continuation
-        fails { files.Error, std.os.Errno } {
-        fail files.Error.Unsafe
+    defer winfiles.close_path(move path)
+    try {
+        if direction is .Send { upload(plan, path, mut stream)? }
+        else { download(plan, path, pin, mut stream)? }
+    } catch {
+        files.Error.Changed => { files.signal_copy_changed(mut stream); fail files.Error.Changed },
+        std.sys.IoError { .. } | files.Error.Disconnected => .Unknown,
+        _ => ?,
     }
 }

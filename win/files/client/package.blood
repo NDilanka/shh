@@ -1,11 +1,12 @@
 Package {
     name: "winfileclient"
     ffi: Ffi {}
-    caps: [.Net, .Fs]
-    test_caps: [.Env]
+    caps: [.Net]
+    test_caps: [.Env, .Fs]
     deps: [
         Dep { name: "files", caps: [.Net], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
         Dep { name: "winfiles", allow_ffi: true },
+        Dep { name: "winstream", caps: [.Net], allow_ffi: true },
     ]
 }

@@ -71,11 +71,6 @@ pub linear struct LocalStage {
     pub file: std.os.Fd
     pub prefix: u64
     pub size: u64
-    priv guard: StageGuard
-}
-
-pub linear struct StageGuard {
-    priv size: u64
     priv folder: u64
     priv parent: [u64; 3]
     priv leaf: str
@@ -153,22 +148,12 @@ pub fn acquire(path: LocalPath, remote_leaf: [u8], size: u64, source_version: [u
         .Some(ResumeEvidence { token, binding: digest })
     }
     if length.to_u64() > size { fail .Changed }
-    let guard = StageGuard { size, folder, parent: path.identity, leaf: move leaf, id: seen.id, old: move old, resume }
-    LocalStage { file: move file, prefix: length.to_u64(), size, guard: move guard }
+    LocalStage { file: move file, prefix: length.to_u64(), size, folder, parent: path.identity,
+        leaf: move leaf, id: seen.id, old: move old, resume }
 }
 
 pub fn close_stage(move stage: LocalStage) needs { Native, std.os.Libc } {
-    let LocalStage { file, guard, .. } = move stage
+    let LocalStage { file, folder, .. } = move stage
     std.os.close_quiet(move file)
-    close_stage_guard(move guard)
-}
-
-pub fn close_stage_guard(move guard: StageGuard) needs { Native } {
-    let StageGuard { folder, .. } = move guard
     let _ = Native.close(folder)
-}
-
-pub fn LocalStage.into_parts(move stage: LocalStage) -> (std.os.Fd, u64, u64, StageGuard) {
-    let LocalStage { file, prefix, size, guard } = move stage
-    (move file, prefix, size, move guard)
 }

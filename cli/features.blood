@@ -44,8 +44,9 @@ priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuat
 }
 
 priv fn windows_copy(p: files.Plan, pin: [u8], mut stream: link.Stream) -> link.Continuation
-    needs { std.sys.Stdio, winfileclient.Copy } {
-    winfileclient.Copy.transfer(p, pin, mut stream) catch {
+    needs { std.sys.Stdio, std.sys.FsSys, std.sys.Net, std.os.Libc, winfiles.Native } {
+    let cwd = std.sys.cwd() ?? return .Done { status: error("Cannot open the local working directory.") }
+    winfileclient.transfer(p, pin, cwd, mut stream) catch {
         files.Error.Disconnected | std.os.Errno { .. } => .Unknown,
         files.Error.Unsafe => .Done { status: error("Windows copy supports only regular files on local NTFS. Folders and links cannot be copied.") },
         files.Error.Invalid => .Done { status: error("Invalid file data or a name Windows cannot store.") },
@@ -57,7 +58,7 @@ priv fn windows_copy(p: files.Plan, pin: [u8], mut stream: link.Stream) -> link.
 
 priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream, reply: std.sync.Atomic<bool>) -> link.Continuation
     needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfileclient.Copy } {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys } {
     let active = std.mem.replace(mut f, .Sessions(false))
     match move active {
         .Sessions(detached) => {
@@ -132,7 +133,7 @@ priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, lo
 priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>, deadline: Option<u64>)
     -> link.Continuation needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
         std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfileclient.Copy }
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys }
     fails { std.sys.IoError } {
     let ready = std.sync.Channel.new<LinkReady>(1)
     defer ready.release()
@@ -198,7 +199,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
 priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfileclient.Copy } {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys } {
     defer f.close()
     let (kind, params) = f.opener()
     let initial_limit = Option.Some(deadline)
@@ -226,7 +227,7 @@ priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAd
 priv fn feature(move cmd: Command, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, std.sys.Env, winconsole.Native, winfileclient.Copy } {
+        terminal.HostSys, std.os.ExitCleanup, std.sys.Env, winconsole.Native, winfiles.Native, std.sys.FsSys } {
     let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
     let f: Feature = match move cmd.action {
         .List => .Sessions(false),
