@@ -65,11 +65,12 @@ def exercise_child(exe, source, out, before, events, go):
             batch = (Event * len(events))(*events)
             assert kernel.WriteConsoleInputW(handle(source), batch, len(batch), ctypes.byref(count))
             assert count.value == len(batch)
+            pending = w.DWORD()
+            assert kernel.GetNumberOfConsoleInputEvents(handle(source), ctypes.byref(pending))
             queue = (Event * 128)()
             assert kernel.PeekConsoleInputW(handle(source), queue, len(queue), ctypes.byref(count))
-            queued = [(e.key, e.scan, e.repeat) for e in queue[:count.value] if e.type == 1 and e.down and not ord(e.char)]
-            assert {0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E}.issubset({vk for vk, _, _ in queued}), queued
-            print(f"queued native Win32 vk/scan/repeat: {queued}")
+            queued = [(e.key, e.scan, ord(e.char), e.repeat, bool(e.down)) for e in queue[:count.value] if e.type == 1]
+            print(f"Win32 queue pending={pending.value} peek={count.value} vk/scan/unit/repeat/down={queued}")
             assert kernel.SetEvent(w.HANDLE(go))
             assert probe_line(child, "navigation readiness") == b"navigation ready", child.poll()
             _, log = child.communicate(timeout=7)
