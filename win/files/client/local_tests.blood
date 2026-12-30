@@ -11,6 +11,24 @@ priv fn truncated_offer(mut peer: link.Stream, mode: u32) needs { std.sys.Net } 
     peer.finish()?
 }
 
+priv fn refuses_alias(path: str, cwd: str) -> bool needs { winfiles.Native, std.os.Libc, std.sys.Stdio } {
+    let found = winfiles.resolve(path, .Send, cwd) catch {
+        winfiles.Error.CaseAlias => return true,
+        _ => return false,
+    }
+    winfiles.close_path(move found)
+    false
+}
+
+priv fn check_working_directory(cwd: str) needs { winfiles.Native, std.os.Libc, std.sys.Stdio } {
+    let found = winfiles.resolve(".", .Receive, cwd) catch {
+        winfiles.Error.CaseAlias => { std.sys.Stdio.eprintln("guard test: hosted cwd relative spelling refused"); return },
+        _ => { std.sys.Stdio.eprintln("guard test: hosted cwd relative path refused for another reason"); return },
+    }
+    winfiles.close_path(move found)
+    std.sys.Stdio.eprintln("guard test: hosted cwd relative spelling accepted")
+}
+
 @target(os: "windows")
 test "Windows copy refusal keeps the destination untouched and releases native guards" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.sys.FsSys,
@@ -19,12 +37,24 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         let root = std.r#test.TempDir.with_prefix("shh-copy-guards")?
         defer { root.close_quiet(); std.sys.Stdio.eprintln("guard test: dispose fixture") }
         let cwd = std.sys.cwd()?
-        let source = root.join("source.bin")?
-        let target = root.join("target.bin")?
+        check_working_directory(cwd)
+        let supplied = root.path()
+        let parent = std.os.physical_path(supplied)?
+        std.sys.Stdio.eprintln("guard test: fixture spelling adjusted=${parent != supplied}")
+        let source = "$parent\\source.bin"
+        let target = "$parent\\target.bin"
         let fd = std.os.open_bytes(source, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
         let written = fd.pwrite(b"abc", 0) ?? 0
         std.os.close_quiet(move fd)
         assert written == 3
+
+        if supplied != parent {
+            assert refuses_alias("$supplied\\source.bin", cwd)
+            assert refuses_alias("source.bin", supplied)
+            std.sys.Stdio.eprintln("guard test: original fixture spelling refused as absolute path and relative parent")
+        }
+        assert refuses_alias("$parent\\source.BIN", cwd)
+        std.sys.Stdio.eprintln("guard test: case-aliased source leaf refused")
 
         std.sys.Stdio.eprintln("guard test: reset upload, expect Unknown")
         let send = files.parse_windows(source, b"lab:dir/item")?
@@ -43,7 +73,7 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         let writer = std.os.open_bytes(source, std.os.O_RDWR, 0)?
         std.os.close_quiet(move writer)
         std.sys.Stdio.eprintln("guard test: source writer reopened")
-        let original = root.path()
+        let original = parent
         let moved = "$original-released"
         std.sys.Fs.rename(original, moved)?
         std.sys.Fs.rename(moved, original)?
@@ -74,7 +104,7 @@ test "Windows copy refusal keeps the destination untouched and releases native g
             _ => ?,
         }
         assert denied
-        let partials = root.join(".shh-partials")?
+        let partials = "$parent\\.shh-partials"
         let absent = try {
             let dir = std.os.open_bytes(partials, std.os.O_RDONLY, 0)?
             std.os.close_quiet(move dir)
@@ -99,7 +129,7 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         assert stage.prefix == 0
         winfiles.close_stage(move stage)
         std.sys.Stdio.eprintln("guard test: verify stage folder and destination guards are released")
-        std.sys.Fs.rename(partials, root.join("moved-partials")?)?
+        std.sys.Fs.rename(partials, "$parent\\moved-partials")?
         let fresh = std.os.open_bytes(target, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
         std.os.close_quiet(move fresh)
     }
