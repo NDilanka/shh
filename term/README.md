@@ -1,4 +1,4 @@
-# Linux terminal (experiment)
+# Terminal client and Linux worker (experiment)
 
 **Not reviewed for security. Use only in private test environments.** The standalone local fixture has no network listener, encryption or authentication. The connection layer owns all three.
 
@@ -15,7 +15,11 @@ blood build term.worker.main -o build/shh-term-worker
 blood build term.local.main -o build/term-local
 ```
 
-Install `shh-term-worker` beside `shhd`. Wire `term.Sys` at both roots, `term.Tty` on the client and the standard host services. The terminal package uses `pty` and `vt`. Its Linux binding covers local IPC, tty control, readiness and operating system account/process queries.
+Install `shh-term-worker` beside `shhd`. Wire `term.Sys` at both roots and the standard host services. At the client root on both platforms, also provide `term.Tty`, `terminal.HostSys`, `std.os.Libc`, `std.os.ExitCleanup`, `winconsole.Native` and `std.sys.Env` (via `std.sys.Host`). Include `win/terminal` in the workspace. Client packages need `winconsole` and Blood's `terminal` with `.Env` and `allow_ffi: true`.
+
+The Windows interactive client retains one `winconsole.Console` across reconnects and passes borrowed sockets to the adapter. History uses binary stdout and needs no console. `term/tests/windows` is a scripted peer for testing these paths in private Windows consoles, not a server. Linux still uses the tty guard and the Linux worker uses `pty` and `vt`.
+
+The Linux client waits for socket, tty or SIGWINCH readiness. Writers fall back to the 80 ms size check if the resize signal is unavailable. Use `python3 -B term/tests/idle.py build/term-local --event-driven` to check the idle wait with `strace` and verify resize without input. `--blocked` exercises the fallback.
 
 - Client: `let c = term.Client.start(.Create, "")?` and `defer c.close()`. Existing sessions take `.Attach`, `.View` or `.History` and the machine-assigned ID. Send `c.opener()`'s kind and params, wait for accept, then call `term.run(mut c, mut stream)`. On `.Resume` keep **this same client**, reauthenticate, open exactly that continuation, wait for accept and call `run` again. `.Unknown` is not a request to retry. `c.session()` returns the ID once received. History is raw terminal output, including escape sequences; save to a private file.
 - Host: reject invalid openers with `term.valid_params(request)`. For creation follow the registration steps below. For `attach` look up `term.worker_id(request)` instead. Pass `.Some(access)` to `term.serve(mut stream, request, access)?` with current owner and share grants. Close live streams on removal. Use `term.describe(worker)` to show authorized sessions on connect, when listing, and before ending one or removing its owner. `term.revoke(worker, removal)` distinguishes stopping owned work, detaching a guest and unconfirmed cleanup. Retry unresolved removals before accepting connections. Keep unresolved jobs revoked and pending.

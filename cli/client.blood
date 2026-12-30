@@ -1,6 +1,15 @@
 namespace remote
 
 priv fn help() -> u8 needs { std.sys.Stdio } {
+    let features = if std.os.target() is .Windows {
+        "Windows preview: copy, copy comparison and forwarding are not available.\n"
+    } else {
+        """
+  shh cp FROM TO               Copy with exactly one NAME:path
+  shh cp --check FROM TO       Compare current regular-file contents, read only
+  shh -N -L PORT:HOST:PORT NAME  Forward a loopback port
+"""
+    }
     let text = """
 shh · Secure Human Handshake
 Experiment only. Private test networks only. Never falls back to SSH.
@@ -11,9 +20,7 @@ Experiment only. Private test networks only. Never falls back to SSH.
   shh attach NAME ID           Return to a terminal
   shh NAME -- PROGRAM [ARG...] Run literal arguments
   shh NAME 'shell text'        Run one shell string
-  shh cp FROM TO               Copy with exactly one NAME:path
-  shh cp --check FROM TO       Compare current regular-file contents, read only
-  shh -N -L PORT:HOST:PORT NAME  Forward a loopback port
+$features
 
 Scripts: put --result-fd N and --request ID before NAME for commands.
 Check without repeating: shh status NAME ID
@@ -97,16 +104,26 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     0
 }
 
-priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc, WindowsResult,
+pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc, WindowsResult,
     std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
     handshake.ClientStore, handshake.OpenSSL, quic.Native, forward.Posix, std.tasks.Tasks,
-    term.Sys, term.Tty, files.Native } {
+    term.Sys, term.Tty, files.Native, terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winstore.Native } {
+    if std.os.target() is .Windows && !args.is_empty() && args[0] == "cp" {
+        return error("copy and copy comparison are not available on Windows. Nothing sent.")
+    }
     let .Some(cmd) = parse(args) else {
         return error("invalid arguments. Nothing ran. Try shh --help.")
     }
     if cmd.action is .Help { return help() }
-    let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
-    let root = "$home/.shh"
+    if std.os.target() is .Windows && cmd.action is .Forward(_) {
+        return error("forwarding is not available on Windows. Nothing sent.")
+    }
+    let root = if std.os.target() is .Windows {
+        winstore.default_root() ?? return error("cannot find private client storage. Nothing sent. Check the Windows account.")
+    } else {
+        let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
+        "$home/.shh"
+    }
     let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"
     let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. Nothing ran. Use a local IP.")
     let name = cmd.host
@@ -128,14 +145,16 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
         let _ = report(cmd, job, .None)
         return error("$name is not paired or its record is unreadable. Nothing sent. Check the name or use shh pair $name.")
     }
-    if cmd.action is .CheckCopy(plan) {
-        let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
-            handshake.Error.Busy => return error("host identity store busy. Nothing started. Try again."),
-            _ => ?,
-        } }
-        let .Some(session) = move connected else { return show_check(.Unreachable) }
-        defer session.close(0, "done")
-        return show_check(check_copy(mut session, plan) ?? .Unreachable)
+    if !(std.os.target() is .Windows) {
+        if cmd.action is .CheckCopy(plan) {
+            let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+                handshake.Error.Busy => return error("host identity store busy. Nothing started. Try again."),
+                _ => ?,
+            } }
+            let .Some(session) = move connected else { return show_check(.Unreachable) }
+            defer session.close(0, "done")
+            return show_check(check_copy(mut session, plan) ?? .Unreachable)
+        }
     }
     if job.is_empty() { return feature(cmd, login, local) }
     let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
@@ -153,8 +172,9 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, forward.Posix, handshake.OpenSSL, handshake.LinuxStore,
-        quic.Native, std.tasks.PoolTasks, Mask, WindowsResult, term.Sys, term.Tty, files.Native } {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
+        forward.Posix, handshake.OpenSSL, handshake.LinuxStore, quic.Native, std.tasks.PoolTasks,
+        Mask, WindowsResult, term.Sys, term.Tty, files.Native, winstore.Native } {
         let _ = Mask.umask(0o077)
         client(std.os.args())
     }

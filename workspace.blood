@@ -26,6 +26,8 @@ Workspace {
         "judge",
         "win/store",
         "win/store/probe",
+        "win/stream",
+        "win/terminal",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] },

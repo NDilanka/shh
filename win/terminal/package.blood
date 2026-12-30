@@ -1,0 +1,9 @@
+Package {
+    name: "winconsole"
+    caps: [.Env]
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["WSAPoll"]
+        windows: Link { libs: ["ws2_32"] }
+    }
+}

@@ -6,6 +6,8 @@ Package {
         Dep { name: "link", caps: [.Net] },
         Dep { name: "vt", source: .Blood },
         Dep { name: "pty", source: .Blood, allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
     ]
     ffi: Ffi {
         symbols: ["shh_term_*"]
