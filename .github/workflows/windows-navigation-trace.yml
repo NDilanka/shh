@@ -25,6 +25,16 @@ jobs:
             link
             term
           persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 61de7fe8c8afacefa939eaf2f51a415c51d86c6f
+          path: candidate
+          sparse-checkout: |
+            win/terminal
+            win/stream
+            link
+            term
+          persist-credentials: false
       - name: Capture remote bytes for the same native records on both products
         shell: pwsh
         run: |
@@ -58,5 +68,5 @@ jobs:
           }
           $failures = @()
           try { Test-Navigation "$root\before" baseline } catch { $failures += 'baseline'; Write-Host $_ }
-          try { Test-Navigation $root draft } catch { $failures += 'draft'; Write-Host $_ }
+          try { Test-Navigation "$root\candidate" draft } catch { $failures += 'draft'; Write-Host $_ }
           if ($failures.Count) { throw "Navigation checks failed: $failures" }
