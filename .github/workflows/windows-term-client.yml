@@ -52,6 +52,7 @@ jobs:
           blood check
           blood lint
           blood build termprobe.main -o "$trial\termprobe.exe"
+          blood build termprobe.navigation.main -o "$trial\navigation.exe"
           blood build waitprobe.main -o "$trial\waitprobe.exe"
           blood build consoleprobe.main -o "$trial\idle-after.exe"
           $baseline = [System.IO.Directory]::CreateTempSubdirectory().FullName
@@ -70,6 +71,11 @@ jobs:
             python "$env:GITHUB_WORKSPACE\win\terminal\wait-check.py" "$trial\waitprobe.exe" "$baseline\idle-before.exe" "$trial\idle-after.exe"
           } catch { $waitFailure = $_ }
           Set-Location $trial
+          $navigationFailure = $null
+          try {
+            python "$env:GITHUB_WORKSPACE\win\terminal\navigation-check.py" "$trial\navigation.exe"
+          } catch { $navigationFailure = $_ }
           python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\termprobe.exe" --normal-repeats 200
           python -c "import subprocess; assert subprocess.check_output(['termprobe.exe','history'],timeout=10) == b'a\x00b\r\n'; print('Binary history works without a console')"
           if ($waitFailure) { throw $waitFailure }
+          if ($navigationFailure) { throw $navigationFailure }

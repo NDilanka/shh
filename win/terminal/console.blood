@@ -179,6 +179,70 @@ priv fn append_unit(mut c: Console, unit: u16) {
     else { let _ = c.input.push_scalar(if std.utf16.is_low_surrogate(unit) { 0xfffd } else { unit.to_u32() }) }
 }
 
+priv fn csi_key(last: str, modifier: u32) -> str {
+    if modifier == 1 { "\x1b[$last" } else { "\x1b[1;$modifier$last" }
+}
+
+priv fn modified_key(code: u32, modifier: u32) -> str { "\x1b[27;$modifier;$code~" }
+
+priv fn native_key(vk: u16, state: u32) -> str {
+    let shift = state & 0x10 != 0
+    let alt = state & 0x03 != 0
+    let ctrl = state & 0x0c != 0
+    let m = 1u32 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
+    let cursor = match vk {
+        0x23 => "F", 0x24 => "H", 0x25 => "D", 0x26 => "A", 0x27 => "C", 0x28 => "B", _ => "",
+    }
+    if !cursor.is_empty() { return csi_key(cursor, m) }
+    if vk >= 0x70 && vk <= 0x73 {
+        let last = ["P", "Q", "R", "S"][(vk - 0x70).to_u64()]
+        return if m == 1 { "\x1bO$last" } else { csi_key(last, m) }
+    }
+    let code = match vk {
+        0x21 => 5u32, 0x22 => 6u32, 0x2d => 2u32, 0x2e => 3u32,
+        0x74 => 15u32, 0x75 => 17u32, 0x76 => 18u32, 0x77 => 19u32,
+        0x78 => 20u32, 0x79 => 21u32, 0x7a => 23u32, 0x7b => 24u32,
+        _ => 0u32,
+    }
+    if code != 0 { return if m == 1 { "\x1b[$code~" } else { "\x1b[$code;$m~" } }
+    match vk {
+        0x08 => if m == 1 { "\x7f" } else { modified_key(127, m) },
+        0x09 => if shift { csi_key("Z", if m > 2 { m } else { 1 }) }
+            else if m == 1 { "\t" } else { modified_key(9, m) },
+        0x0d => if m == 1 { "\r" } else { modified_key(13, m) },
+        0x1b => modified_key(27, m),
+        0x20 => if m == 1 { " " } else if m == 3 { "\x1b " } else { modified_key(32, m) },
+        _ => if (alt || ctrl) && ((vk >= 0x41 && vk <= 0x5a) || (vk >= 0x30 && vk <= 0x39)) {
+            let cp = if vk >= 0x41 && !shift { (vk + 32).to_u32() } else { vk.to_u32() }
+            if m == 3 {
+                let key = "\x1b"
+                let _ = key.push_scalar(cp)
+                move key
+            } else { modified_key(cp, m) }
+        } else { "" },
+    }
+}
+
+priv fn append_key(mut c: Console, record: std.sys.WinInputRecord) {
+    let unit = (record.d2 >> 16).to_u16()
+    let vk = (record.d1 >> 16).to_u16()
+    if record.d0 == 0 && !(vk == 0x12 && unit != 0) { return }
+    let repeats = std.num.max(1u32, record.d1 & 0xffff)
+    if unit != 0 || ((vk == 0 || vk == 0xe7) && record.d2 & 0xffff == 0) {
+        for _ in 0..repeats { append_unit(mut c, unit) }
+        return
+    }
+    // Win32 can deliver a virtual key without a UTF-16 unit even in VT mode.
+    // Match Blood 0.0.26's fallback only for those records, never for translated input.
+    let key = native_key(vk, record.d3)
+    if key.is_empty() { return }
+    if c.high != 0 {
+        let _ = c.input.push_scalar(0xfffd)
+        c.high = 0
+    }
+    for _ in 0..repeats { c.input.push_str(key) }
+}
+
 priv fn sample(mut c: Console) -> bool needs { Native, std.os.Libc } fails { WaitError } {
     let queued = 0u32
     if Native.pending_input(c.saved.input, mut queued) == 0 { fail .Wait }
@@ -192,16 +256,7 @@ priv fn sample(mut c: Console) -> bool needs { Native, std.os.Libc } fails { Wai
     for i in 0..got {
         let record = records[i]
         if record.event_type == std.sys.WIN_WINDOW_BUFFER_SIZE_EVENT { resized = true }
-        if record.event_type == std.sys.WIN_KEY_EVENT {
-            let unit = (record.d2 >> 16).to_u16()
-            let vk = (record.d1 >> 16).to_u16()
-            let scan = record.d2 & 0xffff
-            // ConPTY can queue modifier records with a zero character and a scan code.
-            if (record.d0 != 0 || (vk == 0x12 && unit != 0)) && (unit != 0 || scan == 0) {
-                let repeats = std.num.max(1u32, record.d1 & 0xffff)
-                for _ in 0..repeats { append_unit(mut c, unit) }
-            }
-        }
+        if record.event_type == std.sys.WIN_KEY_EVENT { append_key(mut c, record) }
     }
     if !resized { return false }
     // A window-buffer event can repeat without changing the visible viewport.
