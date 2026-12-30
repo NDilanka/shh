@@ -35,6 +35,17 @@ priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
     255
 }
 
+priv fn sign_in_deadline(start: u64) -> u64 {
+    std.u64.saturating_add(start, 15_000_000_000)
+}
+
+priv fn sign_in_expired(cmd: Command, job: str) -> u8
+    needs { std.sys.Stdio, std.os.Libc, WindowsResult, std.sys.Process, forward.Posix } {
+    let _ = report(cmd, job, .None)
+    if cmd.action is .Status(_) { return error("sign-in timed out. No status query sent. Try the query again.") }
+    error("sign-in timed out. Nothing started. Try again.")
+}
+
 // Only an inherited, writable local descriptor may receive a result. Never
 // acquire a network socket first: it might reuse a closed descriptor number.
 priv fn reserve(fd: i32) -> bool needs { std.os.Libc, WindowsResult } {
@@ -91,9 +102,11 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     }
     defer bytes.zeroize()
     let text = bytes.to_str() ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
+    let deadline = sign_in_deadline(std.sys.Clock.now())
     let login = handshake.prepare(root, name, text.trim()) ?? return error("cannot reserve $name. Nothing sent. Check the invitation, name and private storage.")
-    let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+    let connected: Option<quic.Client> = try { handshake.dial_until(login, local, .Some(deadline)) catch {
         handshake.Error.Busy => return error("host identity store busy. Pairing did not start. The invitation is still usable if unexpired, with a different name. $name remains reserved."),
+        handshake.Error.TimedOut | quic.Error.Timeout => return error("sign-in timed out. Pairing not confirmed. The name is reserved. Check shhd devices before trying a new invitation."),
         _ => ?,
     } }
     let .Some(session) = move connected else {
@@ -108,6 +121,7 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
     handshake.ClientStore, handshake.OpenSSL, quic.Native, forward.Posix, std.tasks.Tasks,
     term.Sys, term.Tty, files.Native, terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winstore.Native } {
+    let deadline = sign_in_deadline(std.sys.Clock.now())
     if std.os.target() is .Windows && !args.is_empty() && args[0] == "cp" {
         return error("copy and copy comparison are not available on Windows. Nothing sent.")
     }
@@ -140,15 +154,19 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
             std.enc.hex_str(std.sys.Random.bytes(16) ?? return error("cannot create a request ID. Nothing ran. Check the system random source."))
         } else { id.clone() }
     }
-    let login = handshake.lookup(root, name) ?? {
+    if std.sys.Clock.now() >= deadline { return sign_in_expired(cmd, job) }
+    let saved: Option<handshake.Login> = try handshake.lookup(root, name)
+    if std.sys.Clock.now() >= deadline { return sign_in_expired(cmd, job) }
+    let .Some(login) = move saved else {
         if cmd.action is .CheckCopy(_) { return show_check(.Unreachable) }
         let _ = report(cmd, job, .None)
         return error("$name is not paired or its record is unreadable. Nothing sent. Check the name or use shh pair $name.")
     }
     if !(std.os.target() is .Windows) {
         if cmd.action is .CheckCopy(plan) {
-            let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+            let connected: Option<quic.Client> = try { handshake.dial_until(login, local, .Some(deadline)) catch {
                 handshake.Error.Busy => return error("host identity store busy. Nothing started. Try again."),
+                handshake.Error.TimedOut | quic.Error.Timeout => return sign_in_expired(cmd, job),
                 _ => ?,
             } }
             let .Some(session) = move connected else { return show_check(.Unreachable) }
@@ -156,9 +174,10 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
             return show_check(check_copy(mut session, plan) ?? .Unreachable)
         }
     }
-    if job.is_empty() { return feature(cmd, login, local) }
-    let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+    if job.is_empty() { return feature(cmd, login, local, deadline) }
+    let connected: Option<quic.Client> = try { handshake.dial_until(login, local, .Some(deadline)) catch {
         handshake.Error.Busy => return report(cmd, job, .Some(.Busy)),
+        handshake.Error.TimedOut | quic.Error.Timeout => return sign_in_expired(cmd, job),
         _ => ?,
     } }
     let .Some(session) = move connected else {

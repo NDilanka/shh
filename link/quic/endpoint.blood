@@ -197,8 +197,18 @@ pub fn Client.connect(
     remote: std.sys.SocketAddr,
     config: ClientConfig,
 ) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    Client.connect_until(remote, config, .None)?
+}
+
+/// An absolute monotonic deadline limits the existing TLS handshake timeout.
+pub fn Client.connect_until(
+    remote: std.sys.SocketAddr,
+    config: ClientConfig,
+    deadline_ns: Option<u64>,
+) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if deadline_ns.is_some() { before_deadline(deadline_ns, std.sys.Clock.now())? }
     let sock = std.sys.bind_udp(config.local) catch { e => fail io_err(e) }
-    Client.connect_bound(move sock, remote, config)?
+    Client.connect_bound_until(move sock, remote, config, deadline_ns)?
 }
 
 /// Keep an ephemeral source port reserved while a relay sets up its return route.
@@ -207,11 +217,21 @@ pub fn Client.connect_bound(
     remote: std.sys.SocketAddr,
     config: ClientConfig,
 ) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    Client.connect_bound_until(move sock, remote, config, .None)?
+}
+
+priv fn Client.connect_bound_until(
+    move sock: std.os.Fd,
+    remote: std.sys.SocketAddr,
+    config: ClientConfig,
+    deadline_ns: Option<u64>,
+) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let now = std.sys.Clock.now()
     let client = Client.open_unconnected(move sock, remote, config, now)?
     errdefer client.destroy()
 
     let deadline = handshake_deadline_ns(now, config.transport.handshake_timeout_ms)
+    if deadline_ns.is_some() { before_deadline(deadline_ns, std.sys.Clock.now())? }
     client.flush()?
     while !client.conn.is_handshake_completed() {
         let wait_ms = match deadline {
@@ -223,8 +243,9 @@ pub fn Client.connect_bound(
             }
             .None => 50u64
         }
-        client.drive_once(wait_ms)?
+        client.drive_before(wait_ms, deadline_ns)?
     }
+    if deadline_ns.is_some() { before_deadline(deadline_ns, std.sys.Clock.now())? }
     validate_client_alpn(config.alpn, client.conn.negotiated_alpn())?
     client
 }
@@ -327,9 +348,32 @@ pub fn Client.stream_read_to_end(
     max_bytes: u64,
     timeout_ms: u64,
 ) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
-    let start_len = out.len()
     let deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    c.read_to_end(mut out, id, max_bytes, deadline, .None)?
+}
+
+/// Like `stream_read_to_end`, but requires the read to finish before the absolute deadline.
+pub fn Client.stream_read_to_end_until(
+    mut c: Client,
+    id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    c.read_to_end(mut out, id, max_bytes, deadline_ns, .Some(deadline_ns))?
+}
+
+priv fn Client.read_to_end(
+    mut c: Client,
+    mut out: std.bytes.Bytes,
+    id: StreamId,
+    max_bytes: u64,
+    deadline: u64,
+    cutoff: Option<u64>,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let start_len = out.len()
     loop {
+        if cutoff.is_some() { before_deadline(cutoff, std.sys.Clock.now())? }
         let remaining = max_bytes - (out.len() - start_len)
         let r = c.conn.stream_read(id, mut out, remaining)?
         if r.fin || (out.len() - start_len) >= max_bytes {
@@ -338,7 +382,7 @@ pub fn Client.stream_read_to_end(
         let .Some(wait_ms) = deadline_wait_ms(std.sys.Clock.now(), deadline, 20u64) else {
             fail .Timeout
         }
-        c.drive_once(wait_ms)?
+        c.drive_before(wait_ms, cutoff)?
     }
 }
 
@@ -524,13 +568,27 @@ priv fn Client.follow_address(mut c: Client) needs { Native, std.sys.Net, std.sy
     }
 }
 
+priv fn before_deadline(deadline_ns: Option<u64>, now: u64) fails { Error } {
+    if deadline_ns is .Some(limit) && now >= limit { fail .Timeout }
+}
+
 pub fn Client.drive_once(
     mut c: Client,
     timeout_ms: u64,
 ) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    c.drive_before(timeout_ms, .None)?
+}
+
+priv fn Client.drive_before(
+    mut c: Client,
+    timeout_ms: u64,
+    cutoff: Option<u64>,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if cutoff.is_some() { before_deadline(cutoff, std.sys.Clock.now())? }
     c.follow_address()?
     c.flush()?
     let now = std.sys.Clock.now()
+    before_deadline(cutoff, now)?
     if c.drain_rx_now(now)? == 0 {
         let wait_ns = ms_to_ns_sat(timeout_ms)
         if c.conn.next_expiry_ns() is .Some(exp) {
@@ -544,14 +602,21 @@ pub fn Client.drive_once(
                 wait_ns = until_exp
             }
         }
+        if cutoff is .Some(limit) {
+            let before_wait = std.sys.Clock.now()
+            before_deadline(cutoff, before_wait)?
+            wait_ns = std.num.min(wait_ns, limit - before_wait)
+        }
         if wait_ns > 0 {
             let _ = std.sys.Poll.wait(mut c.poller, mut c.poll_events, .Some(wait_ns)) catch { e => fail io_err(e) }
         }
         let rx_now = std.sys.Clock.now()
+        before_deadline(cutoff, rx_now)?
         let _ = c.drain_rx_now(rx_now)?
     }
 
     let after = std.sys.Clock.now()
+    before_deadline(cutoff, after)?
     if c.conn.next_expiry_ns() is .Some(exp) && exp <= after {
         c.conn.handle_expiry(after)?
     }

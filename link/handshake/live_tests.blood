@@ -83,9 +83,9 @@ test "live enrollment, fresh sign-in and selective device removal" {
                 let pair = dial(login, local)?
                 pair.close(0, "enrolled")
             }
-            let a = dial(lookup(client, "one")?, local)?
+            let a = dial_named(client, "one", local, .Some(0))?
             defer a.close(0, "done")
-            let b = dial(lookup(client, "two")?, local)?
+            let b = dial_named(client, "two", local, .Some(std.sys.Clock.now() + 2_000_000_000))?
             defer b.close(0, "done")
             check_live(mut a)?
             check_live(mut b)?
