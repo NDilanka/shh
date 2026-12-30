@@ -1,9 +1,17 @@
 namespace remote.windows
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
+    let args = std.os.args()
+    let cwd: Option<str> = if !args.is_empty() && args[0] == "cp" {
+        provide { std.sys.FsSys } { try std.sys.cwd() }
+    } else { .None }
+    let paths = winfileclient.start(move cwd)
+    let status = provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
         forward.Posix, handshake.OpenSSL, quic.Native, std.tasks.PoolTasks, remote.WindowsResult,
-        winstore.Native, winstore.WindowsStore, winstream.WinSock, winstream.Local, term.Sys, term.Tty, files.Native } {
-        remote.client(std.os.args())
+        winstore.Native, winstore.WindowsStore, winstream.WinSock, winstream.Local, term.Sys, term.Tty, files.Native,
+        winfiles.Native, winfileclient.Local(paths), winfileclient.NativeCopy } {
+        remote.client(move args)
     }
+    provide { winfiles.Native } { winfileclient.close(move paths) }
+    status
 }

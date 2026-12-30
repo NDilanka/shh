@@ -2,7 +2,7 @@
 
 **Experimental, not reviewed for security. Do not use on real machines.** These are developer checks on Windows x64, not a downloadable `shh.exe`.
 
-The [paired client workflow](../.github/workflows/windows-paired.yml) builds `remote.windows.main` as a native Windows executable. It supports pairing, command and status requests, and terminal create, list and attach. It keeps records in protected Local AppData, not `HOME`, and needs a real local console for interactive terminals. Copy, copy comparison and forwarding stop locally with no request sent. There is no Windows daemon in this preview.
+The [paired client workflow](../.github/workflows/windows-paired.yml) builds `remote.windows.main` as a native Windows executable. It supports pairing, command and status requests, terminal create, list and attach, and `shh cp FROM TO` with exactly one `NAME:relative-path` operand. Windows copy supports one regular file on local, case-insensitive NTFS. It refuses folder transfers, links and names Windows cannot store. A local drive path must be absolute if it includes a drive letter. Windows copy comparison and forwarding stop locally with no request sent. The client keeps records in protected Local AppData, not `HOME`, and needs a real local console for interactive terminals. There is no Windows daemon in this preview.
 
 The paired test partner binds only to loopback. It signs in the client and checks binary command I/O and terminal protocol frames, but does not execute programs or run a shell. The console checks cover synthetic input, a resize and restoration. Neither check proves a Windows-to-Linux session, a physical Windows Terminal session or recovery after sleep.
 

@@ -9,6 +9,7 @@ priv enum Action {
     Exec { argv: Vec<str>, shell: bool, id: str, fd: i32 }
     Status(str)
     Copy { source: str, destination: str }
+    WindowsCopy(files.Plan)
     CheckCopy(files.Plan)
     Forward(str)
 }
@@ -41,11 +42,6 @@ priv fn hex_id(id: str, digits: u64) -> bool {
 
 priv fn copy_host(path: str) -> Option<str> {
     let i = path.find(":") ?? return .None
-    if std.os.target() is .Windows && i == 1 && path.len() > 2 {
-        let drive = path.byte(0)
-        if ((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z'))
-            && (path.byte(2) == '\\' || path.byte(2) == '/') { return .None }
-    }
     if path[..i].contains("/") { return .None }
     .Some(path[..i].clone())
 }
@@ -76,6 +72,11 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
         return .Some(Command { host: plan.alias.clone(), action: .CheckCopy(move plan) })
     }
     if at == 0 && args.len() == 3 && args[0] == "cp" && args[1] != "--check" {
+        if std.os.target() is .Windows {
+            let plan = files.parse_windows(args[1], args[2]) ?? return .None
+            if !alias(plan.alias) { return .None }
+            return .Some(Command { host: plan.alias.clone(), action: .WindowsCopy(move plan) })
+        }
         if args[1].is_empty() || args[2].is_empty() { return .None }
         let host = match (copy_host(args[1]), copy_host(args[2])) {
             (.Some(h), .None) | (.None, .Some(h)) => h.clone(),

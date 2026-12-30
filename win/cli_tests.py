@@ -21,10 +21,14 @@ def invoke(*args, expected=255):
 with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     help_text = invoke("--help", expected=0).stdout
     assert b"shh pair NAME" in help_text and b"shh attach NAME ID" in help_text
-    assert b"Windows preview" in help_text and b"shh cp FROM" not in help_text
+    assert b"Windows preview" in help_text and b"shh cp FROM" in help_text
     assert b"not paired" in invoke("lab").stderr
-    for args in [("cp", r"C:\fixture.bin", "lab:file"), ("cp", "lab:file", "D:/folder/file"),
-                 ("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab")]:
+    for path in (r"C:\fixture.bin", "D:/folder/file", "file"):
+        assert b"lab is not paired" in invoke("cp", path, "lab:file").stderr
+        assert b"lab is not paired" in invoke("cp", "lab:file", path).stderr
+    for path in ("C:relative", "X:", r"\\server\share", "also:remote"):
+        assert b"Nothing sent." in invoke("cp", path, "lab:file").stderr
+    for args in [("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab")]:
         disabled = invoke(*args)
         assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr

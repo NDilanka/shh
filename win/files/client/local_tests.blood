@@ -1,0 +1,56 @@
+namespace winfileclient
+
+@target(os: "windows")
+test "Windows wrapper refusal releases its source and stage guards" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.FsSys, winfiles.Native } {
+        let root = std.r#test.TempDir.with_prefix("shh-copy-guards")?
+        defer root.close_quiet()
+        let cwd = std.sys.cwd()?
+        let source_name = root.join("source.bin")?
+        let target_name = root.join("target.bin")?
+        let fd = std.os.open_bytes(source_name, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        let written = fd.pwrite(b"abc", 0) ?? 0
+        std.os.close_quiet(move fd)
+        assert written == 3
+        let source_path = winfiles.resolve(source_name, .Send, cwd)?
+        defer winfiles.close_path(move source_path)
+        let target_path = winfiles.resolve(target_name, .Receive, cwd)?
+        defer winfiles.close_path(move target_path)
+        let slots = Guards { path: .None, source: .None, stage: .None }
+        defer close_guards(move slots)
+        let source = winfiles.open_source(source_path)?
+        source.metadata.size = 2
+        let source_refused = try {
+            let accepted = keep_source(mut slots, move source)?
+            let (file, _) = accepted.into_parts()
+            std.os.close_quiet(move file)
+            false
+        } catch {
+            files.Error.Changed => true,
+            _ => ?,
+        }
+        assert source_refused && slots.source.is_none()
+        let writer = std.os.open_bytes(source_name, std.os.O_RDWR, 0)?
+        std.os.close_quiet(move writer)
+
+        let binding = [21u8; 32]
+        let version = [42u8; 32]
+        let stage = winfiles.acquire(target_path, b"target.bin", 3, version, binding)?
+        stage.prefix = 1
+        let stage_refused = try {
+            let accepted = keep_stage(mut slots, move stage)?
+            let (file, _) = accepted.into_parts()
+            std.os.close_quiet(move file)
+            false
+        } catch {
+            files.Error.Changed => true,
+            _ => ?,
+        }
+        assert stage_refused && slots.stage.is_none()
+        let next = winfiles.acquire(target_path, b"target.bin", 3, version, binding)?
+        let prefix = next.prefix
+        winfiles.close_stage(move next)
+        assert prefix == 0
+        std.sys.Fs.rename(root.join(".shh-partials")?, root.join("moved-partials")?)?
+    }
+}

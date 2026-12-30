@@ -38,7 +38,7 @@ priv fn unchanged(expected: Option<Stamp>, actual: Option<Stamp>) -> bool {
     }
 }
 
-priv fn recheck(path: LocalPath, stage: LocalStage) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+priv fn recheck(path: LocalPath, file: std.os.Fd, stage: StageGuard) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
     if path.identity != stage.parent || file_id(parent_handle(path))? != stage.parent { fail .Changed }
     if !path.leaf.is_empty() && path.leaf != stage.leaf { fail .Changed }
     let dir = checked_dir(parent_handle(path), path.parent)?
@@ -49,17 +49,17 @@ priv fn recheck(path: LocalPath, stage: LocalStage) needs { Native, std.os.Libc 
     if Native.owner(stage.folder) == 0 { fail .Unsafe }
     let partial = checked_dir(stage.folder, partials)?
     defer partial.close_quiet()
-    inspect(stage.file, child_path(partials, stage.leaf), true)?
-    let held = stamp(stage.file)?
+    inspect(file, child_path(partials, stage.leaf), true)?
+    let held = stamp(file)?
     if held.id != stage.id || std.sys.stat_nlink(held.info) != 1
         || !same_stat(held.info, partial.fstatat_bytes(stage.leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
 }
 
-priv fn in_use(stage: LocalStage) -> Error {
+priv fn in_use(stage: StageGuard) -> Error {
     if stage.resume.is_some() { .InUse } else { .InUseNoResume }
 }
 
-priv fn denied_rename(rc: u32, stage: LocalStage) -> Option<Error> {
+priv fn denied_rename(rc: u32, stage: StageGuard) -> Option<Error> {
     match rc {
         0xc0000043 | 0xc0000243 => .Some(in_use(stage)),
         0xc0000035 => .Some(.Changed),
@@ -72,15 +72,20 @@ priv fn denied_rename(rc: u32, stage: LocalStage) -> Option<Error> {
 /// All handles and the writer lock remain owned by the caller.
 pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     -> Publication needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    publish_open_stage(path, stage.file, stage.guard, metadata)?
+}
+
+pub fn publish_open_stage(path: LocalPath, file: std.os.Fd, stage: StageGuard, metadata: LocalMetadata)
+    -> Publication needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
     validate_metadata(metadata)?
     if metadata.size != stage.size { fail .Changed }
-    recheck(path, stage)?
-    if std.sys.stat_size(stage.file.fstat()?).to_u64() != stage.size { fail .Changed }
+    recheck(path, file, stage)?
+    if std.sys.stat_size(file.fstat()?).to_u64() != stage.size { fail .Changed }
     if stage.resume is .Some(proof) {
-        if !ea(stage.file, TOKEN, proof.token, false)? || !ea(stage.file, BINDING, proof.binding, false)? { fail .Changed }
+        if !ea(file, TOKEN, proof.token, false)? || !ea(file, BINDING, proof.binding, false)? { fail .Changed }
     }
     // Acquire the source DELETE access before removing resume evidence.
-    let handle = std.os.with_win32_handle(stage.file.borrow()) { h =>
+    let handle = std.os.with_win32_handle(file.borrow()) { h =>
         let next = Native.reopen(h, 0x110080, SHARE_ALL, OPEN_REPARSE)
         if next == INVALID {
             if Native.error() == 32 { fail in_use(stage) }
@@ -90,12 +95,12 @@ pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     } ?? fail Error.Unsafe
     defer { let _ = Native.close(handle) }
     if file_id(handle)? != stage.id { fail .Changed }
-    set_times(stage.file, metadata.times)?
+    set_times(file, metadata.times)?
     if stage.resume.is_some() {
-        let _ = ea(stage.file, TOKEN, [], true)?
-        let _ = ea(stage.file, BINDING, [], true)?
+        let _ = ea(file, TOKEN, [], true)?
+        let _ = ea(file, BINDING, [], true)?
     }
-    std.os.sync(stage.file)?
+    std.os.sync(file)?
 
     let name = std.utf16.utf8_to_utf16(stage.leaf)
     let frame = Rename { flags: if stage.old.is_some() { 3 } else { 0 },
@@ -107,7 +112,7 @@ pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
     if rc == 0 { return .Installed }
     if denied_rename(rc, stage) is .Some(cause) {
         // Only a definite rejection permits restoring the marker.
-        if stage.resume is .Some(proof) { mark(stage.file, proof.token, proof.binding)? }
+        if stage.resume is .Some(proof) { mark(file, proof.token, proof.binding)? }
         fail cause
     }
     .Unknown

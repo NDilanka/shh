@@ -68,6 +68,11 @@ pub linear struct LocalSource {
     pub leaf: str
     pub metadata: LocalMetadata
     pub version: [u8; 32]
+    priv guard: SourceGuard
+}
+
+pub linear struct SourceGuard {
+    priv leaf: str
     priv exclude: u64
     priv before: Stamp
     priv parent: [u64; 3]
@@ -100,22 +105,37 @@ pub fn open_source(path: LocalPath) -> LocalSource needs { Native, std.os.Libc }
         times: std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) } }
     validate_metadata(metadata)?
     LocalSource { file: move file, leaf: path.leaf.clone(), metadata, version,
-        exclude: excluded, before: move observed, parent: path.identity }
+        guard: SourceGuard { leaf: path.leaf.clone(), exclude: excluded, before: move observed, parent: path.identity } }
 }
 
 pub fn verify_source(path: LocalPath, source: LocalSource) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
-    if path.identity != source.parent || source.leaf != path.leaf { fail .Changed }
+    verify_open_source(path, source.file, source.guard)?
+}
+
+pub fn verify_open_source(path: LocalPath, file: std.os.Fd, guard: SourceGuard)
+    needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    if path.identity != guard.parent || guard.leaf != path.leaf { fail .Changed }
     let dir = checked_dir(parent_handle(path), path.parent)?
     defer dir.close_quiet()
     let named = snapshot(dir, path.parent, path.leaf, stat_child(dir, path.leaf)?) catch { _ => fail Error.Changed }
     let .Some(current) = named else { fail .Changed }
-    let after = stamp(source.file)?
-    if current.id != source.before.id || after.id != source.before.id
-        || !same_stat(current.info, source.before.info) || !same_stat(after.info, source.before.info) { fail .Changed }
+    let after = stamp(file)?
+    if current.id != guard.before.id || after.id != guard.before.id
+        || !same_stat(current.info, guard.before.info) || !same_stat(after.info, guard.before.info) { fail .Changed }
 }
 
 pub fn close_source(move source: LocalSource) needs { Native, std.os.Libc } {
-    let LocalSource { file, exclude, .. } = move source
+    let LocalSource { file, guard, .. } = move source
     std.os.close_quiet(move file)
+    close_source_guard(move guard)
+}
+
+pub fn close_source_guard(move guard: SourceGuard) needs { Native } {
+    let SourceGuard { exclude, .. } = move guard
     let _ = Native.close(exclude)
+}
+
+pub fn LocalSource.into_parts(move source: LocalSource) -> (std.os.Fd, str, LocalMetadata, [u8; 32], SourceGuard) {
+    let LocalSource { file, leaf, metadata, version, guard } = move source
+    (move file, move leaf, metadata, version, move guard)
 }
