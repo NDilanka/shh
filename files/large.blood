@@ -15,22 +15,48 @@ priv fn send_file(mut s: link.Stream, dir: std.os.DirFd, e: Entry, st: std.sys.C
 {
     let file = open_regular(dir, e.name, st)?
     defer std.os.close_quiet(move file)
+    provide { OpenSslBlocks } {
+        send_regular_header(mut s, e, version(st)?, source)?
+        send_blocks(mut s, file, e.size)?
+    }
+    expect(mut s, DONE)?
+    if !same(st, file.fstat()?) { fail .Changed }
+    verify(dir, e.name, st)?
+    s.send([COMMIT])?
+}
+
+priv service BlockHash {
+    fn sum(data: [u8]) -> std.bytes.Bytes fails { Error }
+}
+
+priv layer OpenSslBlocks: BlockHash needs { Native } {
+    fn sum(data: [u8]) -> std.bytes.Bytes fails { Error } { digest(data)? }
+}
+
+priv fn send_regular_header(mut s: link.Stream, e: Entry, token: [u8], source: [u8])
+    needs { std.sys.Net, std.os.Libc, BlockHash } fails { Error, std.sys.IoError }
+{
     let head = std.bytes.Bytes.new()
     head.push_byte(REGULAR)
     encode(mut head, e)
-    head.push_bytes(version(st)?)
-    if source.len() > 0 { head.push_bytes(digest(source)?) }
+    head.push_bytes(token)
+    if source.len() > 0 { head.push_bytes(BlockHash.sum(source)?) }
     s.send(head)?
     if source.len() > 0 { await_ready(mut s)? }
+}
+
+priv fn send_blocks(mut s: link.Stream, file: std.os.Fd, size: u64)
+    needs { std.sys.Net, std.os.Libc, BlockHash, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+{
     let at: u64 = 0
-    while at < e.size {
+    while at < size {
         Grant.check()?
         let hashes = std.bytes.Bytes.new()
         let chunks: Vec<std.bytes.Bytes> = []
-        while chunks.len() < WINDOW && at < e.size {
-            let data = read_block(file, at, std.num.min(BLOCK, e.size - at))?
+        while chunks.len() < WINDOW && at < size {
+            let data = read_block(file, at, std.num.min(BLOCK, size - at))?
             at += data.len()
-            hashes.push_bytes(digest(data)?)
+            hashes.push_bytes(BlockHash.sum(data)?)
             chunks.push(move data)
         }
         s.send(hashes)?
@@ -40,23 +66,25 @@ priv fn send_file(mut s: link.Stream, dir: std.os.DirFd, e: Entry, st: std.sys.C
             if need.byte(i) == 1 { s.send(chunks[i])? }
         }
     }
-    expect(mut s, DONE)?
-    if !same(st, file.fstat()?) { fail .Changed }
-    verify(dir, e.name, st)?
-    s.send([COMMIT])?
 }
 
 priv fn matches(file: std.os.Fd, at: u64, n: u64, hash: [u8]) -> bool
     needs { std.os.Libc, Native } fails { Error, std.os.Errno }
 {
-    std.bytes.eq(digest(read_block(file, at, n)?)?, hash)
+    provide { OpenSslBlocks } { block_matches(file, at, n, hash)? }
 }
 
-priv fn receive_windows(mut s: link.Stream, file: std.os.Fd, size: u64, partial: u64, basis: std.os.Fd, old_size: u64)
-    needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
+priv fn block_matches(file: std.os.Fd, at: u64, n: u64, hash: [u8]) -> bool
+    needs { std.os.Libc, BlockHash } fails { Error, std.os.Errno }
+{
+    std.bytes.eq(BlockHash.sum(read_block(file, at, n)?)?, hash)
+}
+
+priv fn receive_blocks(mut s: link.Stream, file: std.os.Fd, size: u64, partial: u64, basis: std.os.Fd, old_size: u64)
+    needs { std.sys.Net, std.os.Libc, BlockHash, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let zeros = buffer(BLOCK)
-    let zero_hash = digest(zeros)?
+    let zero_hash = BlockHash.sum(zeros)?
     let at: u64 = 0
     while at < size {
         Grant.check()?
@@ -67,13 +95,13 @@ priv fn receive_windows(mut s: link.Stream, file: std.os.Fd, size: u64, partial:
             let offset = at + i * BLOCK
             let n = std.num.min(BLOCK, size - offset)
             let hash = hashes.view_of()[i * 32..i * 32 + 32]
-            if offset + n <= partial && matches(file, offset, n, hash)? {
+            if offset + n <= partial && block_matches(file, offset, n, hash)? {
                 need.push_byte(0)
-            } else if (n == BLOCK && std.bytes.eq(hash, zero_hash)) || (n < BLOCK && std.bytes.eq(hash, digest(zeros.view_of()[0..n])?)) {
-                if offset < partial { store(file, offset, zeros.view_of()[0..n], hash)? }
+            } else if (n == BLOCK && std.bytes.eq(hash, zero_hash)) || (n < BLOCK && std.bytes.eq(hash, BlockHash.sum(zeros.view_of()[0..n])?)) {
+                if offset < partial { store_block(file, offset, zeros.view_of()[0..n], hash)? }
                 need.push_byte(0)
-            } else if offset + n <= old_size && matches(basis, offset, n, hash)? {
-                store(file, offset, read_block(basis, offset, n)?, hash)?
+            } else if offset + n <= old_size && block_matches(basis, offset, n, hash)? {
+                store_block(file, offset, read_block(basis, offset, n)?, hash)?
                 need.push_byte(0)
             } else {
                 need.push_byte(1)
@@ -84,7 +112,7 @@ priv fn receive_windows(mut s: link.Stream, file: std.os.Fd, size: u64, partial:
             let n = std.num.min(BLOCK, size - at)
             if need.byte(i) == 1 {
                 let data = take(mut s, n)?
-                store(file, at, data, hashes.view_of()[i * 32..i * 32 + 32])?
+                store_block(file, at, data, hashes.view_of()[i * 32..i * 32 + 32])?
             }
             at += n
         }
@@ -118,13 +146,19 @@ priv fn receive_data(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry
 {
     let partial = std.sys.stat_size(file.fstat()?).to_u64()
     if partial > e.size { fail .Mismatch }
-    if old is .Some(before) {
-        let basis = open_regular(dir, name, before)?
-        defer std.os.close_quiet(move basis)
-        receive_windows(mut s, file, e.size, partial, basis, std.sys.stat_size(before).to_u64())?
-    } else {
-        receive_windows(mut s, file, e.size, partial, file, 0)?
+    provide { OpenSslBlocks } {
+        if old is .Some(before) {
+            let basis = open_regular(dir, name, before)?
+            defer std.os.close_quiet(move basis)
+            receive_blocks(mut s, file, e.size, partial, basis, std.sys.stat_size(before).to_u64())?
+        } else {
+            receive_blocks(mut s, file, e.size, partial, file, 0)?
+        }
     }
+    receive_commit(mut s)?
+}
+
+priv fn receive_commit(mut s: link.Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
     s.send([DONE])?
     expect(mut s, COMMIT)?
 }

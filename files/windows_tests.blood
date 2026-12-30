@@ -1,0 +1,196 @@
+namespace files
+
+test "Windows operands classify drives before remote aliases without changing Linux bytes" {
+    for drive in [b"C:\\inside\\file", b"d:/inside/file"] {
+        let upload = parse_windows(drive, b"peer:dir/item")?
+        assert upload.alias == "peer" && upload.direction == UPLOAD && std.bytes.eq(upload.local, drive)
+        assert std.bytes.eq(params(upload), b"\x02\x01dir/item")
+        let download = parse_windows(b"peer:dir/item", drive)?
+        assert download.direction == DOWNLOAD && std.bytes.eq(download.local, drive)
+    }
+    assert std.bytes.eq(params(parse_windows(b"here", b"peer:")?), b"\x02\x01.")
+    for bad in [bytes(b"C:"), bytes(b"C:relative"), bytes(b"\\\\server\\share"), bytes(b"//server/share"),
+                 bytes(b"\\\\.\\pipe\\p"), bytes(b"\\\\?\\C:\\p"), bytes(b"\\rooted"), bytes(b"relative\\file:stream"),
+                 bytes(b"C:\\file:stream"), bytes(b"other:path"), bytes(b"")] {
+        assert (try parse_windows(bad, b"peer:dir")).is_err()
+        assert (try parse_windows(b"peer:dir", bad)).is_err()
+    }
+    assert (try parse_windows(b"here", b"peer:../away")).is_err()
+    let unchanged = parse([46, 47, 255, 58, 92], b"C:remote")?
+    assert unchanged.alias == "C" && std.bytes.eq(unchanged.local, [46, 47, 255, 58, 92])
+}
+
+test "Windows download binding distinguishes the pinned host and exact remote operand" {
+    let actual = download_binding(b"host-A", b"dir/item")?
+    assert std.enc.hex_str(actual) == "a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391"
+    assert !std.bytes.eq(actual, download_binding(b"host-B", b"dir/item")?)
+    assert !std.bytes.eq(actual, download_binding(b"host-A", b"dir//item")?)
+    assert download_binding(b"", b"dir/item")?.len() == 0
+    let first = parse_windows(b"first:dir/item", b"one")?
+    let second = parse_windows(b"second:dir/item", b"one")?
+    assert std.bytes.eq(actual, download_binding(b"host-A", first.remote)?)
+    assert std.bytes.eq(actual, download_binding(b"host-A", second.remote)?)
+}
+
+priv layer ProbeLocal(name: str, mode: u64, progress: std.sync.Atomic<u64>): LocalFile needs { std.os.Libc } {
+    fn resolve(local: [u8], direction: LocalDirection) -> LocalPath fails { Error } {
+        if mode >= 8 { assert std.bytes.eq(local, b"C:\\source") && direction is .Send }
+        else { assert std.bytes.eq(local, b"C:\\destination") && direction is .Receive }
+        LocalPath { cookie: 1 }
+    }
+    fn open_source(path: LocalPath) -> LocalSource fails { Error } {
+        assert mode >= 8 && path.cookie == 1
+        let file = std.os.open_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => fail Error.Unsafe }
+        let t = std.os.Timespec { sec: 0, nsec: 0 }
+        let meta = LocalMetadata { size: 3, mode: 0o600, times: std.os.FileTimes { access: t, modified: t } }
+        progress.store(2, .Release)
+        LocalSource { file: move file, leaf: bytes(b"item"), metadata: meta, version: [13u8; 32], cookie: 2 }
+    }
+    fn verify_source(path: LocalPath, source: LocalSource) fails { Error } {
+        assert path.cookie == 1 && source.cookie == 2 && progress.load(.Acquire) == 2
+        progress.store(3, .Release)
+        if mode == 9 { fail .Changed }
+    }
+    fn validate_metadata(metadata: LocalMetadata) fails { Error } {
+        assert progress.load(.Acquire) == 0 && metadata.size == 3
+        if metadata.mode != 0o600 { fail .Denied }
+        progress.store(1, .Release)
+    }
+    fn acquire(path: LocalPath, leaf: [u8], size: u64, version: [u8], binding: [u8]) -> LocalStage fails { Error } {
+        assert path.cookie == 1 && progress.load(.Acquire) == 1
+        assert std.bytes.eq(leaf, b"item") && size == 3 && std.bytes.eq(version, b"01234567890123456789012345678901")
+        if mode == 0 { assert binding.len() == 0 }
+        else { assert std.enc.hex_str(binding) == "a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391" }
+        if mode == 6 { fail Error.LocalPartial { path: "C:\\.shh-partials\\destination" } }
+        let file = std.os.open_bytes(name, std.os.O_RDWR | std.os.O_CLOEXEC, 0) catch { _ => fail Error.Unsafe }
+        progress.store(2, .Release)
+        LocalStage { file: move file, cookie: 2, size, prefix: if mode is 1 | 2 { 3 } else { 0 } }
+    }
+    fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata) -> Publication fails { Error } {
+        assert path.cookie == 1 && stage.cookie == 2 && metadata.size == 3
+        assert progress.load(.Acquire) == 2
+        let data = read_block(stage.file, 0, 3) catch { _ => fail Error.Mismatch }
+        assert std.bytes.eq(data, b"abc")
+        progress.store(3, .Release)
+        if mode == 4 { .Unknown } else { .Installed }
+    }
+    fn close_path(move path: LocalPath) {
+        let LocalPath { cookie } = move path
+        assert cookie == 1 && progress.load(.Acquire) != 2 && progress.load(.Acquire) != 3
+    }
+    fn close_source(move source: LocalSource) {
+        let LocalSource { file, .. } = move source
+        std.os.close_quiet(move file)
+        assert progress.load(.Acquire) == 3
+        progress.store(5, .Release)
+    }
+    fn close_stage(move stage: LocalStage) {
+        assert stage.cookie == 2
+        let LocalStage { file, .. } = move stage
+        std.os.close_quiet(move file)
+        progress.store(progress.load(.Acquire) + 2, .Release)
+    }
+}
+
+priv fn local_copy_worker(queue: std.sync.Channel<link.Stream>, name: str, mode: u64, progress: std.sync.Atomic<u64>)
+    -> u64 needs { std.sys.Net, std.os.Libc } fails { Error }
+{
+    let s = queue.recv() catch { _ => fail Error.Disconnected }
+    defer s.close()
+    provide { ProbeLocal(name, mode, progress) } {
+        let p = if mode >= 8 { parse_windows(b"C:\\source", b"alias:dir/item")? }
+            else { parse_windows(b"alias:dir/item", b"C:\\destination")? }
+        let pin: std.bytes.Bytes = if mode == 0 { buffer(0) } else { bytes(b"host-A") }
+        let result = run_local_file(p, pin, mut s) catch {
+            std.os.Errno { .. } => fail Error.Unsafe,
+            Error.Invalid => return 3,
+            Error.Changed => return 9,
+            Error.Denied => return 5,
+            Error.LocalPartial { path } => {
+                assert message(.LocalPartial { path: path.clone() }) == "This unfinished file belongs to a different copy: 'C:\\.shh-partials\\destination'. This attempt changed nothing."
+                return 6
+            },
+            Error.Mismatch => return 7,
+            _ => ?,
+        }
+        if result is .Done { status: 0 } { 0 } else { 4 }
+    }
+}
+
+priv fn offer_download(mut s: link.Stream, mode: u64, progress: std.sync.Atomic<u64>)
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
+{
+    let head = std.bytes.Bytes.new()
+    head.push_bytes([1, 4, 0, 3, 0, 0, 0, 0, 0, 0, 0])
+    head.push_u32_le(if mode == 5 { 0o644 } else { 0o600 })
+    head.resize(39, 0)
+    head.push_bytes(b"item01234567890123456789012345678901")
+    if mode is 5 | 6 { s.send(head)?; return }
+    let _ = head.push_hex_decoded("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") ?? 0
+    s.send(head)?
+    assert byte(mut s)? == if mode == 1 { 0 } else { 1 }
+    if mode == 7 { s.send(b"xyz")?; return }
+    if mode != 1 { s.send(b"abc")? }
+    assert byte(mut s)? == 6
+    assert progress.load(.Acquire) == 2
+    if mode == 3 { s.send([5, 0])? } else { s.send([5])? }
+    s.finish()?
+    if mode < 3 {
+        assert byte(mut s)? == 6
+        expect_end(mut s)?
+    }
+}
+
+priv fn accept_upload(mut s: link.Stream, mode: u64, progress: std.sync.Atomic<u64>)
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
+{
+    let head = take(mut s, 107)?
+    assert std.bytes.eq(head.view_of()[0..15], [1, 4, 0, 3, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0])
+    assert std.bytes.eq(head.view_of()[39..43], b"item")
+    assert std.bytes.eq(head.view_of()[43..75], [13u8; 32])
+    assert std.enc.hex_str(head.view_of()[75..107]) == "50a53ec7fd95c85428462f4dedadb10be9dc94f6055d8055e3b6e87825b40ada"
+    s.send([8])?
+    assert std.enc.hex_str(take(mut s, 32)?) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    s.send([1])?
+    assert std.bytes.eq(take(mut s, 3)?, b"abc")
+    assert progress.load(.Acquire) == 2
+    s.send([6])?
+    assert byte(mut s)? == if mode == 9 { 7 } else { 5 }
+    if mode != 9 {
+        expect_end(mut s)?
+        if mode == 8 { s.send([6])? } else { s.send([6, 0])? }
+        s.finish()?
+    }
+}
+
+test "Windows download edge preflights, rehashes reused data, and publishes only after commit and FIN" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live, std.tasks.PoolTasks } {
+        for mode in 0u64..11u64 {
+            let name = fixture_path()?
+            let file = std.os.open_bytes(name, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+            defer { std.os.unlink_bytes(name) ?? () }
+            if mode is 1 | 2 || mode >= 8 { assert (file.pwrite(if mode == 2 { b"xyz" } else { b"abc" }, 0) ?? 0) == 3 }
+            std.os.close_quiet(move file)
+            let progress = std.sync.Atomic.new(0u64)
+            let (s, peer) = link.pair()?
+            let queue = std.sync.Channel.new<link.Stream>(1)
+            defer queue.close_drain { move extra => extra.close() }
+            match move queue.try_send(move peer) {
+                .Ok(_) => (),
+                .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); assert false },
+            }
+            scope {
+                let worker = fork { local_copy_worker(queue, name, mode, progress) ?? 255 }
+                let sent: Option<()> = try {
+                    if mode >= 8 { accept_upload(mut s, mode, progress)? }
+                    else { offer_download(mut s, mode, progress)? }
+                }
+                s.close()
+                let result = worker.join_ok()
+                assert sent.is_some()
+                assert result == if mode < 3 || mode == 8 { 0 } else if mode == 10 { 4 } else { mode }
+                assert progress.load(.Acquire) == if mode == 5 { 0 } else if mode == 6 { 1 } else if mode is 3 | 7 { 4 } else { 5 }
+            }
+        }
+    }
+}
