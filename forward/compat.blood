@@ -9,6 +9,14 @@ pub struct Invocation {
     pub git: bool = false
     pub no_input: bool = false
     pub script: str = ""
+    priv user_option: str = "user@host"
+    priv port_option: str = "-p"
+    priv timeout_given: bool = false
+    priv compression: bool = false
+    priv auto_master: bool = false
+    priv persist: bool = false
+    priv control_path: bool = false
+    priv verbose: bool = false
 }
 
 priv fn simple_name(s: str) -> bool {
@@ -45,9 +53,18 @@ priv fn option(mut call: Invocation, text: str) fails { Error } {
             } else { account(mut call, value)? }
         }
         "connecttimeout" => {
-            let n = std.num.parse_u64(value) ?? 0
-            if n == 0 || n > 86400 || call.timeout_seconds != 0 { fail .InvalidCommand }
+            let n = std.num.parse_u64(value) ?? fail .InvalidCommand
+            if n > 86400 || call.timeout_given { fail .InvalidCommand }
             call.timeout_seconds = n
+            call.timeout_given = true
+        }
+        "controlmaster" if value == "auto" => call.auto_master = true,
+        "controlpersist" if value == "60s" => call.persist = true,
+        "controlpath" if !value.is_empty() && value != "\"\"" => {
+            for i in 0..value.len() {
+                if value.byte(i) < 32 || value.byte(i) == 127 { fail .InvalidCommand }
+            }
+            call.control_path = true
         }
         "sendenv" if value == "GIT_PROTOCOL" => call.git = true,
         "preferredauthentications" if value == "publickey"
@@ -59,8 +76,20 @@ priv fn option(mut call: Invocation, text: str) fails { Error } {
     }
 }
 
-/// Parse only explicit SSH-tool calls; native `host -- argv` never passes here.
 pub fn compatibility(args: Vec<str>) -> Invocation fails { Error } {
+    parse_tool(args) catch { _ => fail Error.InvalidCommand }
+}
+
+pub enum ToolError { Unsupported(str) }
+
+// Do not echo option values, commands or terminal control characters.
+priv fn option_name(text: str) -> str {
+    let key = text.split("=")[0].split(" ")[0]
+    if simple_name(key) { "-o $key" } else { "-o" }
+}
+
+/// Parse only explicit SSH-tool calls; native `host -- argv` never passes here.
+pub fn parse_tool(args: Vec<str>) -> Invocation fails { ToolError } {
     let call = Invocation {}
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("-") {
@@ -70,34 +99,101 @@ pub fn compatibility(args: Vec<str>) -> Invocation fails { Error } {
         if arg == "-T" { continue }
         if arg == "-G" { call.probe = true; continue }
         if arg == "-n" { call.no_input = true; continue }
-        if !arg.starts_with("-o") && !arg.starts_with("-p") && !arg.starts_with("-l") { fail .InvalidCommand }
+        if arg == "-C" { call.compression = true; continue }
+        if arg == "-v" || arg == "-vv" || arg == "-vvv" { call.verbose = true; continue }
+        let flag = if arg.len() >= 2 && arg.byte(1) >= 33 && arg.byte(1) <= 126 {
+            arg[0..2].clone()
+        } else { "-" }
+        if flag != "-o" && flag != "-p" && flag != "-l" { fail .Unsupported(flag) }
         let text = if arg.len() > 2 { arg[2..].clone() } else {
-            if i >= args.len() { fail .InvalidCommand }
+            if i >= args.len() { fail .Unsupported(flag) }
             i += 1
             args[i - 1].clone()
         }
-        if arg.starts_with("-p") { set_port(mut call, text)? }
-        else if arg.starts_with("-l") { account(mut call, text)? }
-        else { option(mut call, text)? }
+        let was_user = call.user.is_empty()
+        let was_port = call.port == 0
+        let label = if flag == "-o" { option_name(text) } else { flag.clone() }
+        if flag == "-p" { set_port(mut call, text) catch { _ => fail .Unsupported(label) } }
+        else if flag == "-l" { account(mut call, text) catch { _ => fail .Unsupported(label) } }
+        else { option(mut call, text) catch { _ => fail .Unsupported(label) } }
+        if was_user && !call.user.is_empty() { call.user_option = label.clone() }
+        if was_port && call.port != 0 { call.port_option = label.clone() }
     }
-    if i == args.len() { fail .InvalidCommand }
+    if call.persist && !call.auto_master { fail .Unsupported("-o ControlPersist") }
+    if call.control_path && !call.auto_master { fail .Unsupported("-o ControlPath") }
+    if i == args.len() { fail .Unsupported("destination") }
     let parts = args[i].split("@")
-    if parts.len() == 2 { account(mut call, parts[0])? }
-    if parts.is_empty() || parts.len() > 2 || !simple_name(parts[parts.len() - 1]) { fail .InvalidCommand }
+    if parts.len() == 2 { account(mut call, parts[0]) catch { _ => fail .Unsupported("user@host") } }
+    if parts.is_empty() || parts.len() > 2 || !simple_name(parts[parts.len() - 1]) { fail .Unsupported("destination") }
     call.host = parts[parts.len() - 1].clone()
-    if i + 1 == args.len() && !call.probe { fail .InvalidCommand }
+    if i + 1 == args.len() && !call.probe { fail .Unsupported("missing command") }
     call.script = std.text.join(args.slice(i + 1, args.len()), " ")
     call
 }
 
-/// Invoke only after matching the requested user and port to the paired alias.
-pub fn tool(mut stream: link.Stream, call: Invocation, protocol: str) -> Exit
-    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+pub fn Invocation.dial_deadline(call: Invocation, start_ns: u64) -> Option<u64> {
+    if call.timeout_seconds == 0 { return .None }
+    .Some(std.u64.saturating_add(start_ns, std.u64.saturating_mul(call.timeout_seconds, 1_000_000_000)))
+}
+
+pub fn Invocation.tool_notice(call: Invocation) -> str {
+    if !call.verbose { return "" }
+    if call.compression && call.auto_master {
+        return "shh: compression and connection sharing unavailable; opening a new uncompressed connection"
+    }
+    if call.compression { return "shh: compression unavailable; continuing without compression" }
+    if call.auto_master { return "shh: connection sharing unavailable; opening a new connection" }
+    ""
+}
+
+pub enum Tool {
+    Probe(str)
+    Run(ToolCommand)
+}
+
+pub struct ToolCommand {
+    priv params: Vec<u8>
+    priv input: i32
+}
+
+/// Pass the actual account (empty if unknown) and transport timeout, not defaults
+/// inferred from the invocation. No requested option can redirect a pairing.
+pub fn prepare_tool(call: Invocation, alias: str, user: str, port: u16, timeout_seconds: u64,
+    protocol: str) -> Tool fails { ToolError } {
+    if !simple_name(alias) || alias != call.host || port == 0
+        || (!user.is_empty() && !simple_name(user)) { fail .Unsupported("pairing") }
+    if !call.user.is_empty() && call.user != user { fail .Unsupported(call.user_option.clone()) }
+    if call.port != 0 && call.port != port { fail .Unsupported(call.port_option.clone()) }
+    if call.timeout_seconds != 0 && call.timeout_seconds != timeout_seconds {
+        fail .Unsupported("-o ConnectTimeout")
+    }
+    if call.git && !protocol.is_empty() && protocol != "version=2" {
+        fail .Unsupported("-o SendEnv=GIT_PROTOCOL")
+    }
+    if call.probe {
+        let account_line = if user.is_empty() { "" } else { "user $user\n" }
+        return .Probe("hostname $alias\n${account_line}port $port\n")
+    }
+    .Run(prepare_script(call, protocol) catch { _ => fail .Unsupported("command") })
+}
+
+priv fn prepare_script(call: Invocation, protocol: str) -> ToolCommand fails { Error } {
     if call.probe { fail .InvalidCommand }
     let params = command([call.script.clone()], true)?
     if call.git && !protocol.is_empty() {
         if protocol != "version=2" { fail .InvalidCommand }
         params[0] = 2
     }
-    execute(mut stream, params, if call.no_input { -1 } else { 0 }, 1, 2)?
+    ToolCommand { params: move params, input: if call.no_input { -1 } else { 0 } }
+}
+
+pub fn run_tool(mut stream: link.Stream, job: ToolCommand) -> Exit
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    execute(mut stream, job.params, job.input, 1, 2)?
+}
+
+/// Invoke only after matching the requested user and port to the paired alias.
+pub fn tool(mut stream: link.Stream, call: Invocation, protocol: str) -> Exit
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    run_tool(mut stream, prepare_script(call, protocol)?)?
 }

@@ -18,6 +18,38 @@ test "tool options must not redirect or change accounts silently" {
         assert (try compatibility([flag.clone(), "host", "id"])).is_err()
     }
     assert (try compatibility(["-luser", "other@fixture", "id"])).is_err()
+    assert (try prepare_tool(call, "fixture", "", 2200, 10, "")).is_err()
+    assert (try prepare_tool(call, "other", "user", 2200, 10, "")).is_err()
+    assert prepare_tool(call, "fixture", "user", 2200, 10, "")? is .Run(_)
+    let rsync = compatibility(["fixture", "rsync", "--server", "-logDtpre.iLsfxCIvu", ".", "a\\ b"])?
+    assert rsync.script == "rsync --server -logDtpre.iLsfxCIvu . a\\ b"
+    let probe = compatibility(["-G", "fixture"])?
+    assert prepare_tool(probe, "fixture", "", 2200, 10, "")? is .Probe("hostname fixture\nport 2200\n")
+}
+
+test "tool timeout must be supported by dial and zero requests no limit" {
+    let zero = parse_tool(["-oConnectTimeout=0", "fixture", "id"])?
+    let positive = parse_tool(["-o", "ConnectTimeout=5", "fixture", "id"])?
+    assert (try prepare_tool(positive, "fixture", "", 22, 0, "")).is_err()
+    assert (try prepare_tool(positive, "fixture", "", 22, 10, "")).is_err()
+    assert prepare_tool(positive, "fixture", "", 22, 5, "")? is .Run(_)
+    assert positive.dial_deadline(6) == .Some(5_000_000_006)
+    assert zero.dial_deadline(6).is_none()
+    assert prepare_tool(zero, "fixture", "", 22, 0, "")? is .Run(_)
+    assert (try parse_tool(["-oConnectTimeout=0", "-oConnectTimeout=5", "fixture", "id"])).is_err()
+    assert (try parse_tool(["-oConnectTimeout=bad", "fixture", "id"])).is_err()
+    assert (try parse_tool(["-oPreferredAuthentications=hostbased", "fixture", "id"])).is_err()
+}
+
+test "tool allows only optional Ansible speedups and never uses their local path" {
+    let call = parse_tool(["-v", "-C", "-oControlMaster=auto", "-oControlPersist=60s",
+        "-o", "ControlPath=\"/ignored socket\"", "fixture", "id"])?
+    assert !call.tool_notice().is_empty()
+    assert prepare_tool(call, "fixture", "", 22, 0, "")? is .Run(_)
+    for bad in ["-oControlMaster=yes", "-oControlMaster=ask", "-oControlMaster=autoask",
+        "-oControlPersist=60", "-oControlPersist=60s", "-oControlPath=/ignored", "-S", "-O"] {
+        assert (try parse_tool([bad.clone(), "fixture", "id"])).is_err()
+    }
 }
 
 test "bind only loopback and require the exact permitted route before serving" {
