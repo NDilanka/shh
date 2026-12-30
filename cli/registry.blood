@@ -143,8 +143,18 @@ priv fn pending_workers(root: str, removal: link.Revocation) -> Vec<str>
     move ids
 }
 
-priv fn stop_terminals(root: str, removal: link.Revocation) -> Vec<str>
-    needs { std.sys.Fs, std.os.Libc, term.Sys } fails { std.sys.IoError, std.os.Errno, handshake.Error } {
+priv struct PendingRemoval {
+    priv terminals: Vec<str> = []
+    priv commands: bool = false
+}
+
+priv fn pending_commands(root: str, removal: link.Revocation) -> bool needs { std.os.Libc, forward.Posix } {
+    forward.has_unsettled_commands("$root/commands", removal) ?? true
+}
+
+priv fn finish_removal(root: str, removal: link.Revocation) -> PendingRemoval
+    needs { std.sys.Fs, std.os.Libc, term.Sys, forward.Posix } fails { std.sys.IoError, std.os.Errno, handshake.Error } {
+    let commands = pending_commands(root, removal)
     let lock = registry_lock(root)?
     defer std.os.close_quiet(move lock)
     let pending: Vec<str> = []
@@ -156,12 +166,12 @@ priv fn stop_terminals(root: str, removal: link.Revocation) -> Vec<str>
             retire(root, worker)?
         } else { pending.push(worker.id.clone()) }
     }
-    if pending.is_empty() {
+    if pending.is_empty() && !commands {
         // A previous attempt may have unlinked the last record but failed to sync.
         std.os.sync_dir("$root/sessions")?
         handshake.completed(root, removal)?
     }
-    move pending
+    PendingRemoval { terminals: move pending, commands }
 }
 
 pub extern service Reaper {
