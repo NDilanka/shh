@@ -22,16 +22,20 @@ priv fn execute_tool(mut session: quic.Client, job: forward.ToolCommand) -> u8
     }
 }
 
-priv fn tool_client(args: Vec<str>) -> u8
+priv fn tool_client(args: Vec<str>, start: u64) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
         handshake.ClientStore, handshake.OpenSSL, quic.Native, std.tasks.Tasks, std.sys.Process, forward.Posix } {
     let call = forward.parse_tool(args) catch {
         forward.ToolError.Unsupported(option) => return error("unsupported or invalid $option; no command sent"),
     }
+    let deadline = call.dial_deadline(start) ?? sign_in_deadline(start)
     let home = std.sys.Env.var("HOME") ?? return error("no HOME. No command sent.")
-    let login = handshake.lookup("$home/.shh", call.host) ?? return error("destination is not paired or its record is unreadable. No command sent.")
+    if std.sys.Clock.now() >= deadline { return error("sign-in timed out. Nothing started. Try again.") }
+    let saved: Option<handshake.Login> = try handshake.lookup("$home/.shh", call.host)
+    if std.sys.Clock.now() >= deadline { return error("sign-in timed out. Nothing started. Try again.") }
+    let .Some(login) = move saved else { return error("destination is not paired or its record is unreadable. No command sent.") }
     let protocol = std.sys.Env.var("GIT_PROTOCOL") ?? ""
-    let command = forward.prepare_tool(call, call.host, "", login.port, 0, protocol) catch {
+    let command = forward.prepare_tool(call, call.host, "", login.port, call.timeout_seconds, protocol) catch {
         forward.ToolError.Unsupported(option) => return error("cannot honor $option for this pairing; no command sent"),
     }
     match move command {
@@ -44,8 +48,9 @@ priv fn tool_client(args: Vec<str>) -> u8
             let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. No command sent.")
             let notice = call.tool_notice()
             if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
-            let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
+            let connected: Option<quic.Client> = try { handshake.dial_until(login, local, .Some(deadline)) catch {
                 handshake.Error.Busy => return error("host identity store busy. No command sent. Try again."),
+                handshake.Error.TimedOut | quic.Error.Timeout => return error("sign-in timed out. Nothing started. Try again."),
                 _ => ?,
             } }
             let .Some(session) = move connected else { return error("could not sign in. No command sent.") }

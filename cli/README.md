@@ -1,6 +1,6 @@
 # `shh` and `shhd` on Linux
 
-**Experiment. Not reviewed for security. Do not use on real machines.** Use disposable accounts and data on closed test networks only. This trial uses [QUIC](../link/handshake/README.md), not SSH. Remote commands and terminals control the account. This is not a Windows login client.
+**Experiment. Not reviewed for security. Do not use on real machines.** Use disposable accounts and data on closed test networks only. This trial uses [QUIC](../link/handshake/README.md), not SSH. Remote commands and terminals control the account. See the [separate Windows client preview](../win/README.md) for native Windows tests and limits.
 
 ## Try the preview
 
@@ -85,6 +85,10 @@ One paired device can run up to 32 regular jobs, and a host can admit up to 96. 
 A confirmed busy result means this attempt did not start. No queue will run it later. If a refusal did not arrive, that is not proof of no effect. Use the same command request ID and look up its status. A copy does not retry automatically. A replacement upload must be an explicit, matching restart. It cannot inherit a partial until the receiver confirms that the older writer has stopped.
 
 An authenticated identity-store busy reply occurs before a work stream starts. SHH retries only that sign-in reply, at most twice. If it is still busy, try the operation again later. A pairing that stops on this reply does not spend the invitation, although the original alias remains reserved. Use the same still-valid invitation with a different name. Do not remove the reserved record to make an uncertain pairing look new.
+
+The client uses one 15-second sign-in budget, including saved-alias access, TLS and authentication retries. It does not impose a time limit on running work or carry the initial cutoff into recovery. On a sign-in timeout before a work request, it says nothing started; after a missing work reply, the result stays unknown. A pairing timeout is different: enrollment may already have committed, and the alias stays reserved. Check on the host before requesting another invitation.
+
+On Linux, use explicit `--tool` for [Git and rsync](../files/git/README.md). For example, `rsync -ais -e 'shh --tool' ./data/ mybox:backup/`. `-o ConnectTimeout=N` changes only the sign-in budget; zero keeps the default. Tool mode joins the command tail as shell text. For literal arguments and tracked results, use `shh NAME -- PROGRAM ARG...` instead. Neither mode falls back to SSH.
 
 An active download holds a local lock. A second download to that file exits 255 without writing to it. Let the original finish or stop it deliberately before retrying. The guarded upload and download protocol requires compatible versions at both ends.
 

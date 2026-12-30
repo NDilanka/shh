@@ -39,7 +39,7 @@ def run_tool(endpoint, program, *args, expected=0):
     return sp.CompletedProcess(args, child.returncode, out, err)
 
 
-def verify(host, client, peer, stack, rsync, rsync_lib, enforced_timeout):
+def verify(host, client, peer, stack, rsync, rsync_lib):
     git = shutil.which("git")
     require(git is not None, "Git is required")
     tools_for(host, {"/bin/git": git, "/bin/git-upload-pack": git, "/bin/git-receive-pack": git,
@@ -73,6 +73,10 @@ def verify(host, client, peer, stack, rsync, rsync_lib, enforced_timeout):
     code = client.run("--tool", "-C", "-v", "lab", "printf result; exit 255", expected=255)
     require(code.stdout == b"result" and b"compression unavailable" in code.stderr and b"unknown" not in code.stderr,
             "tool stdout, verbose notice or remote exit 255 was lost")
+    started = time.monotonic()
+    longer = client.run("--tool", "-o", "ConnectTimeout=1", "lab", "sleep 2; printf completed")
+    require(longer.stdout == b"completed" and not longer.stderr and time.monotonic() - started >= 2,
+            "tool ConnectTimeout cut off a running command")
 
     def run_git(*args):
         return run_tool(client, "/bin/git", *args)
@@ -119,16 +123,15 @@ def verify(host, client, peer, stack, rsync, rsync_lib, enforced_timeout):
     config = client.run("--tool", "-G", "-p", str(port), "lab")
     require(config.stdout == f"hostname lab\nport {port}\n".encode() and not config.stderr,
             "Git option probe did not stay local")
-    if enforced_timeout:
-        with network(peer):
-            sink = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
-            sink.bind((HOST, port))
-        started = time.monotonic()
-        timeout = client.run("--tool", "-o", "ConnectTimeout=1", "lab", "printf bad > forbidden", expected=255)
-        elapsed = time.monotonic() - started
-        require(0.95 <= elapsed <= 2 and not timeout.stdout and b"Nothing started. Try again." in timeout.stderr
-                and select.select([sink], [], [], 1)[0], "tool ConnectTimeout did not bound an actual connection attempt")
-        print(f"ConnectTimeout=1: silent peer returned the definite pre-work timeout in {elapsed:.3f}s.", flush=True)
+    with network(peer):
+        sink = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+        sink.bind((HOST, port))
+    started = time.monotonic()
+    timeout = client.run("--tool", "-o", "ConnectTimeout=1", "lab", "printf bad > forbidden", expected=255)
+    elapsed = time.monotonic() - started
+    require(0.95 <= elapsed <= 2 and not timeout.stdout and b"Nothing started. Try again." in timeout.stderr
+            and select.select([sink], [], [], 1)[0], "tool ConnectTimeout did not bound an actual connection attempt")
+    print(f"ConnectTimeout=1: silent peer returned the definite pre-work timeout in {elapsed:.3f}s.", flush=True)
     require(not (host.home / "forbidden").exists(), "unexpected tool effect")
 
 
@@ -136,7 +139,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rsync", type=lambda path: Path(path).resolve(strict=True), required=True)
     parser.add_argument("--rsync-lib", type=lambda path: Path(path).resolve(strict=True))
-    parser.add_argument("--enforced-timeout", action="store_true")
     args = parser.parse_args()
     require(os.geteuid() != 0, "run as an ordinary user")
     if "SHH_TEST_PARENT_NET" not in os.environ:
@@ -149,7 +151,7 @@ def main():
         os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(args.rsync_lib), os.environ.get("LD_LIBRARY_PATH"))))
     with tempfile.TemporaryDirectory() as work, cable() as peer, contextlib.ExitStack() as stack:
         host, client = Endpoint(Path(work), peer, "shhd"), Endpoint(Path(work), 1, "shh")
-        verify(host, client, peer, stack, args.rsync, args.rsync_lib, args.enforced_timeout)
+        verify(host, client, peer, stack, args.rsync, args.rsync_lib)
 
 
 if __name__ == "__main__":

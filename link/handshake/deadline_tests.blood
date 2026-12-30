@@ -1,0 +1,70 @@
+namespace handshake
+
+priv layer SlowStore: ClientStore needs { std.sys.Clock, OpenSSL } {
+    fn reserve(_root: str, _alias: str, _record: [u8]) fails { Error } {
+        fail .Unknown
+    }
+
+    fn read(root: str, alias: str) -> Vec<u8> fails { Error } {
+        std.sys.Clock.sleep(std.time.millis(120))
+        if alias == "missing" { fail .Refused }
+        let port = std.num.parse_u64(root) ?? fail Error.Refused
+        let record = cbor.Encoder.new()
+        record.array(6)
+        record.u64(1)
+        record.text(alias)
+        record.text("127.0.0.1")
+        record.u64(port)
+        record.bytes(leaf(random_key()?)?)
+        record.bytes(random_key()?)
+        record.finish()
+    }
+}
+
+test "explicit TLS deadline expires against a silent UDP recipient" {
+    provide { OpenSSL, quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let sink = std.sys.bind_udp(local)?
+        defer std.sys.Net.close_quiet(move sink)
+        let login = Login {
+            host: "127.0.0.1", port: std.sys.Net.local_port(sink)?,
+            der: leaf(random_key()?)?.into_vec(), seed: random_key()?.into_vec(), invite: [],
+        }
+        let start = std.sys.Clock.now()
+        let deadline = start + 120_000_000
+        let stopped = try {
+            let client = dial_until(login, local, .Some(deadline))?
+            client.destroy()
+            false
+        } catch { Error.TimedOut => true, e => fail e }
+        assert stopped
+        let completed = std.sys.Clock.now()
+        assert completed >= deadline && completed - start < 750_000_000
+        assert std.sys.Net.readable(sink)? > 0
+    }
+}
+
+test "bounded alias lookup sends no UDP after expiration" {
+    provide { OpenSSL, quic.Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, SlowStore } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let sink = std.sys.bind_udp(local)?
+        defer std.sys.Net.close_quiet(move sink)
+        let port = std.sys.Net.local_port(sink)?
+        for alias in ["slow", "missing"] {
+            let deadline = std.sys.Clock.now() + 40_000_000
+            let stopped = try {
+                let client = dial_named("$port", alias, local, .Some(deadline))?
+                client.destroy()
+                false
+            } catch { Error.TimedOut => true, e => fail e }
+            assert stopped && std.sys.Clock.now() >= deadline
+            assert std.sys.Net.readable(sink)? == 0
+        }
+        let expired = try {
+            let client = dial_named("$port", "slow", local, .Some(1))?
+            client.destroy()
+            false
+        } catch { Error.TimedOut => true, e => fail e }
+        assert expired && std.sys.Net.readable(sink)? == 0
+    }
+}
