@@ -1,0 +1,5 @@
+Package {
+    name: "shh_setup"
+    src: "."
+    caps: [.Stdio, .Fs, .Random]
+}

@@ -1,0 +1,154 @@
+namespace shh_setup
+
+@derive(Copy)
+pub enum ImportError {
+    UnsafePath
+    TooLarge
+    Unreadable
+    BadHint
+    Exists
+    Unknown
+}
+
+priv fn directory_owner(st: std.sys.CStat, uid: u32, own: bool, mode: u32) -> bool {
+    let owner = std.sys.stat_uid(st)
+    let actual = std.sys.stat_mode(st)
+    if actual & 0xf000 != 0x4000 { return false }
+    if own && owner != uid || owner != uid && owner != 0 { return false }
+    if mode != 0 { return actual & 0x0fff == mode }
+    actual & 0o022 == 0 || !own && actual & 0o1000 != 0
+}
+
+priv fn walk_home(base: std.os.BorrowedDirFd, parts: Vec<str>, i: u64, uid: u32) -> std.os.DirFd
+    needs { std.os.Libc } fails { ImportError, std.os.Errno } {
+    let part = parts[i]
+    if part.is_empty() || part == "." || part == ".." { fail .UnsafePath }
+    let next = base.open_dir_at_nofollow(part)?
+    if i + 1 == parts.len() {
+        errdefer std.os.DirFd.close_quiet(move next)
+        if !directory_owner(next.borrow_dir().as_fd().fstat()?, uid, true, 0) { fail .UnsafePath }
+        return move next
+    }
+    defer std.os.DirFd.close_quiet(move next)
+    if !directory_owner(next.borrow_dir().as_fd().fstat()?, uid, false, 0) { fail .UnsafePath }
+    walk_home(next.borrow_dir(), parts, i + 1, uid)?
+}
+
+priv fn home_dir(home: str, uid: u32) -> std.os.DirFd
+    needs { std.os.Libc } fails { ImportError, std.os.Errno } {
+    if uid == 0 || !home.starts_with("/") || home.len() < 2 || home.len() > 4096 || home.contains("\0") {
+        fail .UnsafePath
+    }
+    let tail = home[1..].clone()
+    let parts = tail.split("/")
+    if parts.len() > 128 { fail .UnsafePath }
+    let root = std.os.DirFd.open_dir("/")?
+    defer std.os.DirFd.close_quiet(move root)
+    walk_home(root.borrow_dir(), parts, 0, uid)?
+}
+
+priv fn text_file(dir: std.os.BorrowedDirFd, name: str, uid: u32, hint: bool, max: u64) -> Option<str>
+    needs { std.os.Libc } fails { ImportError, std.os.Errno } {
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    let mode = std.sys.stat_mode(st)
+    if std.sys.stat_uid(st) != uid || mode & 0xf000 != 0x8000 || mode & 0o022 != 0
+        || (hint && mode & 0x0fff != 0o600) || (!hint && std.sys.stat_nlink(st) != 1) { fail .UnsafePath }
+    if std.sys.stat_size(st) > max.to_i64() { fail .TooLarge }
+    let bytes = std.bytes.Bytes.zeroed(max + 1)
+    let at: u64 = 0
+    while at <= max {
+        let n = fd.read(mut bytes.slice_mut(at, max + 1))?
+        if n == 0 {
+            let text = std.text.from_utf8_slice(bytes.view_of()[0..at]) catch { _ => fail ImportError.Unreadable }
+            return .Some(move text)
+        }
+        at += n
+    }
+    fail .TooLarge
+}
+
+priv fn ssh_config(home: str) -> Option<str> needs { std.os.Libc } fails { ImportError, std.os.Errno } {
+    let uid = std.os.current_euid() ?? fail ImportError.UnsafePath
+    let dir = home_dir(home, uid)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let ssh = dir.open_dir_at_nofollow(".ssh") catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    defer std.os.DirFd.close_quiet(move ssh)
+    if !directory_owner(ssh.borrow_dir().as_fd().fstat()?, uid, true, 0) { fail .UnsafePath }
+    text_file(ssh.borrow_dir(), "config", uid, false, 262144)?
+}
+
+priv const HINTS: str = ".shh-imports"
+
+priv fn hints_dir(home: std.os.BorrowedDirFd, uid: u32, create: bool) -> Option<std.os.DirFd>
+    needs { std.os.Libc } fails { ImportError, std.os.Errno } {
+    if create {
+        home.mkdir_at_bytes(HINTS, 0o700) catch {
+            std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } }
+        }
+    }
+    let dir = home.open_dir_at_nofollow(HINTS) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT && !create { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if !directory_owner(dir.borrow_dir().as_fd().fstat()?, uid, true, 0o700) { fail .UnsafePath }
+    .Some(move dir)
+}
+
+priv fn save_hint(home: str, hint: HostHint)
+    needs { std.os.Libc, std.sys.Random } fails { ImportError, std.os.Errno } {
+    let uid = std.os.current_euid() ?? fail ImportError.UnsafePath
+    let base = home_dir(home, uid)?
+    defer std.os.DirFd.close_quiet(move base)
+    let .Some(dir) = hints_dir(base.borrow_dir(), uid, true)? else { fail .UnsafePath }
+    defer std.os.DirFd.close_quiet(move dir)
+    let rand = std.sys.Random.bytes(16) catch { _ => fail ImportError.Unreadable }
+    let suffix = std.enc.hex_str(rand)
+    let temporary = ".pending-$suffix"
+    let pinned = dir.borrow_dir()
+    let fd = pinned.open_at_bytes(temporary, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600)?
+    defer std.os.close_quiet(move fd)
+    defer { let _ = try pinned.unlink_at(temporary, 0) }
+    let contents = "shh-import-v1\n${hint.address}\n${hint.ssh_user}\n${hint.ssh_port}\n"
+    std.os.write_all(fd, contents)?
+    std.os.sync(fd)?
+    pinned.link_at_bytes(temporary, pinned, hint.name, 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { fail ImportError.Exists }
+            fail std.os.Errno { code }
+        }
+    }
+    // At this point the link may be visible even if the directory sync fails.
+    let _ = std.os.Libc.fsync(pinned.raw_fd()) catch { _ => fail ImportError.Unknown }
+}
+
+pub fn read_hint(home: str, name: str) -> Option<HostHint>
+    needs { std.os.Libc } fails { ImportError, std.os.Errno } {
+    if !alias_name(name) { fail .BadHint }
+    let uid = std.os.current_euid() ?? fail ImportError.UnsafePath
+    let base = home_dir(home, uid)?
+    defer std.os.DirFd.close_quiet(move base)
+    let .Some(dir) = hints_dir(base.borrow_dir(), uid, false)? else { return .None }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(data) = text_file(dir.borrow_dir(), name, uid, true, 1024)? else { return .None }
+    let fields = data.split("\n")
+    if fields.len() != 5 || fields[0] != "shh-import-v1" || !fields[4].is_empty() || !address_value(fields[1]) ||
+        (!fields[2].is_empty() && !identifier(fields[2])) { fail .BadHint }
+    let port = std.num.parse_u64(fields[3]) ?? 0
+    if port == 0 || port > 65535 { fail .BadHint }
+    .Some(HostHint { name: name.clone(), address: fields[1].clone(), ssh_user: fields[2].clone(), ssh_port: port.to_u16() })
+}

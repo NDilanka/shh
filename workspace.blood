@@ -3,6 +3,7 @@ Workspace {
         "link/testpairs",
         "app",
         "cli",
+        "setup",
         "forward",
         "forward/harness",
         "forward/encrypted",

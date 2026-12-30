@@ -11,6 +11,7 @@ Package {
     caps: [.Env, .Net, .Stdio, .Process, .Random, .Fs, .Clock, .Scheduler, .Tty]
     deps: [
         Dep { name: "link", caps: [.Net] },
+        Dep { name: "shh_setup", caps: [.Stdio, .Fs, .Random] },
         Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true },
         Dep { name: "quic", caps: [.Net, .Clock, .Fs], allow_ffi: true },
         Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },
