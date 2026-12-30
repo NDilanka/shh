@@ -27,6 +27,14 @@ test "literal argv, shell string and command receipts are separate" {
     }
 }
 
+test "SOCKS accepts one client loopback listener" {
+    assert parse(["-D", "1080", "target"]) is .Some(Command { host, action: .Socks(_) }) && host == "target"
+    assert parse(["-N", "-D", "localhost:0", "target"]) is .Some(Command { action: .Socks(_), .. })
+    assert parse(["-D", "0.0.0.0:1080", "target"]).is_none()
+    assert parse(["-D", "/private/socket", "target"]).is_none()
+    assert parse(["-D", "1080", "target", "true"]).is_none()
+}
+
 test "exactly one copy endpoint is remote" {
     assert parse(["cp", "./a:b", "box:"]) is .Some(Command { host, .. }) && host == "box"
     assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"

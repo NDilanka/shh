@@ -37,11 +37,18 @@ pub fn route(flag: str, value: str) -> Route fails { Error } {
     result
 }
 
+pub fn socks_route(value: str) -> Route fails { Error } {
+    let result = route("-D", value)?
+    result.exact_socks = true
+    result
+}
+
 pub struct Route {
     pub listener: Endpoint
     pub destination: Endpoint
     pub reverse: bool = false
     pub dynamic: bool = false
+    priv exact_socks: bool = false
 }
 
 pub fn Route.unix(route: Route) -> bool {
@@ -69,7 +76,7 @@ pub fn Route.params(route: Route) -> Vec<u8> fails { Error } {
         if route.reverse || route.unix() || route.destination.port != 0 { fail .InvalidCommand }
     } else if route.destination.path.is_empty() && route.destination.port == 0 { fail .InvalidCommand }
     let b = std.bytes.Bytes.new()
-    b.push_byte(2)
+    b.push_byte(if route.exact_socks { 3 } else { 2 })
     b.push_byte(if route.reverse { 1 } else { 0 })
     route.listener.encode(mut b)?
     route.destination.encode(mut b)?
@@ -130,6 +137,7 @@ pub fn serve_forward(mut stream: link.Stream, request: link.Request, route: Rout
 pub linear struct Bindings {
     priv owner: str = ""
     priv generation: u64 = 0
+    priv revision: u64 = 0
     priv kind: str = ""
     priv params: Vec<u8>
     priv listener: Listener
@@ -150,17 +158,35 @@ pub fn Bindings.close(move b: Bindings) needs { Posix } {
 pub fn Bindings.serve(mut b: Bindings, mut stream: link.Stream, request: link.Request,
     route: Route, ports: Vec<u16>, cancel: i32)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    serve_binding(mut b, mut stream, request, route, ports, [], 1, cancel)?
+}
+
+pub fn Bindings.serve_socks(mut b: Bindings, mut stream: link.Stream, request: link.Request,
+    route: Route, targets: Vec<SocksDestination>, revision: u64, cancel: i32)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !route.exact_socks || targets.is_empty() || targets.len() > 32 {
+        stream.refuse(403, "SOCKS destinations not permitted")?
+        fail .Refused
+    }
+    serve_binding(mut b, mut stream, request, route, [], targets, revision, cancel)?
+}
+
+priv fn serve_binding(mut b: Bindings, mut stream: link.Stream, request: link.Request,
+    route: Route, ports: Vec<u16>, targets: Vec<SocksDestination>, revision: u64, cancel: i32)
+    needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
     let initial = b.owner.is_empty()
-    if !forward_version(request) {
-        stream.refuse(400, "unsupported forward version; use v2 on both ends")?
+    let expected: u8 = if targets.is_empty() { 2 } else { 3 }
+    if request.params.is_empty() || request.params[0] != expected {
+        stream.refuse(400, if expected == 2 { "unsupported forward version; use v2 on both ends" }
+            else { "unsupported SOCKS forward version; use v3 on both ends" })?
         fail .Refused
     }
     if !initial && b.owner != request.principal.device {
         stream.refuse(403, "forward owner mismatch")?
         fail .Refused
     }
-    if b.retired || !route.allowed(request) || (route.dynamic && ports.is_empty())
-        || (!initial && (b.generation != request.principal.generation || b.kind != request.kind
+    if revision == 0 || b.retired || !route.allowed(request) || (route.dynamic && ports.is_empty() && targets.is_empty())
+        || (!initial && (b.generation != request.principal.generation || b.kind != request.kind || b.revision != revision
             || !b.params.view_of().eq(request.params.view_of()))) {
         b.listener.close()
         b.retired = true
@@ -179,6 +205,7 @@ pub fn Bindings.serve(mut b: Bindings, mut stream: link.Stream, request: link.Re
     if initial {
         b.owner = request.principal.device.clone()
         b.generation = request.principal.generation
+        b.revision = revision
         b.kind = request.kind.clone()
         b.params = request.params.clone()
     }
@@ -188,7 +215,7 @@ pub fn Bindings.serve(mut b: Bindings, mut stream: link.Stream, request: link.Re
         notice.push_u16_be(b.listener.port)
         stream.send(notice.view_of())?
     }
-    multiplex(mut stream, b.listener.fd, route, ports, cancel)?
+    multiplex(mut stream, b.listener.fd, route, ports, targets, cancel)?
     b.listener.close()
     b.retired = true
 }
@@ -230,7 +257,7 @@ priv fn attach_ports(mut p: Ports, mut stream: link.Stream, cancel: i32, ready: 
     } else {
         ready(p.listener.port)
     }
-    multiplex(mut stream, p.listener.fd, p.route, [], cancel)?
+    multiplex(mut stream, p.listener.fd, p.route, [], [], cancel)?
 }
 
 /// Only an authenticated, accepted stream enters here. Resume requests the

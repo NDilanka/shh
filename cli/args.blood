@@ -11,6 +11,7 @@ priv enum Action {
     Copy { source: str, destination: str }
     CheckCopy(files.Plan)
     Forward(str)
+    Socks(forward.Route)
 }
 
 priv struct Command {
@@ -97,6 +98,11 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
     }
     if at == 0 && args.len() == 4 && args[0] == "-N" && args[1] == "-L" && alias(args[3]) {
         return .Some(Command { host: args[3].clone(), action: .Forward(args[2].clone()) })
+    }
+    if at == 0 && args[0] == "-N" && args.len() == 4 && args[1] == "-D" { at += 1 }
+    if args.len() == at + 3 && args[at] == "-D" && alias(args[at + 2]) && fd < 0 && id.is_empty() {
+        let route = forward.socks_route(args[at + 1]) ?? return .None
+        return .Some(Command { host: args[at + 2].clone(), action: .Socks(move route) })
     }
     if at >= args.len() || !alias(args[at]) { return .None }
     let host = args[at].clone()
