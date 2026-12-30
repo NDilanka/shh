@@ -6,6 +6,7 @@ shh · Secure Human Handshake
 Experiment only. Private test networks only. Never falls back to SSH.
 
   shh pair NAME                Pair using a private invitation, not a password
+  shh import [NAME]            List SSH names or save one as an unpaired hint (Linux)
   shh NAME                     Open a terminal
   shh list NAME                List terminals
   shh attach NAME ID           Return to a terminal
@@ -74,9 +75,15 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
     }
 }
 
-priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
+priv fn pair(home: str, root: str, name: str, local: std.sys.SocketAddr, confirmation: str) -> u8
     needs { handshake.ClientStore, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Clock,
-        std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
+        std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let hint: Option<shh_setup.HostHint> = if std.os.target() is .Linux {
+        shh_setup.read_hint(home, name) ?? return error("cannot read the saved hint for $name safely. Nothing sent. Check ~/.shh-imports.")
+    } else { .None }
+    if !confirmation.is_empty() && hint.is_none() {
+        return error("no saved hint for $name. Nothing sent. Pair without --confirm-address.")
+    }
     let bytes = if std.sys.Stdio.is_tty(0) {
         std.sys.Tty.prompt_no_echo("Paste invitation: ", 10928) ?? return error("cannot hide input. Nothing sent. Use a private pipe.")
     } else {
@@ -84,6 +91,10 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     }
     defer bytes.zeroize()
     let text = bytes.to_str() ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
+    if hint is .Some(saved) {
+        let address = handshake.invitation_host(text.trim()) ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
+        if !shh_setup.pairing_hint(saved, address, confirmation) { return 255 }
+    }
     let login = handshake.prepare(root, name, text.trim()) ?? return error("cannot reserve $name. Nothing sent. Check the invitation, name and private storage.")
     let connected: Option<quic.Client> = try { handshake.dial(login, local) catch {
         handshake.Error.Busy => return error("host identity store busy. Pairing did not start. The invitation is still usable if unexpired, with a different name. $name remains reserved."),
@@ -106,11 +117,12 @@ priv fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
     }
     if cmd.action is .Help { return help() }
     let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
+    if cmd.action is .Import { return shh_setup.import_settings(home, cmd.host) }
     let root = "$home/.shh"
     let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"
     let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. Nothing ran. Use a local IP.")
     let name = cmd.host
-    if cmd.action is .Pair { return pair(root, name, local) }
+    if cmd.action is .Pair(confirmation) { return pair(home, root, name, local, confirmation) }
     let guard = std.sys.ignore_sigpipe_scoped() ?? return error("cannot protect result output. Nothing ran. Check the local pipe.")
     defer guard.restore()
     let job: str = ""

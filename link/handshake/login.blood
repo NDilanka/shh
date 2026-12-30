@@ -55,6 +55,11 @@ priv fn check_alias(alias: str) fails { Error } {
     }
 }
 
+pub fn invitation_host(invitation: str) -> str needs { OpenSSL } fails { Error } {
+    let login = parse_invite(invitation) catch { _ => fail Error.Refused }
+    login.host.clone()
+}
+
 pub fn prepare(root: str, alias: str, invitation: str) -> Login needs { ClientStore, OpenSSL } fails { Error } {
     check_alias(alias)?
     let login = parse_invite(invitation) catch { _ => fail Error.Refused }

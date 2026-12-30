@@ -1,0 +1,74 @@
+namespace shh_setup
+
+test "import honors ordered host patterns, negation, case and first values" {
+    let rows = candidates("""
+Port 10000
+Host A*
+    HostName "FIRST.test"
+    User first
+Host Alpha beta
+    HostName second.test
+    Port 10001
+    User second
+Host * !beta
+    ServerAliveInterval 10
+    IdentityFile "/not opened"
+Host beta
+    HostName third.test
+    User third
+""")?
+    assert rows.len() == 2
+    assert rows[0].unsupported == "" && rows[0].hint.name == "Alpha"
+    assert rows[0].hint.address == "first.test" && rows[0].hint.ssh_user == "first"
+    assert rows[0].hint.ssh_port == 10000 && rows[0].ignored == ["ServerAliveInterval", "IdentityFile"]
+    assert rows[1].unsupported == "" && rows[1].hint.name == "beta"
+    assert rows[1].hint.address == "second.test" && rows[1].hint.ssh_user == "second"
+    assert rows[1].hint.ssh_port == 10000 && rows[1].ignored.is_empty()
+}
+
+test "import refuses the applicable directive instead of losing unrelated hosts" {
+    let rows = candidates("""
+Host plain
+    HostName 127.0.0.2
+Host included
+    Include no-file-is-opened
+Host via
+    ProxyJump hop
+Host unsupported
+    RemoteCommand something
+Host skipped !skipped
+    User wrong
+Match all
+    User fixture
+""")?
+    assert rows.len() == 4
+    assert rows[0].unsupported == "" && rows[0].hint.ssh_user == "fixture"
+    assert rows[1].unsupported.contains("Include")
+    assert rows[2].unsupported.contains("ProxyJump")
+    assert rows[3].unsupported.contains("remotecommand")
+}
+
+test "import refuses uncertain matching, tokens and active or ambiguous proxies" {
+    let rows = candidates("""
+Host cmd
+    ProxyCommand none # not a disabled command
+Host quoted
+    ProxyCommand "none"
+Host route
+    ProxyJump none
+    ProxyCommand /bin/false
+Host disabled
+    ProxyCommand=none
+    ProxyJump no-use
+Host expanded
+    HostName %h.other.invalid
+""")?
+    assert rows.len() == 5
+    assert rows[0].unsupported.contains("ProxyCommand")
+    assert rows[1].unsupported.contains("ProxyCommand")
+    assert rows[2].unsupported.contains("ProxyCommand")
+    assert rows[3].unsupported == ""
+    assert rows[4].unsupported.contains("HostName")
+    assert candidates("Host a b\nMatch final\nHostName other\n")?[0].unsupported.contains("Match")
+    assert (try candidates("Host \"unterminated\nHost a\n")).is_err()
+}

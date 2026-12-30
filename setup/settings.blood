@@ -1,0 +1,277 @@
+namespace shh_setup
+
+@derive(Copy)
+pub enum ParseError {
+    Size
+    HostRule(u64)
+    Syntax(u64)
+}
+
+pub struct HostHint {
+    pub name: str
+    pub address: str
+    pub ssh_user: str = ""
+    pub ssh_port: u16 = 22
+}
+
+pub struct Candidate {
+    pub hint: HostHint
+    pub ignored: Vec<str> = []
+    pub unsupported: str = ""
+}
+
+priv struct Directive {
+    priv line: u64
+    priv key: str
+    priv words: Option<Vec<str>>
+    priv bare_none: bool
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv fn letter(c: u8) -> bool { c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+priv fn name_byte(c: u8) -> bool {
+    letter(c) || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.'
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") || name.starts_with(".") { return false }
+    for i in 0..name.len() { if !name_byte(name.byte(i)) { return false } }
+    true
+}
+
+pub fn alias_name(name: str) -> bool {
+    identifier(name) && !(name is "pair" | "list" | "attach" | "cp" | "status" | "help")
+}
+
+priv fn address_value(value: str) -> bool {
+    if value.is_empty() || value.len() > 253 || value.starts_with("-") { return false }
+    if value.contains(":") { return (try std.sys.SocketAddr.parse_ip(value, 0)).is_ok() }
+    for i in 0..value.len() { if !name_byte(value.byte(i)) { return false } }
+    true
+}
+
+priv fn argument_words(body: str, offset: u64) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let i = offset
+    while i < body.len() {
+        while i < body.len() && space(body.byte(i)) { i += 1 }
+        if i == body.len() || body.byte(i) == '#' { break }
+        if body.byte(i) == '"' {
+            i += 1
+            let start = i
+            while i < body.len() && body.byte(i) != '"' {
+                if body.byte(i) == '\\' { return .None }
+                i += 1
+            }
+            if i == body.len() { return .None }
+            words.push(body[start..i].clone())
+            i += 1
+            if i < body.len() && !space(body.byte(i)) { return .None }
+        } else {
+            let start = i
+            while i < body.len() && !space(body.byte(i)) {
+                if body.byte(i) is '\\' | '"' | '\'' | '#' { return .None }
+                i += 1
+            }
+            words.push(body[start..i].clone())
+        }
+    }
+    .Some(move words)
+}
+
+priv fn directive(body: str, line: u64) -> Option<Directive> fails { ParseError } {
+    let i: u64 = 0
+    while i < body.len() && space(body.byte(i)) { i += 1 }
+    if i == body.len() || body.byte(i) == '#' { return .None }
+    let start = i
+    while i < body.len() && (letter(body.byte(i)) || body.byte(i) >= '0' && body.byte(i) <= '9') { i += 1 }
+    if i == start || i < body.len() && !(space(body.byte(i)) || body.byte(i) == '=') { fail .Syntax(line) }
+    let token = body[start..i].clone()
+    let key = std.text.ascii_lower_str(token)
+    while i < body.len() && space(body.byte(i)) { i += 1 }
+    if i < body.len() && body.byte(i) == '=' { i += 1 }
+    while i < body.len() && space(body.byte(i)) { i += 1 }
+    let end = body.len()
+    while end > i && space(body.byte(end - 1)) { end -= 1 }
+    let tail = body[i..end].clone()
+    let bare_none = end - i == 4 && std.text.ascii_lower_str(tail) == "none"
+    .Some(Directive { line, key: move key, words: argument_words(body, i), bare_none })
+}
+
+priv fn wildcard(pattern: str, name: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let after_star: u64 = 0
+    let retry: u64 = 0
+    while j < name.len() {
+        if i < pattern.len() && pattern.byte(i) == '*' {
+            i += 1
+            after_star = i
+            retry = j
+        } else if i < pattern.len() && (pattern.byte(i) == '?' || pattern.byte(i) == name.byte(j)) {
+            i += 1
+            j += 1
+        } else if after_star != 0 {
+            retry += 1
+            j = retry
+            i = after_star
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+    i == pattern.len()
+}
+
+priv fn applies(patterns: Vec<str>, name: str) -> bool {
+    let yes = false
+    for p in patterns {
+        if p.starts_with("!") {
+            if wildcard(p[1..], name) { return false }
+        } else if wildcard(p, name) { yes = true }
+    }
+    yes
+}
+
+priv fn host_words(words: Vec<str>) -> bool {
+    if words.is_empty() { return false }
+    for p in words {
+        if p.is_empty() || p == "!" || p.len() > 256 { return false }
+        for i in 0..p.len() {
+            if p.byte(i) < 33 || p.byte(i) > 126 { return false }
+        }
+    }
+    true
+}
+
+priv fn ignored_key(key: str) -> str {
+    match key {
+        "serveraliveinterval" => "ServerAliveInterval",
+        "serveralivecountmax" => "ServerAliveCountMax",
+        "tcpkeepalive" => "TCPKeepAlive",
+        "identityfile" => "IdentityFile",
+        "identityagent" => "IdentityAgent",
+        "identitiesonly" => "IdentitiesOnly",
+        "addkeystoagent" => "AddKeysToAgent",
+        "certificatefile" => "CertificateFile",
+        _ => "",
+    }
+}
+
+priv fn problem(d: Directive, reason: str) -> str { "$reason (line ${d.line})." }
+
+priv fn evaluate(name: str, rules: Vec<Directive>) -> Candidate {
+    let hint = HostHint { name: name.clone(), address: std.text.ascii_lower_str(name) }
+    let row = Candidate { hint: move hint }
+    if !alias_name(name) { row.unsupported = "This name cannot be a SHH alias."; return move row }
+    let active = true
+    let got_address = false
+    let got_user = false
+    let got_port = false
+    let got_command = false
+    let got_jump = false
+    let got_canonicalize = false
+    for d in rules {
+        if d.key == "host" {
+            active = applies(d.words ?? [], name)
+            continue
+        }
+        if d.key == "match" {
+            let words = d.words ?? []
+            if words.len() == 1 && std.text.ascii_lower_str(words[0]) == "all" { active = true; continue }
+            row.unsupported = problem(d, "This Match rule may affect the target and is not supported")
+            break
+        }
+        if !active { continue }
+        if d.key == "include" {
+            row.unsupported = problem(d, "This target uses Include. SHH does not read included files")
+            break
+        }
+        let ignore = ignored_key(d.key)
+        if !ignore.is_empty() {
+            if !row.ignored.contains(ignore) { row.ignored.push(move ignore) }
+            continue
+        }
+        let words = d.words ?? []
+        if d.key == "proxycommand" || d.key == "proxyjump" {
+            if !got_command && !(d.key == "proxyjump" && got_jump) {
+                if !d.bare_none {
+                    row.unsupported = problem(d, if d.key == "proxyjump" { "ProxyJump is not supported by this SHH command" }
+                        else { "ProxyCommand is not supported by SHH" })
+                    break
+                }
+                // In OpenSSH, ProxyJump none blocks later jumps, but not a later ProxyCommand.
+                if d.key == "proxyjump" { got_jump = true } else { got_command = true }
+            }
+            continue
+        }
+        if !(d.key is "hostname" | "user" | "port" | "canonicalizehostname") {
+            row.unsupported = problem(d, "SHH does not support this SSH setting: ${d.key}")
+            break
+        }
+        if words.len() != 1 {
+            row.unsupported = problem(d, "SHH could not read this SSH setting: ${d.key}")
+            break
+        }
+        let value = words[0]
+        if d.key == "hostname" {
+            if !got_address {
+                if !address_value(value) {
+                    row.unsupported = problem(d, "HostName must be a literal name or IP address")
+                    break
+                }
+                row.hint.address = std.text.ascii_lower_str(value)
+                got_address = true
+            }
+        } else if d.key == "user" {
+            if !got_user {
+                if !identifier(value) {
+                    row.unsupported = problem(d, "User must be a literal account name")
+                    break
+                }
+                row.hint.ssh_user = value.clone()
+                got_user = true
+            }
+        } else if d.key == "port" {
+            let port = std.num.parse_u64(value) ?? 0
+            if port == 0 || port > 65535 {
+                row.unsupported = problem(d, "Port must be a number from 1 to 65535")
+                break
+            }
+            if !got_port { row.hint.ssh_port = port.to_u16(); got_port = true }
+        } else if !got_canonicalize {
+            if std.text.ascii_lower_str(value) != "no" {
+                row.unsupported = problem(d, "SHH does not canonicalize names")
+                break
+            }
+            got_canonicalize = true
+        }
+    }
+    move row
+}
+
+pub fn candidates(config: str) -> Vec<Candidate> fails { ParseError } {
+    if config.len() > 262144 || config.contains("\0") { fail .Size }
+    let rules: Vec<Directive> = []
+    let names: Vec<str> = []
+    let line: u64 = 0
+    for raw in config.lines() {
+        line += 1
+        if line > 8192 { fail .Size }
+        let .Some(d) = directive(raw, line)? else { continue }
+        if d.key == "host" {
+            let words = d.words ?? fail ParseError.HostRule(line)
+            if !host_words(words) { fail .HostRule(line) }
+            for p in words {
+                if !p.starts_with("!") && !p.contains("*") && !p.contains("?") && !names.contains(p) && applies(words, p) {
+                    if names.len() == 512 { fail .Size }
+                    names.push(p.clone())
+                }
+            }
+        }
+        rules.push(move d)
+    }
+    let rows: Vec<Candidate> = []
+    for name in names { rows.push(evaluate(name, rules)) }
+    move rows
+}

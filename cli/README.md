@@ -16,6 +16,12 @@ bash cli/check.sh
 
 The last line returns 255: **mybox is not paired. Nothing ran.** Check the name or use `shh pair mybox` with a pairing build. `shh` never treats a typo as a network address, falls back to SSH, or changes any SSH files. Build outputs stay in `build/`. Do not replace an installed `shh`; if the name is taken, use the explicit path.
 
+## Bring one SSH name over (Linux)
+
+Run `shh import` to list names from `~/.ssh/config`. This changes nothing. Run `shh import NAME` to save one hint in `~/.shh-imports`. It cannot replace a hint and does not pair the name. SHH does not read included files, keys, or the system SSH settings. It refuses symbolic links and unsafe or foreign-owned settings. It names ignored settings, such as `IdentityFile` and `ServerAliveInterval`, without opening their files. Host patterns and negations apply in file order. The first matching value wins for an address, user or port. `Match all` is supported; other `Match` rules can make the target uncertain. An active `Include`, `ProxyJump`, `ProxyCommand`, hostname expansion or an unknown setting can make a name unavailable. SHH does not try a different target instead.
+
+Run `shh pair NAME` with an invitation from the intended host. The address must match the imported IP. If the hint is a name rather than an IP, SHH shows both the name and the invitation's IP without looking up the name. Check both on the host. Only if they refer to the same machine, use `shh pair NAME --confirm-address IP`. The invitation supplies the SHH port; the SSH port is only for reference. SHH signs in as the account running SHH on the host. The invitation does not say which account that is, so check the account on the host. After pairing, only the saved pairing decides where to connect. Editing SSH settings cannot change it.
+
 ## Pair for a specific job
 
 Start `shhd --listen 127.0.0.1:0` as an ordinary account in a disposable environment. In another trusted console on the host run `shhd invite --allow exec`. Copy the whole invitation privately. On the client run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing name cannot be replaced. If pairing was interrupted, check `shhd devices` before requesting another invitation.
