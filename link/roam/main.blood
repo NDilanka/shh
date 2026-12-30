@@ -1,7 +1,7 @@
 namespace roam
 
 priv fn server(root: str) needs { std.os.Libc, std.sys.Stdio, handshake.OpenSSL, quic.Native,
-    std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.os.Errno, std.sys.IoError, handshake.Error, quic.Error, std.Malformed } {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.os.Errno, std.sys.IoError, handshake.Error, quic.Error, std.Malformed } {
     let host = "10.77.0.2"
     let machine = handshake.start(root, host, 0)?
     let cfg = quic.ServerConfig {

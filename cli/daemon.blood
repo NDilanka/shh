@@ -5,7 +5,7 @@ priv fn host_error(message: str) -> u8 needs { std.sys.Stdio } {
     255
 }
 
-priv fn revoke_access(root: str, device: str) -> link.Revocation needs { std.os.Libc }
+priv fn revoke_access(root: str, device: str) -> link.Revocation needs { std.os.Libc, handshake.OpenSSL, std.sys.Random }
     fails { std.os.Errno, handshake.Error } {
     private_dir(root)?
     let lock = registry_lock(root)?
@@ -53,6 +53,8 @@ Experiment only. Private test networks only.
         if !shell.starts_with("/") { return host_error("expected an absolute account shell. Nothing started.") }
         let started: Option<()> = try { listen(root, shell, address[0], port.to_u16(), limit.to_i32()) catch {
             handshake.Error.Busy => return host_error("identity store busy. Service did not start. Try again."),
+            handshake.Error.UnverifiedRegistry => return host_error(
+                "saved permissions do not match a valid registry. No registry was replaced. Keep the epoch and staged files. On the host, restore only a verified current snapshot matching the saved epoch guard. If none is available, stop and get help."),
             _ => ?,
         } }
         if started.is_none() { return host_error("cannot serve. Check for an existing daemon, private state permissions and the listen address.") }

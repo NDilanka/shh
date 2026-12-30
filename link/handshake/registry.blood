@@ -1,0 +1,217 @@
+namespace handshake
+
+priv const LEGACY_LIMIT: u64 = 4_194_304
+// Compact v1 devices can also acquire the default grant fields on encoding.
+priv const REGISTRY_LIMIT: u64 = 3 * LEGACY_LIMIT
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Offer {
+    priv hash: str
+    priv grant: Grant
+    priv issued: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Registry {
+    priv machine: Machine
+    priv host: str
+    priv port: u16
+    priv devices: Vec<Device>
+    priv offers: Vec<Offer>
+    priv policy_epoch: u64
+    priv policy_id: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EpochGuard {
+    priv number: u64
+    priv policy_id: str
+    priv staged_digest: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyRegistry {
+    priv machine: Machine
+    priv host: str
+    priv port: u16
+    priv devices: Vec<LegacyDevice>
+    priv offers: Vec<Offer>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyDevice {
+    priv id: str
+    priv grant: Grant
+    priv generation: u64
+    priv last_used: i64
+    priv revoked: bool
+    priv pending: bool
+}
+
+priv fn read_epoch(root: str) -> Option<EpochGuard> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(raw) = read_bytes("$root.epoch", 256)? else { return .None }
+    let epoch = std.json.decode_bytes<EpochGuard>(raw) catch { _ => fail Error.Refused }
+    if epoch.number == 0 || !hex_text(epoch.policy_id, 32) || !hex_text(epoch.staged_digest, 64) { fail .Refused }
+    .Some(epoch)
+}
+
+priv fn hex_text(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    for c in text.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn matches_epoch(state: Registry, epoch: EpochGuard) -> bool {
+    state.policy_epoch == epoch.number && state.policy_id == epoch.policy_id
+}
+
+priv fn decode_registry(raw: [u8]) -> Registry fails { Error } {
+    if raw.len() < 5 || !raw[0..3].eq(b"[2,") || raw[raw.len() - 1] != ']' { fail .Refused }
+    let state = std.json.decode_bytes<Registry>(raw[3..raw.len() - 1]) catch { _ => fail Error.Refused }
+    if state.policy_epoch == 0 || !hex_text(state.policy_id, 32) { fail .Refused }
+    for device in state.devices {
+        if device.route_revision == 0 { fail .Refused }
+        check_routes(device.grant)?
+    }
+    for offer in state.offers {
+        check_grant(offer.grant)?
+    }
+    move state
+}
+
+priv fn installed_registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(raw) = read_bytes("$root/host.json", REGISTRY_LIMIT)? else { fail .Refused }
+    decode_registry(raw)?
+}
+
+priv fn registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let state = installed_registry(root)?
+    let .Some(epoch) = read_epoch(root)? else { fail .Refused }
+    if !matches_epoch(state, epoch) { fail .Refused }
+    move state
+}
+
+priv fn writer_holds(fd: view std.os.Fd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.flock(fd, .SharedNonBlocking)?; false } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { true } else { fail std.os.Errno { code } }
+        },
+    }
+}
+
+priv fn live_registry(root: str, epoch: EpochGuard) -> Option<Registry>
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let found = open_record("$root/host.next")?
+    let .Some(fd) = move found else { return .None }
+    defer std.os.close_quiet(move fd)
+    if !writer_holds(fd)? { return .None }
+    let state = decode_registry(read_record_fd(fd, REGISTRY_LIMIT)?)?
+    // The lock is on these exact bytes, not on a reusable transaction lock.
+    if !matches_epoch(state, epoch) || !writer_holds(fd)? { return .None }
+    .Some(move state)
+}
+
+priv fn effective_registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std.os.Errno } {
+    loop {
+        let .Some(epoch) = read_epoch(root)? else { fail .Refused }
+        if live_registry(root, epoch)? is .Some(state) { return move state }
+        let installed = installed_registry(root)?
+        if matches_epoch(installed, epoch) { return move installed }
+        // Only retry when the epoch advanced across our reads.
+        let .Some(latest) = read_epoch(root)? else { fail .Refused }
+        if matches_epoch(installed, latest) { return move installed }
+        if latest.number <= epoch.number { fail .Refused }
+    }
+}
+
+priv fn promote_stage(root: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.rename_bytes("$root/host.next", "$root/host.json")?
+    std.os.sync_dir(root)?
+}
+
+priv fn recover_registry(root: str, epoch: EpochGuard) -> Registry
+    needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    let found = open_record("$root/host.next")?
+    let .Some(fd) = move found else { fail .Refused }
+    defer std.os.close_quiet(move fd)
+    check_file(fd.fstat()?)?
+    let raw = read_record_fd(fd, REGISTRY_LIMIT)?
+    if std.enc.hex_str(digest(raw)?) != epoch.staged_digest { fail .Refused }
+    let state = decode_registry(raw)?
+    if !matches_epoch(state, epoch) { fail .Refused }
+    // Startup already holds the identity lock. Do not mark an unverified
+    // stage as live while checking its digest.
+    std.os.flock(fd, .ExclusiveNonBlocking)?
+    promote_stage(root)?
+    move state
+}
+
+priv fn startup_registry(root: str) -> Option<Registry> needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    if read_epoch(root)? is .Some(epoch) {
+        let installed: Option<Registry> = try installed_registry(root)
+        match move installed {
+            .Some(state) => {
+                if matches_epoch(state, epoch) { return .Some(move state) }
+            },
+            .None => (),
+        }
+        return .Some(recover_registry(root, epoch)?)
+    }
+    let .Some(raw) = read_bytes("$root/host.json", LEGACY_LIMIT)? else { return .None }
+    let legacy = std.json.decode_bytes<LegacyRegistry>(raw) catch { _ => fail Error.Refused }
+    let LegacyRegistry { machine, host, port, devices: old, .. } = move legacy
+    let devices: Vec<Device> = Vec.with_capacity(old.len())
+    for device in old {
+        if device.grant.jump.is_some() || device.grant.forwarding.is_some() { fail .Refused }
+        devices.push(Device {
+            id: device.id.clone(), grant: device.grant.clone(), generation: device.generation,
+            last_used: device.last_used, revoked: device.revoked, pending: device.pending,
+            route_revision: 1, route_pending: false,
+        })
+    }
+    .Some(Registry {
+        machine: move machine, host: move host, port, devices: move devices, offers: [],
+        policy_epoch: 0, policy_id: "",
+    })
+}
+
+priv fn encode_registry(state: Registry) -> str fails { Error } {
+    let payload = std.json.encode(state)
+    let text = "[2,$payload]"
+    if text.len() > REGISTRY_LIMIT { fail .Refused }
+    move text
+}
+
+priv fn persist_metadata(root: str, state: Registry)
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    std.os.save_atomic("$root/host.json", encode_registry(state)?)?
+}
+
+priv fn persist_registry(root: str, mut state: Registry)
+    needs { std.os.Libc, OpenSSL, std.sys.Random } fails { Error, std.os.Errno } {
+    if state.policy_epoch == std.u64.MAX { fail .Refused }
+    let token = std.sys.Random.bytes(16)?
+    if token.len() != 16 { fail .Refused }
+    state.policy_epoch += 1
+    state.policy_id = std.enc.hex_str(token)
+    let text = encode_registry(state)?
+    let guard = EpochGuard {
+        number: state.policy_epoch, policy_id: state.policy_id.clone(), staged_digest: std.enc.hex_str(digest(text)?),
+    }
+    // Stage a complete snapshot before publishing its epoch. A reader can
+    // use it during the write, but not after the writer's lock disappears.
+    let next = "$root/host.next"
+    std.os.save_atomic(next, text)?
+    let lock = std.os.lock_file(next)?
+    defer std.os.close_quiet(move lock)
+    check_file(lock.fstat()?)?
+    std.os.save_atomic("$root.epoch", std.json.encode(guard))?
+    promote_stage(root)?
+}

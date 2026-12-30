@@ -1,21 +1,28 @@
 namespace handshake
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Machine {
     pub seed: Vec<u8>
     pub der: Vec<u8>
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Grant {
     pub label: str = ""
     pub rights: Vec<str> = []
     pub read_root: str = ""
     pub write_root: str = ""
     pub target: str = ""
+    @std.Json(omit_empty)
+    pub jump: Option<JumpGrant> = .None
+    @std.Json(omit_empty)
+    pub forwarding: Option<Vec<ForwardEntry>> = .None
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Device {
     pub id: str
     pub grant: Grant
@@ -23,6 +30,8 @@ pub struct Device {
     pub last_used: i64
     pub revoked: bool
     pub pending: bool
+    pub route_revision: u64
+    pub route_pending: bool
 }
 
 pub fn Device.principal(d: Device) -> link.Principal {
@@ -32,45 +41,33 @@ pub fn Device.principal(d: Device) -> link.Principal {
     }
 }
 
-@derive(std.Json)
-priv struct Offer {
-    priv hash: str
-    priv grant: Grant
-    priv issued: i64
-}
-
-@derive(std.Json)
-priv struct Registry {
-    priv machine: Machine
-    priv host: str
-    priv port: u16
-    priv devices: Vec<Device>
-    priv offers: Vec<Offer>
-}
-
-priv fn registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std.os.Errno } {
-    let .Some(data) = read_record<Registry>("$root/host.json")? else { fail .Refused }
-    move data
-}
-
-pub fn start(root: str, host: str, port: u16) -> Machine needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
+pub fn start(root: str, host: str, port: u16) -> Machine
+    needs { std.os.Libc, OpenSSL, std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
     let _ = private_address(host, port)?
     let lock = locked(root)?
     defer std.os.close_quiet(move lock)
-    let saved = read_record<Registry>("$root/host.json")?
+    let saved = startup_registry(root) catch {
+        Error.Refused => fail Error.UnverifiedRegistry,
+        e => fail e,
+    }
     let state: Registry = match move saved {
         .Some(prior) => move prior,
         .None => {
             let seed = random_key()?
             let der = leaf(seed)?
             let machine = Machine { seed: seed.into_vec(), der: der.into_vec() }
-            Registry { machine, host: "", port: 0, devices: [], offers: [] }
+            Registry { machine, host: "", port: 0, devices: [], offers: [], policy_epoch: 0, policy_id: "" }
         },
     }
     state.host = host.clone()
     state.port = port
+    let invalidated = !state.offers.is_empty()
     state.offers.clear()
-    persist("$root/host.json", state)?
+    if invalidated || state.policy_epoch == 0 {
+        persist_registry(root, mut state)?
+    } else {
+        persist_metadata(root, state)?
+    }
     state.machine.clone()
 }
 
@@ -81,7 +78,7 @@ pub fn set_port(root: str, port: u16) needs { std.os.Libc, std.sys.Clock } fails
     let state = registry(root)?
     if state.port != 0 { fail .Refused }
     state.port = port
-    persist("$root/host.json", state)?
+    persist_metadata(root, state)?
 }
 
 priv fn check_grant(g: Grant) fails { Error } {
@@ -93,16 +90,21 @@ priv fn check_grant(g: Grant) fails { Error } {
             "exec" | "terminal" | "attach.read" | "attach.write" | "review" | "decide" => (),
             "file.read" => if !g.read_root.starts_with("/") || g.read_root.contains("\0") { fail .Refused },
             "file.write" => if !g.write_root.starts_with("/") || g.write_root.contains("\0") { fail .Refused },
-            "forward.local" | "forward.reverse" | "forward.dynamic" | "forward.unix" | "jump" =>
-                if g.target.is_empty() || g.target.contains("\0") { fail .Refused },
+            "forward.local" => if g.target.is_empty() && g.forwarding.is_none() { fail .Refused },
+            "forward.reverse" | "forward.dynamic" | "forward.unix" =>
+                if g.forwarding.is_none() { fail .Refused },
+            "jump" => if g.jump.is_none() { fail .Refused },
             _ => fail .Refused,
         }
     }
+    if g.target.contains("\0") { fail .Refused }
+    check_routes(g)?
 }
 
 priv fn usable(o: Offer, now: i64) -> bool { now >= o.issued && now - o.issued < 300 }
 
-pub fn invite(root: str, grant: Grant) -> str needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
+pub fn invite(root: str, grant: Grant) -> str
+    needs { std.os.Libc, OpenSSL, std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
     check_grant(grant)?
     let lock = locked(root)?
     defer std.os.close_quiet(move lock)
@@ -122,25 +124,25 @@ pub fn invite(root: str, grant: Grant) -> str needs { std.os.Libc, OpenSSL, std.
     e.bytes(data.machine.der)
     e.bytes(secret)
     let text = std.enc.base64_str(e.finish(), .UrlNoPad)
-    persist("$root/host.json", data)?
+    persist_registry(root, mut data)?
     "shh1:$text"
 }
 
 /// Sign-in and enrollment are different operations. None is a committed
 /// enrollment, never an authenticated work session.
 pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
-    needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
-    let lock = lock_now(root)?
+    needs { std.os.Libc, OpenSSL, std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let found = try_locked(root)?
+    let .Some(lock) = move found else { return .Some(sign_in_during_policy_write(root, credentials)?) }
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
-    if !credentials.machine.eq(data.machine.der) || credentials.key.len() != 32 { fail .Refused }
-    let id = std.enc.hex_str(digest(credentials.key)?)
+    let id = credential_id(data, credentials)?
     let now = std.sys.Clock.wall().ns / 1000000000
     for i in 0..data.devices.len() {
         if data.devices[i].id == id {
             if data.devices[i].revoked || !credentials.invite.is_empty() { fail .Refused }
             data.devices[i].last_used = now
-            persist("$root/host.json", data)?
+            persist_metadata(root, data)?
             return .Some(data.devices[i].clone())
         }
     }
@@ -149,15 +151,43 @@ pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
     for i in 0..data.offers.len() {
         if usable(data.offers[i], now) && data.offers[i].hash == hash {
             let offer = data.offers.remove(i) ?? { fail Error.Refused }
+            check_grant(offer.grant)?
             let generation = data.devices.len() + 1
             data.devices.push(Device {
                 id: id.clone(), grant: offer.grant.clone(), generation,
-                last_used: now, revoked: false, pending: false,
+                last_used: now, revoked: false, pending: false, route_revision: 1, route_pending: false,
             })
             // Consumption and membership are one synced replacement under
             // the same lock, with no acceptance before the directory flush.
-            persist("$root/host.json", data)?
+            persist_registry(root, mut data)?
             return .None
+        }
+    }
+    fail .Refused
+}
+
+priv fn credential_id(state: Registry, credentials: Credentials) -> str needs { OpenSSL } fails { Error } {
+    if !credentials.machine.eq(state.machine.der) || credentials.key.len() != 32 { fail .Refused }
+    std.enc.hex_str(digest(credentials.key)?)
+}
+
+priv fn sign_in_during_policy_write(root: str, credentials: Credentials) -> Device
+    needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
+    if !credentials.invite.is_empty() { fail .Busy }
+    let .Some(epoch) = read_epoch(root)? else { fail .Busy }
+    let .Some(state) = live_registry(root, epoch)? else { fail .Busy }
+    let old = installed_registry(root)?
+    if old.policy_epoch >= epoch.number { fail .Busy }
+    if old.policy_epoch + 1 != epoch.number { fail .Refused }
+    let id = credential_id(state, credentials)?
+    // Omit last_used during this write. A pending enrollment cannot sign in
+    // before its membership is committed, and a pending removal is denied now.
+    for device in state.devices {
+        if device.id != id || device.revoked { continue }
+        for previous in old.devices {
+            if previous.id == id && previous.generation == device.generation && !previous.revoked {
+                return device.clone()
+            }
         }
     }
     fail .Refused
@@ -182,7 +212,7 @@ pub fn current(root: str, principal: link.Principal) -> Device needs { std.os.Li
     directory(root, false) catch { _ => fail Error.Refused }
     // Writers replace the entire file atomically. Read a fresh snapshot, not
     // the transaction lock: an offline lock holder cannot park the network.
-    let data = registry(root) catch { _ => fail Error.Refused }
+    let data = effective_registry(root) catch { _ => fail Error.Refused }
     for d in data.devices {
         if d.id == principal.device && d.generation == principal.generation && !d.revoked {
             return d.clone()
@@ -191,7 +221,8 @@ pub fn current(root: str, principal: link.Principal) -> Device needs { std.os.Li
     fail .Refused
 }
 
-pub fn remove(root: str, id: str) -> link.Revocation needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn remove(root: str, id: str) -> link.Revocation
+    needs { std.os.Libc, OpenSSL, std.sys.Random } fails { Error, std.os.Errno } {
     let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
@@ -201,7 +232,7 @@ pub fn remove(root: str, id: str) -> link.Revocation needs { std.os.Libc } fails
                 data.devices[i].revoked = true
                 data.devices[i].pending = true
                 data.offers.clear()
-                persist("$root/host.json", data)?
+                persist_registry(root, mut data)?
             }
             return link.Revocation { device: id.clone(), generation: data.devices[i].generation }
         }
@@ -209,14 +240,17 @@ pub fn remove(root: str, id: str) -> link.Revocation needs { std.os.Libc } fails
     fail .Refused
 }
 
-pub fn completed(root: str, removal: link.Revocation) needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn completed(root: str, removal: link.Revocation) needs { std.os.Libc, OpenSSL, std.sys.Random } fails { Error, std.os.Errno } {
     let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let data = registry(root)?
     for i in 0..data.devices.len() {
         if data.devices[i].id == removal.device && data.devices[i].generation == removal.generation && data.devices[i].revoked {
-            data.devices[i].pending = false
-            persist("$root/host.json", data)?
+            if data.devices[i].pending || data.devices[i].route_pending {
+                data.devices[i].pending = false
+                data.devices[i].route_pending = false
+                persist_registry(root, mut data)?
+            }
             return
         }
     }

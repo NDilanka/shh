@@ -16,7 +16,7 @@ pub fn Peer.new(id: u64) -> Peer {
 /// Use on StreamReadable. None means no work may be dispatched; a paired
 /// peer must always reconnect before it can request a feature.
 pub fn Peer.readable(mut p: Peer, mut server: quic.Server, stream: quic.StreamId, root: str, machine: Machine)
-    -> Option<link.Principal> needs { quic.Native, OpenSSL, std.sys.Clock, std.os.Libc }
+    -> Option<link.Principal> needs { quic.Native, OpenSSL, std.sys.Clock, std.os.Libc, std.sys.Random }
     fails { Error, quic.Error, std.os.Errno } {
     if !stream.is_client_initiated() || !stream.is_bidirectional() { fail .Refused }
     if stream.raw() != 0 {

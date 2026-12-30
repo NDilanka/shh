@@ -144,7 +144,7 @@ priv fn pending_workers(root: str, removal: link.Revocation) -> Vec<str>
 }
 
 priv fn stop_terminals(root: str, removal: link.Revocation) -> Vec<str>
-    needs { std.sys.Fs, std.os.Libc, term.Sys } fails { std.sys.IoError, std.os.Errno, handshake.Error } {
+    needs { std.sys.Fs, std.os.Libc, term.Sys, handshake.OpenSSL, std.sys.Random } fails { std.sys.IoError, std.os.Errno, handshake.Error } {
     let lock = registry_lock(root)?
     defer std.os.close_quiet(move lock)
     let pending: Vec<str> = []

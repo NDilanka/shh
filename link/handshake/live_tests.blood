@@ -2,7 +2,7 @@ namespace handshake
 
 priv fn exercise_host(root: str, machine: Machine, cfg: quic.ServerConfig, ready: std.sync.Channel<u64>,
     stop: std.sync.Atomic<u64>, revoking: std.sync.Channel<link.Revocation>) -> u64
-    needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { quic.Error } {
+    needs { std.os.Libc, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { quic.Error } {
     let s = quic.Server.bind(std.sys.SocketAddr.localhost(0), cfg) catch {
         e => { let _ = ready.send(0); fail e }
     }
@@ -55,7 +55,7 @@ priv fn check_live(mut c: quic.Client) needs { quic.Native, std.sys.Net, std.sys
 test "live enrollment, fresh sign-in and selective device removal" {
     if !std.os.linux() { return }
     provide { OpenSSL, quic.Native, std.os.Libc, LinuxStore, std.sys.SystemFs,
-        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new_in("/tmp", "shh-live")?
         defer temp.close_quiet()
         let root = temp.path()

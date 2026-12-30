@@ -11,13 +11,13 @@ Package {
     caps: [.Env, .Net, .Stdio, .Process, .Random, .Fs, .Clock, .Scheduler, .Tty]
     deps: [
         Dep { name: "link", caps: [.Net] },
-        Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true },
+        Dep { name: "handshake", caps: [.Net, .Clock, .Fs, .Random], allow_ffi: true },
         Dep { name: "quic", caps: [.Net, .Clock, .Fs], allow_ffi: true },
         Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },
         Dep { name: "term", caps: [.Net, .Env, .Stdio, .Random, .Process, .Fs, .Scheduler, .Clock], allow_ffi: true },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
-        Dep { name: "winstore", caps: [.Net, .Clock, .Fs], allow_ffi: true },
+        Dep { name: "winstore", caps: [.Net, .Clock, .Fs, .Random], allow_ffi: true },
         Dep { name: "winstream", caps: [.Net], allow_ffi: true },
         Dep { name: "files", caps: [.Net], allow_ffi: true },
     ]

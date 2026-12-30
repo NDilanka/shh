@@ -45,7 +45,7 @@ test "a pending generation retains its reservation until cleanup completes" {
     for generation in 1..18 {
         devices.push(handshake.Device {
             id: "fixture-$generation", generation, grant: handshake.Grant {}, last_used: 0,
-            revoked: generation == 1, pending: generation == 1,
+            revoked: generation == 1, pending: generation == 1, route_revision: 1, route_pending: false,
         })
     }
     let before = guaranteed(devices)
