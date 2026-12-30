@@ -1,6 +1,10 @@
-# Windows connection checks
+# Windows client preview
 
 **Experimental, not reviewed for security. Do not use on real machines.** These are developer checks on Windows x64, not a downloadable `shh.exe`.
+
+The [paired client workflow](../.github/workflows/windows-paired.yml) builds `remote.windows.main` as a native Windows executable. It supports pairing, command and status requests, and terminal create, list and attach. It keeps records in protected Local AppData, not `HOME`, and needs a real local console for interactive terminals. Copy, copy comparison and forwarding stop locally with no request sent. There is no Windows daemon in this preview.
+
+The paired test partner binds only to loopback. It signs in the client and checks binary command I/O and terminal protocol frames, but does not execute programs or run a shell. The console checks cover synthetic input, a resize and restoration. Neither check proves a Windows-to-Linux session, a physical Windows Terminal session or recovery after sleep.
 
 The [Windows probe](../.github/workflows/windows-probe.yml) checks plain Blood, a Win32 console and the same [live SHH connection test](../link/handshake/identity_tests.blood) as Linux. The server and client bind to IPv4 loopback on OS-assigned ports. No real device credentials are needed.
 
@@ -21,6 +25,18 @@ $env:BLOOD_CACHE_DIR = "$cache\cache"
 blood pkg fetch
 blood test --engine native link/handshake/identity_tests.blood
 ```
+
+For the client fixture, use a throwaway Windows runner account with no existing SHH directory. From the same developer PowerShell:
+
+```powershell
+blood build remote.windows.main -o "$cache\shh.exe"
+blood build storeprobe.peer.main -o "$cache\peer.exe"
+python win/cli_tests.py "$cache\shh.exe"
+python win/paired_tests.py "$cache\shh.exe" "$cache\peer.exe"
+python win/paired_terminal.py "$cache\shh.exe" "$cache\peer.exe"
+```
+
+Keep the executable at its explicit test path. Do not replace an installed `shh` or `ssh`.
 
 `native.ps1` verifies both archives against [the shared pins](../link/quic/SHA256SUMS), builds OpenSSL 3.5.10 and ngtcp2 1.27.1 including its OpenSSL backend, checks for X25519MLKEM768, and prepends `pin\bin` to the current process's PATH. It stages both licenses in `pin`. No system installation. Use a fresh checkout for each build. This test build disables OpenSSL assembly and is not a performance baseline.
 

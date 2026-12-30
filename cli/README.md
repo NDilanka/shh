@@ -1,6 +1,6 @@
 # `shh` and `shhd` on Linux
 
-**Experiment. Not reviewed for security. Do not use on real machines.** Use disposable accounts and data on closed test networks only. This trial uses [QUIC](../link/handshake/README.md), not SSH. Remote commands and terminals control the account. This is not a Windows login client.
+**Experiment. Not reviewed for security. Do not use on real machines.** Use disposable accounts and data on closed test networks only. This trial uses [QUIC](../link/handshake/README.md), not SSH. Remote commands and terminals control the account. See the [separate Windows client preview](../win/README.md) for native Windows tests and limits.
 
 ## Try the preview
 

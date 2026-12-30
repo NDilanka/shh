@@ -5,7 +5,7 @@ test "only current grantees can observe or take over an existing session" {
         let worker = link.Worker { id: "job", owner: "owner", generation: 1, socket: "unused", kind: "terminal" }
         let a = link.Access { worker, share: .Read, grantee: "guest", generation: 3 }
         let p = link.Principal { device: "guest", generation: 3, rights: ["attach.read", "attach.write", "terminal"] }
-        let c = Client { mode: .Attach, session: "job", tty: -1 }
+        let c = ClientState { mode: .Attach, session: "job" }
         let (client, host) = link.pair()?
         defer client.close()
         defer host.close()
@@ -34,7 +34,7 @@ test "only current grantees can observe or take over an existing session" {
 }
 
 test "partial PTY receipt keeps only bytes the worker did not accept" {
-    let c = Client { mode: .Attach, session: "job", tty: -1 }
+    let c = ClientState { mode: .Attach, session: "job" }
     c.acknowledged = 10
     c.sent = 16
     c.typed.push_str("abcdef")

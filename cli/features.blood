@@ -7,7 +7,8 @@ priv enum Feature {
     Ports(forward.Ports)
 }
 
-priv fn Feature.close(move f: Feature) needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix } {
+priv fn Feature.close(move f: Feature)
+    needs { term.Tty, term.Sys, std.sys.Stdio, forward.Posix, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     match move f {
         .Terminal(t) => t.close(),
         .Ports(p) => p.close(),
@@ -15,7 +16,7 @@ priv fn Feature.close(move f: Feature) needs { term.Tty, term.Sys, std.sys.Stdio
     }
 }
 
-priv fn Feature.opener(f: Feature) -> (str, Vec<u8>) needs { term.Sys } {
+priv fn Feature.opener(f: Feature) -> (str, Vec<u8>) needs { term.Sys, terminal.HostSys, std.os.Libc } {
     match f {
         .Sessions(_) => ("attach", std.bytes.of_str("list-v1")),
         .Terminal(t) => t.opener(),
@@ -43,7 +44,8 @@ priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuat
 }
 
 priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuation
-    needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+    needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
     let active = std.mem.replace(mut f, .Sessions(false))
     match move active {
         .Sessions(detached) => {
@@ -58,6 +60,8 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
             move result
         },
         .File(p) => {
+            // Exclude the Linux-only file FFI from the Windows executable.
+            if std.os.target() is .Windows { return .Unknown }
             let result: Option<link.Continuation> = try { files.run(mut p, mut stream) catch {
                 files.Error.Changed => {
                     .Done { status: error(files.message(.Changed)) }
@@ -72,6 +76,7 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream) -> link.Continuatio
             result ?? .Unknown
         },
         .Ports(p) => {
+            if std.os.target() is .Windows { p.close(); return .Unknown }
             let result = forward.run_ports(mut p, mut stream, -1) { _port => () }
             let old = std.mem.replace(mut f, .Ports(move p))
             old.close()
@@ -94,7 +99,8 @@ priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, lo
 
 priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>)
     -> link.Continuation needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
-        std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc }
+        std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native }
     fails { std.sys.IoError } {
     let ready = std.sync.Channel.new<bool>(1)
     defer ready.release()
@@ -153,7 +159,8 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
 
 priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
-        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
     defer f.close()
     let (kind, params) = f.opener()
     loop {
@@ -177,7 +184,8 @@ priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAd
 
 priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
-        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc } {
+        std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
+        terminal.HostSys, std.os.ExitCleanup, std.sys.Env, winconsole.Native } {
     let f: Feature = match cmd.action {
         .List => .Sessions(false),
         .Terminal | .Attach(_) => {
