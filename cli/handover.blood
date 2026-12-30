@@ -1,0 +1,168 @@
+namespace remote
+
+priv struct ClaimQuery {
+    priv request: files.CancelRequest
+    priv slot: u64
+    priv issued: u64
+    priv expires: u64
+}
+
+@derive(Copy)
+priv struct ClaimReply {
+    priv claimant: u64
+    priv issued: u64
+    priv result: files.CancelResult
+}
+
+priv struct Fenced {
+    priv query: ClaimQuery
+    priv stream: quic.StreamId
+    priv deadline: u64
+    priv replied: bool = false
+}
+
+priv layer UploadHandover(claims: std.sync.Channel<ClaimQuery>, reply: std.sync.Channel<ClaimReply>, slot: u64)
+    : files.Handover needs { std.sys.Clock } {
+    fn cancel_if_silent(request: files.CancelRequest) -> files.CancelResult {
+        let issued = std.sys.Clock.now()
+        let expires = std.num.min(issued + 2_000_000_000, request.expires_ns)
+        if expires <= issued { return .Unconfirmed }
+        let query = ClaimQuery { request, slot, issued, expires }
+        if !(claims.try_send(move query) is .Ok(_)) { return .Unconfirmed }
+        let end = expires + request.drain_ns
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= end { return .Unconfirmed }
+            let .Ok(answer) = reply.recv_timeout(end - now) else { return .Unconfirmed }
+            if answer.claimant == request.claimant.handler && answer.issued == issued { return answer.result }
+        }
+    }
+}
+
+priv fn reply_claim(replies: Vec<std.sync.Channel<ClaimReply>>, q: ClaimQuery, result: files.CancelResult) {
+    let _ = replies[q.slot].try_send(ClaimReply { claimant: q.request.claimant.handler, issued: q.issued, result })
+}
+
+priv fn drain_for_claim(mut server: quic.Server) -> bool needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    for _ in 0..4 {
+        let received: Option<quic.Drained> = try server.drain_rx_now(256)
+        let .Some(drained) = received else { return false }
+        if drained.empty { return true }
+    }
+    false
+}
+
+priv fn exact(run: Running, want: files.Attempt) -> bool {
+    run.peer == want.connection && run.stream.raw() == want.stream && run.attempt == want.handler
+}
+
+priv fn live_job(running: Vec<Running>, want: files.Attempt) -> Option<u64> {
+    for i in 0..running.len() {
+        if exact(running[i], want) && !running[i].task.is_finished() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn open_lane(lanes: Vec<Lane>, want: files.Attempt, accept_fin: bool) -> Option<u64> {
+    for i in 0..lanes.len() {
+        if lanes[i].peer == want.connection && lanes[i].id.raw() == want.stream && lanes[i].attempt == want.handler &&
+            (accept_fin || !lanes[i].finished) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Authorize before sampling; the loop does no I/O between the final samples and the fence.
+priv fn silence(old: u64, claimant: u64, now: u64, expires: u64, quiet: u64) -> Option<files.CancelResult> {
+    if now >= expires || now < claimant || now < old || now - claimant > 2_000_000_000 {
+        return .Some(.Unconfirmed)
+    }
+    if now - old < quiet { return .Some(.Active) }
+    .None
+}
+
+priv fn confirm(mut server: quic.Server, peers: Map<u64, handshake.Peer>,
+    active: Map<u64, link.Principal>, running: Vec<Running>, mut lanes: Vec<Lane>, writers: files.Writers,
+    mut fenced: Map<u64, Fenced>, q: ClaimQuery) -> Option<files.CancelResult>
+    needs { quic.Native, std.sys.Clock, std.sys.Net } {
+    let r = q.request
+    if r.old.connection == r.claimant.connection || fenced.contains(r.old.handler) { return .Some(.Unconfirmed) }
+    let .Some(old) = live_job(running, r.old) else { return .Some(.Unconfirmed) }
+    let .Some(claimant) = live_job(running, r.claimant) else { return .Some(.Unconfirmed) }
+    if running[claimant].slot != q.slot || !(running[old].kind is .Work) ||
+        !peers.contains(r.old.connection) || !peers.contains(r.claimant.connection) { return .Some(.Unconfirmed) }
+    let .Some(before) = active.lookup(r.old.connection) else { return .Some(.Unconfirmed) }
+    let .Some(who) = active.lookup(r.claimant.connection) else { return .Some(.Unconfirmed) }
+    if before.device != who.device || before.generation != who.generation { return .Some(.Unconfirmed) }
+    let .Some(i) = open_lane(lanes, r.old, true) else { return .Some(.Unconfirmed) }
+    if open_lane(lanes, r.claimant, false).is_none() { return .Some(.Unconfirmed) }
+    let .Some(old_rx) = (server.last_authenticated_rx_ns(r.old.connection) ?? .None) else {
+        return .Some(.Unconfirmed)
+    }
+    let .Some(claim_rx) = (server.last_authenticated_rx_ns(r.claimant.connection) ?? .None) else {
+        return .Some(.Unconfirmed)
+    }
+    let now = std.sys.Clock.now()
+    let result = silence(old_rx, claim_rx, now, q.expires, r.quiet_ns)
+    if result.is_some() { return result }
+    if !files.fence(writers, r) { return .Some(.Unconfirmed) }
+    let stream = lanes[i].id
+    let .Ok(lane) = move (try lanes.remove(i)) else { return .Some(.Unconfirmed) }
+    drop_lane(move lane)
+    fenced.insert(r.old.handler, Fenced { query: q.clone(), stream, deadline: now + r.drain_ns })
+    .None
+}
+
+priv fn expire_claims(mut fenced: Map<u64, Fenced>, replies: Vec<std.sync.Channel<ClaimReply>>, now: u64) {
+    let ids = fenced.keys_view().to_vec()
+    for id in ids {
+        let .Some(f) = fenced.remove(id) else { continue }
+        if !f.replied && now >= f.deadline {
+            reply_claim(replies, f.query, .Unconfirmed)
+            f.replied = true
+        }
+        fenced.insert(id, move f)
+    }
+}
+
+priv fn stopped(mut server: quic.Server, mut running: Vec<Running>, mut limits: Limits,
+    peers: Map<u64, handshake.Peer>, lanes: Vec<Lane>, replies: Vec<std.sync.Channel<ClaimReply>>,
+    f: Fenced, now: u64) -> bool needs { quic.Native } {
+    let r = f.query.request
+    // A RESET_STREAM only asserts supersession after the joined task has closed every descriptor.
+    server.stream_reset(r.old.connection, f.stream, files.SUPERSEDED_RESET) ?? ()
+    server.stream_stop_sending(r.old.connection, f.stream, files.SUPERSEDED_RESET) ?? ()
+    if f.replied { return false }
+    if now >= f.deadline || !peers.contains(r.claimant.connection) || open_lane(lanes, r.claimant, false).is_none() {
+        reply_claim(replies, f.query, .Unconfirmed)
+        return false
+    }
+    let .Some(i) = live_job(running, r.claimant) else {
+        reply_claim(replies, f.query, .Unconfirmed)
+        return false
+    }
+    let transferred = false
+    if running[i].kind is .Handover {
+        if !replace_lease(mut limits.work, r.old.handler, r.claimant.handler) {
+            reply_claim(replies, f.query, .Unconfirmed)
+            return false
+        }
+        release(mut limits, .Handover, r.claimant.handler)
+        running[i].kind = .Work
+        transferred = true
+    }
+    reply_claim(replies, f.query, .Stopped)
+    transferred
+}
+
+test "handover checks the requested silence and live challenge deadlines" {
+    let now: u64 = 20_000_000_000
+    let old = now - 11_000_000_000
+    let claimant = now - 500_000_000
+    assert silence(old, claimant, now, now + 1, 12_000_000_000) is .Some(.Active)
+    assert silence(old, claimant, now, now + 1, 11_000_000_000).is_none()
+    assert silence(old, claimant, now, now, 11_000_000_000) is .Some(.Unconfirmed)
+    assert silence(old, now - 2_000_000_001, now, now + 1, 11_000_000_000) is .Some(.Unconfirmed)
+    assert silence(now + 1, claimant, now, now + 1, 11_000_000_000) is .Some(.Unconfirmed)
+}

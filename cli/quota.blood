@@ -55,3 +55,10 @@ priv fn release_job(mut q: Quota, attempt: u64) -> bool {
     else { q.counts.insert(generation, used - 1) }
     true
 }
+
+priv fn replace_lease(mut q: Quota, old: u64, next: u64) -> bool {
+    if next == 0 || q.leases.contains(next) { return false }
+    let .Some(generation) = q.leases.remove(old) else { return false }
+    q.leases.insert(next, generation)
+    true
+}

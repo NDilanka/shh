@@ -1,0 +1,112 @@
+namespace files
+
+priv fn attempt(id: u64) -> Attempt {
+    Attempt { connection: id + 100, stream: 4, handler: id }
+}
+
+priv fn claim() -> Claim {
+    Claim { key: "file", scope: "grant", version: "same", destination: "old" }
+}
+
+priv fn setup_copy(w: Writers) {
+    assert reserve(w, attempt(1), claim(), .Normal) is .Open
+    assert receiving(w, attempt(1), FileId { dev: 1, ino: 2 })
+}
+
+test "one contender may fence, but not inherit without both acknowledgments" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(r) = reserve(w, attempt(2), claim(), .Normal) else { assert false; return }
+    assert reserve(w, attempt(3), claim(), .Normal) is .Busy
+    let wrong = r
+    wrong.old = attempt(4)
+    assert !fence(w, wrong)
+    assert fence(w, r)
+    assert !fence(w, r)
+    assert !committing(w, attempt(1))
+    assert inherit(w, r, .Stopped) is .None
+    release(w, attempt(1))
+    assert inherit(w, r, .Unconfirmed) is .None
+    assert inherit(w, r, .Stopped) is .Some(FileId { dev: 1, ino: 2 })
+    assert inherit(w, r, .Stopped) is .None
+    release(w, attempt(1))
+    assert receiving(w, attempt(2), FileId { dev: 1, ino: 2 })
+    assert committing(w, attempt(2))
+    assert reserve(w, attempt(3), claim(), .Normal) is .Busy
+    release(w, attempt(2))
+}
+
+test "commit wins before fencing, and replacement grants and sources never cancel" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let other = claim()
+    other.scope = "different owner"
+    assert reserve(w, attempt(2), other, .Normal) is .Busy
+    let changed = claim()
+    changed.version = "changed"
+    assert reserve(w, attempt(2), changed, .Normal) is .Changed
+    let .Wait(r) = reserve(w, attempt(2), claim(), .Normal) else { assert false; return }
+    assert committing(w, attempt(1))
+    assert !fence(w, r)
+    abandon(w, r)
+    assert reserve(w, attempt(3), claim(), .Normal) is .Busy
+    release(w, attempt(1))
+    assert reserve(w, attempt(4), claim(), .Normal) is .Open
+    release(w, attempt(4))
+}
+
+test "aborted claims leave a live copy alone and unconfirmed cancellation stays fenced" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(a) = reserve(w, attempt(2), claim(), .Normal) else { assert false; return }
+    abandon(w, a)
+    assert !fence(w, a)
+    let .Wait(b) = reserve(w, attempt(3), claim(), .Normal) else { assert false; return }
+    assert fence(w, b)
+    abandon(w, b)
+    assert !committing(w, attempt(1))
+    assert reserve(w, attempt(4), claim(), .Normal) is .Busy
+    release(w, attempt(1))
+    assert reserve(w, attempt(5), claim(), .Normal) is .Open
+    release(w, attempt(5))
+}
+
+test "reserved admission never issues an opening reservation or admits a different grant" {
+    let w = Writers.new()
+    defer w.close()
+    assert reserve(w, attempt(2), claim(), .ConflictOnly) is .Busy
+    setup_copy(w)
+    let other = claim()
+    other.scope = "second device"
+    assert reserve(w, attempt(2), other, .ConflictOnly) is .Busy
+    let changed = claim()
+    changed.version = "new source"
+    assert reserve(w, attempt(2), changed, .ConflictOnly) is .Changed
+    let .Wait(r) = reserve(w, attempt(2), claim(), .ConflictOnly) else { assert false; return }
+    assert reserve(w, attempt(3), claim(), .ConflictOnly) is .Busy
+    abandon(w, r)
+    release(w, attempt(1))
+}
+
+test "only the dedicated authenticated reset means superseded" {
+    assert copy_reset_error(.Some(SUPERSEDED_RESET)) is .Superseded
+    assert copy_reset_error(.Some(SUPERSEDED_RESET + 1)) is .Disconnected
+    assert copy_reset_error(.None) is .Disconnected
+    assert message(.Superseded) == "A newer copy of this file took over. This attempt changed nothing."
+}
+
+test "an expired cancellation cannot fence a still-receiving upload" {
+    let w = Writers.new()
+    defer w.close()
+    setup_copy(w)
+    let .Wait(r) = reserve(w, attempt(2), claim(), .ConflictOnly) else { assert false; return }
+    let expired = r
+    expired.expires_ns = std.perf.now_ns()
+    assert !fence(w, expired)
+    assert committing(w, attempt(1))
+    abandon(w, r)
+    release(w, attempt(1))
+}

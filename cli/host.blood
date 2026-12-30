@@ -2,9 +2,11 @@ namespace remote
 
 priv linear struct Lane {
     priv peer: u64
+    priv attempt: u64
     priv stream: link.Stream
     priv id: quic.StreamId
     priv pump: handshake.Pump
+    priv finished: bool
 }
 
 priv fn drop_lane(move lane: Lane) needs { std.sys.Net } {
@@ -24,8 +26,9 @@ priv layer Files(root_path: str, who: link.Principal): files.Grant needs { std.o
     }
 }
 
-priv fn handle(mut stream: link.Stream, request: link.Request, root: str, shell: str, limit: i32, children: std.sync.Channel<u32>)
-    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random }
+priv fn handle(mut stream: link.Stream, request: link.Request, root: str, shell: str, limit: i32, children: std.sync.Channel<u32>, writers: files.Writers,
+    attempt: files.Attempt, conflict_only: bool)
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random, files.Handover }
     fails { std.sys.IoError, forward.Error, handshake.Error, std.os.Errno, files.Error } {
     let principal = request.principal
     let _ = handshake.current(root, principal)?
@@ -34,22 +37,28 @@ priv fn handle(mut stream: link.Stream, request: link.Request, root: str, shell:
     } else if request.kind == "terminal" || request.kind == "attach" {
         serve_terminal(root, mut stream, request, children)?
     } else if request.kind == "file" {
-        provide { Files(root, principal) } { files.serve(mut stream, request, .None)? }
+        provide { Files(root, principal) } {
+            if conflict_only {
+                files.serve_guarded_mode(mut stream, request, .None, writers, attempt, .ConflictOnly)?
+            } else {
+                files.serve_guarded(mut stream, request, .None, writers, attempt)?
+            }
+        }
     } else {
         stream.refuse(501, "handler not available")?
     }
 }
 
-priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, now: u64, attempt: u64)
+priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, now: u64, attempt: u64, finished: bool)
     -> (Lane, Opening) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let (stream, io) = link.pair()?
     errdefer stream.close()
     errdefer io.close()
     io.set_nonblocking(true)?
     stream.set_nonblocking(true)?
-    let opening = Opening { peer, attempt, stream: move stream, principal: principal.clone(),
+    let opening = Opening { peer, attempt, id, stream: move stream, principal: principal.clone(),
         reader: link.Incoming.new(now) }
-    (Lane { peer, id, stream: move io, pump: handshake.Pump.new() }, move opening)
+    (Lane { peer, attempt, id, stream: move io, pump: handshake.Pump.new(), finished }, move opening)
 }
 
 // A stalled worker must not block QUIC progress for other devices.
@@ -94,9 +103,11 @@ priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshak
 
 priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Server,
     mut peers: Map<u64, handshake.Peer>, mut active: Map<u64, link.Principal>, mut opened: Set<u64>,
-    mut opening: Vec<Opening>, mut lanes: Vec<Lane>, mut limits: Limits, mut next_attempt: u64, now: u64)
+    mut opening: Vec<Opening>, mut lanes: Vec<Lane>, mut limits: Limits, mut next_attempt: u64, now: u64) -> bool
     needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let processed = false
     while server.next_event() is .Some(ev) {
+        processed = true
         if ev is .PeerConnected { conn_id, .. } { peers.insert(conn_id, handshake.Peer.new(conn_id)) }
         if ev is .PeerClosed { conn_id, .. } {
             let _ = peers.remove(conn_id)
@@ -106,8 +117,20 @@ priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Se
             let _ = peers.remove(conn_id)
             server.close_conn(conn_id, 2, "reset") ?? ()
         }
-        if ev is .StreamReadable { conn_id, stream_id, .. } {
-            if stream_id.raw() == 4 && opened.contains(conn_id) { continue }
+        if ev is .StreamClosed { conn_id, stream_id, .. } && stream_id.raw() == 4 {
+            for i in 0..lanes.len() {
+                if lanes[i].peer == conn_id { lanes[i].finished = true }
+            }
+        }
+        if ev is .StreamReadable { conn_id, stream_id, fin } {
+            if stream_id.raw() == 4 && opened.contains(conn_id) {
+                if fin {
+                    for i in 0..lanes.len() {
+                        if lanes[i].peer == conn_id { lanes[i].finished = true }
+                    }
+                }
+                continue
+            }
             let .Some(peer) = peers.remove(conn_id) else { continue }
             // This client dedicates one connection to one feature stream.
             if stream_id.raw() != 0 && stream_id.raw() != 4 {
@@ -127,7 +150,7 @@ priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Se
                     continue
                 }
                 next_attempt += 1
-                let (lane, pending) = begin(conn_id, stream_id, principal, now, attempt) catch {
+                let (lane, pending) = begin(conn_id, stream_id, principal, now, attempt, fin) catch {
                     std.sys.IoError { .. } => {
                         let _ = release_job(mut limits.reading, attempt)
                         server.close_conn(conn_id, 2, "unavailable") ?? ()
@@ -142,6 +165,7 @@ priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Se
             peers.insert(conn_id, move peer)
         }
     }
+    processed
 }
 
 priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, shell: str, limit: i32,
@@ -151,6 +175,11 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
     fails { handshake.Error, std.os.Errno, quic.Error } {
     let limits = Limits {}
     let owner = std.perf.thread_id()
+    let writers = files.Writers.new()
+    defer writers.close()
+    let claims = std.sync.Channel.new<ClaimQuery>(20)
+    defer claims.release()
+    let fenced: Map<u64, Fenced> = Map.new()
     let next_attempt: u64 = 1
     let interests: Vec<forward.PortInterest> = []
     let peers: Map<u64, handshake.Peer> = Map.new()
@@ -159,11 +188,14 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
     let tracked: Set<u32> = Set.new()
     let retries: Map<u64, u64> = Map.new()
     let mail: Vec<std.sync.Channel<Dispatch>> = []
+    let replies: Vec<std.sync.Channel<ClaimReply>> = []
     let free: Vec<u64> = []
     for i in 0..224 {
         mail.push(std.sync.Channel.new<Dispatch>(1))
+        replies.push(std.sync.Channel.new<ClaimReply>(1))
         free.push(i)
     }
+    defer { for ch in move replies { ch.release() } }
     defer { for ch in move mail { ch.close_drain { move extra => discard_job(move extra) } } }
     scope {
     let running: Vec<Running> = []
@@ -186,30 +218,6 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
     let ports = PortWork {}
     loop {
         let now = std.sys.Clock.now()
-        let j: u64 = 0
-        while j < running.len() {
-            if !running[j].task.is_finished() {
-                if running[j].deadline != 0 && now >= running[j].deadline {
-                    let peer = running[j].peer
-                    if peers.remove(peer).is_some() { server.close_conn(peer, 2, "reply timeout") ?? () }
-                }
-                j += 1
-                continue
-            }
-            let .Ok(job) = move (try running.remove(j)) else { break }
-            let Running { task, peer, attempt, kind, slot, .. } = move job
-            free.push(slot)
-            match move task.join_ok() {
-                .Some(listener) => {
-                    let _ = release_job(mut limits.setup, attempt)
-                    listeners.push(move listener)
-                },
-                .None => {
-                    let _ = active.remove(peer)
-                    release(mut limits, kind, attempt)
-                }
-            }
-        }
         if now >= next_check {
             reap(children, mut tracked)
             while results.try_recv() is .Ok(generation) {
@@ -238,8 +246,58 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
         }
         now = std.sys.Clock.now()
         progress = false
-        server_events(root, machine, mut server, mut peers, mut active, mut opened, mut opening,
+        let _ = server_events(root, machine, mut server, mut peers, mut active, mut opened, mut opening,
             mut lanes, mut limits, mut next_attempt, now)
+        let j: u64 = 0
+        while j < running.len() {
+            if !running[j].task.is_finished() {
+                if running[j].deadline != 0 && now >= running[j].deadline {
+                    let peer = running[j].peer
+                    if peers.remove(peer).is_some() { server.close_conn(peer, 2, "reply timeout") ?? () }
+                }
+                j += 1
+                continue
+            }
+            let .Ok(job) = move (try running.remove(j)) else { break }
+            let Running { task, peer, attempt, kind, slot, .. } = move job
+            free.push(slot)
+            match move task.join_ok() {
+                .Some(listener) => {
+                    let _ = release_job(mut limits.setup, attempt)
+                    listeners.push(move listener)
+                },
+                .None => {
+                    let _ = active.remove(peer)
+                    let transferred = if fenced.remove(attempt) is .Some(f) {
+                        stopped(mut server, mut running, mut limits, peers, lanes, replies, f, std.sys.Clock.now())
+                    } else { false }
+                    if !transferred { release(mut limits, kind, attempt) }
+                }
+            }
+        }
+        expire_claims(mut fenced, replies, now)
+        if claims.try_recv() is .Ok(query) {
+            let claim = query.request.claimant
+            let authorized = if active.lookup(claim.connection) is .Some(who) {
+                let fresh: Option<handshake.Device> = try handshake.current(root, who)
+                fresh is .Some(d) && d.principal().has("file.write")
+            } else { false }
+            let empty = false
+            if authorized && now < query.expires {
+                for _ in 0..4 {
+                    let drained = drain_for_claim(mut server)
+                    let processed = server_events(root, machine, mut server, mut peers, mut active, mut opened,
+                        mut opening, mut lanes, mut limits, mut next_attempt, std.sys.Clock.now())
+                    if !drained { break }
+                    if !processed { empty = true; break }
+                }
+            }
+            let response: Option<files.CancelResult> = if empty {
+                confirm(mut server, peers, active, running, mut lanes, writers, mut fenced, query)
+            } else { .Some(files.CancelResult.Unconfirmed) }
+            if response is .Some(answer) { reply_claim(replies, query, answer) }
+            progress = true
+        }
         let i: u64 = 0
         while i < lanes.len() {
             let peer = lanes[i].peer
@@ -270,7 +328,7 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
             } else { .None }
             if step is .Some(.Pending) { k += 1; continue }
             let .Ok(item) = move (try opening.remove(k)) else { break }
-            let Opening { stream, attempt, principal, .. } = move item
+            let Opening { stream, attempt, principal, id, .. } = move item
             let _ = release_job(mut limits.reading, attempt)
             let kind = Class.Refusal
             let decision = match move step {
@@ -286,6 +344,9 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                     let category = classify(request)
                     if admit(mut limits, category, attempt, principal.generation) {
                         kind = category
+                        Decision.Request(move request)
+                    } else if request.kind == "file" && admit(mut limits, .Handover, attempt, principal.generation) {
+                        kind = .Handover
                         Decision.Request(move request)
                     } else { Decision.Deny { code: 503, message: "busy" } }
                 }
@@ -317,8 +378,12 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                 }
             }
             let deadline = if kind is .Refusal { now + 2_000_000_000 } else { 0 }
-            let task = fork { dispatch(mail[slot], peer, attempt, owner, root, shell, limit, children) }
-            running.push(Running { peer, attempt, kind, deadline, slot, task: move task })
+            while replies[slot].try_recv() is .Ok(_) { }
+            let stream_id = id.raw()
+            let conflict_only = kind is .Handover
+            let task = fork { dispatch(mail[slot], peer, attempt, owner, root, shell, limit, children, writers,
+                claims, replies[slot], slot, stream_id, conflict_only) }
+            running.push(Running { peer, attempt, stream: id, kind, deadline, slot, task: move task })
         }
         interests.clear()
         ports = drive_listeners(root, mut listeners, peers, mut active, mut limits, now, mut interests)
