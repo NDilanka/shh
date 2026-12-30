@@ -1,0 +1,64 @@
+namespace pairing
+
+@derive(Copy)
+pub struct InvalidRecord {}
+
+pub const CLIENT_VERSION: u64 = 1
+pub const MAX_CLIENT_BYTES: u64 = 16384
+
+pub struct ClientRecord {
+    pub host: str
+    pub port: u16
+    pub der: Vec<u8>
+    pub seed: Vec<u8>
+}
+
+pub fn private_address(host: str, port: u16) -> std.sys.SocketAddr fails { InvalidRecord } {
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail InvalidRecord {} }
+    let private = match addr {
+        .V4 { ip, .. } => {
+            let b = ip.octets()
+            b[0] == 127 || b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
+                (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+        },
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST || ip.octets()[0] & 254 == 252,
+    }
+    if !private { fail InvalidRecord {} }
+    addr
+}
+
+pub fn valid_alias(alias: str) -> bool {
+    if alias.is_empty() || alias.len() > 128 || alias.starts_with("-") || alias.starts_with(".") { return false }
+    for i in 0..alias.len() {
+        let c = alias.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+pub fn encode_client(alias: str, host: str, port: u16, der: [u8], seed: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(6)
+    e.u64(CLIENT_VERSION)
+    e.text(alias)
+    e.text(host)
+    e.u64(port.to_u64())
+    e.bytes(der)
+    e.bytes(seed)
+    e.finish()
+}
+
+pub fn decode_client(alias: str, data: [u8]) -> ClientRecord fails { InvalidRecord, cbor.Error } {
+    if !valid_alias(alias) || data.is_empty() || data.len() > MAX_CLIENT_BYTES { fail InvalidRecord {} }
+    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
+    if d.array(data)? != .Some(6) || d.u64(data)? != CLIENT_VERSION || d.text(data)? != alias { fail InvalidRecord {} }
+    let host = d.text(data)?
+    let port = d.u64(data)?
+    let der = d.bytes(data)?
+    let seed = d.bytes(data)?
+    d.expect_end()?
+    if port == 0 || port > 65535 || der.is_empty() || der.len() > 8192 || seed.len() != 32 { fail InvalidRecord {} }
+    let _ = private_address(host, port.to_u16())?
+    ClientRecord { host, port: port.to_u16(), der, seed }
+}
