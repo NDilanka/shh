@@ -54,7 +54,7 @@ priv fn attempt(mut client: term.Client, folder: str, action: str, kind: str, pa
 }
 
 priv fn drive(folder: str, action: str) -> u8
-    needs { term.Sys, term.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Unix,
+    needs { term.Sys, term.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Unix,
         std.sys.Stdio, handshake.OpenSSL, quic.Native, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let mode: term.Mode = match action {

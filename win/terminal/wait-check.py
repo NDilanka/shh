@@ -55,7 +55,8 @@ def run(exe, case):
         before = state()
         assert kernel.FlushConsoleInputBuffer(handle(source))
         if case.startswith("idle-"):
-            p = subprocess.run([exe, "idle"], stdin=source, stdout=out, stderr=subprocess.PIPE, timeout=16)
+            p = subprocess.run([exe, "idle-before" if case == "idle-before" else "idle"],
+                               stdin=source, stdout=out, stderr=subprocess.PIPE, timeout=16)
             assert p.returncode == 0, (case, p.returncode, p.stderr)
             m = re.fullmatch(rb"idle wait returned (\d+) times, (\d+) before the 10-second deadline\r?\n", p.stderr)
             assert m, p.stderr
@@ -89,8 +90,6 @@ def run(exe, case):
                 assert probe_line(child, "wait readiness") == b"ready"
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
-                assert kernel.FlushConsoleInputBuffer(handle(source))
-
                 if case == "both":
                     udp.sendto(b"udp", ("127.0.0.1", int(udp_port)))
                     keyboard(source, "x")

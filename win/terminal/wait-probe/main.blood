@@ -191,10 +191,6 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() != 4 { return 64 }
         let c = winconsole.Console.open() ?? return 10
-        if !c.write(b"\x1b[?1004l") {
-            let _ = c.close([])
-            return 35
-        }
         let result = if args[0] == "replace" {
             if (single_udp(mut c, b"old") ?? false) && (single_udp(mut c, b"new") ?? false) { 0 } else { 31 }
         } else {

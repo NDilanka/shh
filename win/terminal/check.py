@@ -131,6 +131,18 @@ def run(exe, mode, expected):
             snapshot = main_snapshot(out, seed=True)
         proc = subprocess.Popen([exe, mode], stdin=source, stdout=out, stderr=subprocess.PIPE)
         try:
+            if mode == "modes":
+                for label in ("on", "off", "on", "reattach"):
+                    report = probe_line(proc, "remote console modes")
+                    assert report == f"modes {label}".encode(), (label, report, proc.poll())
+                    text = "one\r\ntwo\r\n"
+                    if label == "off":
+                        keyboard(source, text + "\x1b[I")
+                    else:
+                        keyboard(source, "\x1b[I\x1b[200~" + text + "\x1b[201~")
+                assert proc.wait(timeout=10) == expected, (mode, proc.returncode, proc.stderr.read())
+                assert state() == before, (mode, "mode or code page not restored")
+                return
             if mode != "reset":
                 assert probe_line(proc, "initial paint") == b"ready", proc.poll()
                 assert not flags(source) & 7
@@ -154,20 +166,69 @@ def run(exe, mode, expected):
                 proc.wait(timeout=5)
 
 
-def check(exe):
+def abnormal(exe, reason):
+    with open("CONIN$", "r+b", buffering=0) as source, screen_buffer() as out:
+        def state():
+            return flags(source), flags(out), kernel.GetConsoleCP(), kernel.GetConsoleOutputCP(), main_snapshot(out)
+
+        assert kernel.FlushConsoleInputBuffer(handle(source))
+        main_snapshot(out, seed=True)
+        before = state()
+        proc = subprocess.Popen([exe, "abnormal"], stdin=source, stdout=out, stderr=subprocess.PIPE,
+                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        try:
+            assert probe_line(proc, "cleanup armed") == b"armed", proc.poll()
+            assert not flags(source) & 7
+            assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
+            if reason == "crash":
+                keyboard(source, "x")
+            elif reason == "break":
+                assert kernel.GenerateConsoleCtrlEvent(1, proc.pid), kernel.GetLastError()
+            else:
+                raise AssertionError(reason)
+            code = proc.wait(timeout=8)
+            assert code not in (0, 10, 64, 66), (reason, code, proc.stderr.read())
+            assert state() == before, (reason, "crash or console signal did not restore modes and main screen")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def check(exe, normal_repeats=1, standalone=False):
     assert ctypes.sizeof(Event) == 20
-    for case, code in [("normal", 0), ("cancel", 22), ("reset", 19),
-                       ("alt-normal", 0), ("alt-cancel", 22), ("alt-reset", 19)]:
-        p = subprocess.run([sys.executable, __file__, exe, case, str(code)], timeout=25,
-                           creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
-        assert p.returncode == 0, (case, p.stderr.decode(errors="replace"))
+    cases = [("normal", 0), ("cancel", 22), ("reset", 19),
+             ("alt-normal", 0), ("alt-cancel", 22), ("alt-reset", 19)]
+    if not standalone:
+        cases.append(("modes", 0))
+    for case, code in cases:
+        count = normal_repeats if case == "normal" else 1
+        for attempt in range(1, count + 1):
+            p = subprocess.run([sys.executable, __file__, exe, case, str(code)], timeout=25,
+                               creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
+            assert p.returncode == 0, (case, attempt, p.stderr.decode(errors="replace"))
+            if attempt % 25 == 0:
+                print(f"{case} passed {attempt}/{count} fresh consoles", flush=True)
         print(case, "passed with original console modes and code pages")
         if case.startswith("alt-"):
             print("Alternate draw and two-row resize preserved main text and cursor")
+    for reason in (() if standalone else ("crash", "break")):
+        p = subprocess.run([sys.executable, __file__, exe, "--abnormal", reason], timeout=25,
+                           creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
+        assert p.returncode == 0, (reason, p.stderr.decode(errors="replace"))
+        print(f"{reason}: original console modes, code pages and main screen restored", flush=True)
     assert subprocess.run([exe, "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
     print("Non-console input and output refused")
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 2:
         check(sys.argv[1])
+    elif len(sys.argv) == 4 and sys.argv[2] == "--normal-repeats":
+        check(sys.argv[1], int(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[2] == "--standalone":
+        check(sys.argv[1], standalone=True)
+    elif len(sys.argv) == 4 and sys.argv[2] == "--abnormal":
+        abnormal(sys.argv[1], sys.argv[3])
     else:
         run(sys.argv[1], sys.argv[2], int(sys.argv[3]))

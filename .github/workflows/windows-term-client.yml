@@ -2,7 +2,7 @@ name: Windows terminal client
 
 on:
   push:
-    branches: [terminal-windows, droid/windows-joint-wait]
+    branches: [terminal-windows, droid/windows-joint-wait, droid/windows-remote-console-modes]
     paths: ['term/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
   pull_request:
     paths: ['term/**', 'win/stream/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
@@ -70,6 +70,6 @@ jobs:
             python "$env:GITHUB_WORKSPACE\win\terminal\wait-check.py" "$trial\waitprobe.exe" "$baseline\idle-before.exe" "$trial\idle-after.exe"
           } catch { $waitFailure = $_ }
           Set-Location $trial
-          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\termprobe.exe"
+          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\termprobe.exe" --normal-repeats 200
           python -c "import subprocess; assert subprocess.check_output(['termprobe.exe','history'],timeout=10) == b'a\x00b\r\n'; print('Binary history works without a console')"
           if ($waitFailure) { throw $waitFailure }
