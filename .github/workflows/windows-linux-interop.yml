@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  PRODUCT_REF: 235a8408cddac2923900c17be3def7264e7ef65d
+  PRODUCT_REF: a9742c048e981e4bc02c1c80c9604ec868234714
 
 jobs:
   guest:
