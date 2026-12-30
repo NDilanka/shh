@@ -5,7 +5,24 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     fails { std.sys.IoError } {
     let (a, b) = link.pair()?
     defer a.close()
+    if (try a.set_nonblocking(true)).is_err() { b.close(); return 32 }
     let alternate = mode.starts_with("alt-")
+    if mode == "idle" {
+        defer b.close()
+        let end = std.perf.now_ns() + 10000000000
+        let returns = 0u64
+        let early = 0u64
+        loop {
+            let now = std.perf.now_ns()
+            if now >= end { break }
+            let ms = ((end - now + 999999) / 1000000).to_i32()
+            if c.poll(a.borrow(), 5, ms) != 0 { return 31 }
+            returns += 1
+            if std.perf.now_ns() < end { early += 1 }
+        }
+        std.sys.Stdio.eprintln("idle wait returned $returns times, $early before the 10-second deadline")
+        return 0
+    }
     if alternate {
         // Host.open_options has already selected the alternate screen.
         if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { b.close(); return 17 }

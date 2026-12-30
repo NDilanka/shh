@@ -9,9 +9,31 @@ priv struct Event {
     priv padding: u32 = 0
 }
 
+@repr(transparent)
+@derive(Copy)
+priv struct StandardHandle { priv value: u64 }
+
 pub shareable extern service Native {
     @target(os: "windows")
+    priv fn stdin(slot: i32) -> Option<StandardHandle> = "GetStdHandle"
+    @target(os: "windows")
     priv fn wait(mut event: Event, count: u32, timeout: i32) -> i32 = "WSAPoll"
+    @target(os: "windows")
+    priv fn create_event() -> u64 = "WSACreateEvent"
+    @target(os: "windows")
+    priv fn close_event(event: u64) -> i32 = "WSACloseEvent"
+    @target(os: "windows")
+    priv fn handle_info(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    @target(os: "windows")
+    priv fn select_event(socket: u64, event: u64, mask: i32) -> i32 = "WSAEventSelect"
+    @target(os: "windows")
+    priv fn enum_events(socket: u64, event: u64, mut out: NetworkEvents) -> i32 = "WSAEnumNetworkEvents"
+    @target(os: "windows")
+    priv fn socket_mode(socket: u64, cmd: u32, mut mode: u32) -> i32 = "ioctlsocket"
+    @target(os: "windows")
+    priv fn wait_many(count: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    @target(os: "windows")
+    priv fn wait_one(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
 }
 
 /// The stream is still owned by link. Blood descriptor indices are not SOCKETs.
@@ -55,25 +77,58 @@ pub fn Console.size(c: Console) -> u64 needs { terminal.HostSys, std.os.Libc } {
 
 pub fn Console.poll(mut c: Console, fd: std.os.BorrowedFd, events: u32, ms: i32) -> i32
     needs { Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let keyboard = events & 4 != 0
-    let write = events & 8 != 0
-    let ready = socket_poll(fd, events, if keyboard || write { 0 } else { ms })
-    if ready < 0 { return -1 }
-    if write { ready |= 8 }
+    let read = events & 1 != 0
+    let write = events & 2 != 0
+    let display = events & 8 != 0
+    let end: Option<u64> = if display { .Some(0u64) } else if ms < 0 { .None } else { .Some(std.perf.now_ns() + ms.to_u64() * 1000000) }
+    let bridge = SocketInterest.Stream { fd, read, write, restore_blocking: false }
+    let ready = c.wait([bridge], [], events & 4 != 0, end) ?? return -1
+    let net = ready.network.sockets[0]
+    let broken = net.read_error != 0 || net.write_error != 0 || net.close_error != 0
+    if broken && !read { return -1 }
+    (if read && (net.read || net.closed || broken) { 1 } else { 0 })
+        | (if write && net.write && net.write_error == 0 { 2 } else { 0 })
+        | (if ready.input { 4 } else { 0 })
+        | (if display { 8 } else { 0 })
+}
+
+pub struct ConsoleReady {
+    pub network: Ready
+    pub input: bool
+    pub resized: bool
+}
+
+priv fn sample(mut c: Console) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { WaitError } {
+    let bytes = [0u8; 8192]
+    let n = c.host.read(c.host.now(), mut bytes)
+    if n < 0 { fail .Wait }
+    if n == 0 { return false }
+    if c.host.last_read_was_report() { return true }
+    c.input.push_bytes(bytes[0..n.to_u64()])
+    false
+}
+
+/// The console provider borrows standard input, the same slot used by `terminal.Host`.
+/// Leave the standard handles installed until this console is closed.
+/// A pending decoded key or resize forces a zero-time network check, not a blocking wait.
+pub fn Console.wait(mut c: Console, sockets: [SocketInterest], handles: [u64], keyboard: bool,
+    deadline: Option<u64>) -> ConsoleReady needs { Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { WaitError } {
+    let resized = keyboard && c.input.is_empty() && sample(mut c)?
+    let locals: Vec<u64> = []
+    for h in handles { locals.push(h) }
     if keyboard {
-        if c.input.is_empty() {
-            // Console handles cannot be passed to WSAPoll. Bound the wait
-            // while also watching the network; never sleep with work ready.
-            let wait = if ready != 0 { 0 } else if ms < 0 { 8 } else { std.num.min(ms, 8) }
-            let deadline = c.host.now() + wait.to_u64() * 1_000_000
-            let bytes = [0u8; 8192]
-            let n = c.host.read(deadline, mut bytes)
-            if n < 0 { return -1 }
-            if n > 0 && !c.host.last_read_was_report() { c.input.push_bytes(bytes[0..n.to_u64()]) }
-        }
-        if !c.input.is_empty() { ready |= 4 }
+        let input = Native.stdin(-10) ?? fail WaitError.Invalid
+        locals.push(input.value)
     }
-    ready
+    let end: Option<u64> = if resized || (keyboard && !c.input.is_empty()) { .Some(0) } else { deadline }
+    let ready = wait_ready(sockets, locals.view_of(), end)?
+    if keyboard {
+        let bit = 1u64 << handles.len()
+        if ready.handles & bit != 0 && c.input.is_empty() && !resized { resized = sample(mut c)? }
+        ready.handles &= ~bit
+    }
+    ConsoleReady { network: move ready, input: keyboard && !c.input.is_empty(), resized }
 }
 
 pub fn Console.read(mut c: Console, mut into: std.bytes.Bytes) -> i32 {
@@ -91,7 +146,7 @@ pub fn Console.write(mut c: Console, data: [u8]) -> bool
 
 pub fn Console.close(move c: Console, reset: [u8]) -> bool
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let Console { host, input } = move c
+    let Console { host, input, .. } = move c
     input.zeroize()
     let wrote = host.write(reset)
     terminal.Host.close(move host) == 0 && wrote

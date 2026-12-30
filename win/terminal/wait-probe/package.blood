@@ -1,0 +1,12 @@
+Package {
+    name: "waitprobe"
+    caps: [.Env, .Net, .Stdio, .Fs]
+    deps: [
+        Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["WaitForSingleObject", "ioctlsocket", "recv"]
+        windows: Link { libs: ["ws2_32"] }
+    }
+}

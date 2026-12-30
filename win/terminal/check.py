@@ -143,17 +143,20 @@ def run(exe, mode, expected):
                 proc.wait(timeout=5)
 
 
-if len(sys.argv) == 2:
+def check(exe):
     assert ctypes.sizeof(Event) == 20
     for case, code in [("normal", 0), ("cancel", 22), ("reset", 19),
                        ("alt-normal", 0), ("alt-cancel", 22), ("alt-reset", 19)]:
-        p = subprocess.run([sys.executable, __file__, sys.argv[1], case, str(code)], timeout=25,
+        p = subprocess.run([sys.executable, __file__, exe, case, str(code)], timeout=25,
                            creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
         assert p.returncode == 0, (case, p.stderr.decode(errors="replace"))
         print(case, "passed with original console modes and code pages")
         if case.startswith("alt-"):
             print("Alternate draw and two-row resize preserved main text and cursor")
-    assert subprocess.run([sys.argv[1], "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
+    assert subprocess.run([exe, "normal"], input=b"", capture_output=True, timeout=5).returncode == 10
     print("Non-console input and output refused")
-else:
-    run(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        check(sys.argv[1])
+    else:
+        run(sys.argv[1], sys.argv[2], int(sys.argv[3]))

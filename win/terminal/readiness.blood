@@ -1,0 +1,133 @@
+namespace winconsole
+
+priv const FD_READ: i32 = 1
+priv const FD_WRITE: i32 = 2
+priv const FD_CLOSE: i32 = 32
+priv const TIMEOUT: u32 = 258
+priv const INFINITE: u32 = 0xffffffff
+priv const WAIT_MAX: u64 = 64
+
+@derive(Copy)
+pub enum WaitError { Invalid, Arm, Wait, Collect, Disarm }
+
+@derive(Copy)
+pub enum SocketInterest {
+    Datagram { fd: std.os.BorrowedFd },
+    Stream { fd: std.os.BorrowedFd, read: bool, write: bool, restore_blocking: bool },
+}
+
+@derive(Copy)
+pub struct SocketReady {
+    pub read: bool = false
+    pub write: bool = false
+    pub closed: bool = false
+    pub read_error: i32 = 0
+    pub write_error: i32 = 0
+    pub close_error: i32 = 0
+}
+
+pub struct Ready {
+    pub sockets: Vec<SocketReady>
+    pub handles: u64 = 0
+    pub timed_out: bool = false
+}
+
+@repr(C)
+@derive(Copy)
+priv struct NetworkEvents {
+    priv events: i32 = 0
+    priv errors: [i32; 10] = [0; 10]
+}
+
+priv fn fd(interest: SocketInterest) -> std.os.BorrowedFd {
+    match interest {
+        .Datagram { fd } | .Stream { fd, .. } => fd,
+    }
+}
+
+priv fn mask(interest: SocketInterest) -> i32 {
+    match interest {
+        .Datagram { .. } => FD_READ,
+        .Stream { read, write, .. } =>
+            FD_CLOSE | (if read { FD_READ } else { 0 }) | (if write { FD_WRITE } else { 0 }),
+    }
+}
+
+priv fn timeout_ms(deadline: Option<u64>) -> u32 {
+    let .Some(end) = deadline else { return INFINITE }
+    let now = std.perf.now_ns()
+    if end <= now { return 0 }
+    let ns = end - now
+    std.num.min(ns / 1000000 + (if ns % 1000000 == 0 { 0 } else { 1 }), 0xfffffffe).to_u32()
+}
+
+priv fn wait_once(waiters: Vec<u64>, extras: u64, deadline: Option<u64>, mut ready: Ready)
+    needs { Native } fails { WaitError } {
+    let result = Native.wait_many(waiters.len().to_u32(), waiters.view_of(), 0, timeout_ms(deadline))
+    if result >= waiters.len().to_u32() && result != TIMEOUT { fail .Wait }
+    ready.timed_out = result == TIMEOUT
+    for i in 0..extras {
+        // The wait-any call has already consumed an auto-reset event at its returned index.
+        let state = if result.to_u64() == i { 0 } else { Native.wait_one(waiters[i], 0) }
+        if state == 0 { ready.handles |= 1u64 << i }
+        else if state != TIMEOUT { fail .Wait }
+    }
+}
+
+priv fn arm(interests: [SocketInterest], at: u64, mut waiters: Vec<u64>, extras: u64,
+    deadline: Option<u64>, mut ready: Ready) needs { Native } fails { WaitError } {
+    if at == interests.len() { return wait_once(waiters, extras, deadline, mut ready)? }
+    let interest = interests[at]
+    let _ = std.os.with_win32_socket(fd(interest)) { socket =>
+        let event = Native.create_event()
+        if event == 0 { fail WaitError.Arm }
+        defer { let _ = Native.close_event(event) }
+        if Native.handle_info(event, 1, 0) == 0 || Native.select_event(socket, event, mask(interest)) != 0 {
+            fail WaitError.Arm
+        }
+        waiters.push(event)
+        let waited = try arm(interests, at + 1, mut waiters, extras, deadline, mut ready)
+        let native = NetworkEvents {}
+        let collected = Native.enum_events(socket, event, mut native)
+        if Native.select_event(socket, 0, 0) != 0 { fail WaitError.Disarm }
+        if interest is .Stream { restore_blocking: true, .. } {
+            let blocking = 0u32
+            if Native.socket_mode(socket, std.os.FIONBIO.to_u32(), mut blocking) != 0 {
+                fail WaitError.Disarm
+            }
+        }
+        waited?
+        if collected != 0 { fail WaitError.Collect }
+        ready.sockets[at] = SocketReady {
+            read: native.events & FD_READ != 0,
+            write: native.events & FD_WRITE != 0,
+            closed: native.events & FD_CLOSE != 0,
+            read_error: native.errors[0],
+            write_error: native.errors[1],
+            close_error: native.errors[5],
+        }
+    } ?? fail WaitError.Invalid
+}
+
+/// One wait using the live system monotonic clock. Owners must not already have a
+/// Winsock event association on these sockets. Extra handles are borrowed events
+/// (or console input) and must remain live throughout this call.
+pub fn wait_ready(interests: [SocketInterest], handles: [u64], deadline: Option<u64>)
+    -> Ready needs { Native } fails { WaitError } {
+    let count = interests.len() + handles.len()
+    if count == 0 || count > WAIT_MAX { fail .Invalid }
+    let waiters: Vec<u64> = []
+    for h in handles {
+        if h == 0 || h == std.u64.MAX { fail .Invalid }
+        for earlier in waiters { if earlier == h { fail .Invalid } }
+        waiters.push(h)
+    }
+    for i in 0..interests.len() {
+        for j in 0..i {
+            if fd(interests[i]) == fd(interests[j]) { fail .Invalid }
+        }
+    }
+    let ready = Ready { sockets: Vec.filled<SocketReady>(interests.len(), SocketReady {}) }
+    arm(interests, 0, mut waiters, handles.len(), deadline, mut ready)?
+    move ready
+}
