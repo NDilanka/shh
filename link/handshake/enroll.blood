@@ -132,23 +132,37 @@ pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
     needs { std.os.Libc, OpenSSL, std.sys.Clock } fails { Error, std.os.Errno } {
     let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
+    authorize_locked(root, credentials, std.sys.Clock.wall().ns / 1000000000)?
+}
+
+priv fn authorize_locked(root: str, credentials: Credentials, now: i64) -> Option<Device>
+    needs { std.os.Libc, OpenSSL } fails { Error, std.os.Errno } {
     let data = registry(root)?
     if !credentials.machine.eq(data.machine.der) || credentials.key.len() != 32 { fail .Refused }
     let id = std.enc.hex_str(digest(credentials.key)?)
-    let now = std.sys.Clock.wall().ns / 1000000000
+    let recovery = !credentials.recovery.is_empty()
     for i in 0..data.devices.len() {
         if data.devices[i].id == id {
             if data.devices[i].revoked || !credentials.invite.is_empty() { fail .Refused }
+            if recovery { return .Some(data.devices[i].clone()) }
             data.devices[i].last_used = now
             persist("$root/host.json", data)?
             return .Some(data.devices[i].clone())
         }
     }
-    if credentials.invite.len() != 32 { fail .Refused }
-    let hash = std.enc.hex_str(digest(credentials.invite)?)
+    if !recovery && credentials.invite.len() != 32 { fail .Refused }
+    let hash = if recovery { std.enc.hex_str(credentials.recovery) }
+        else { std.enc.hex_str(digest(credentials.invite)?) }
     for i in 0..data.offers.len() {
-        if usable(data.offers[i], now) && data.offers[i].hash == hash {
+        if data.offers[i].hash == hash {
+            for other in i + 1..data.offers.len() {
+                if data.offers[other].hash == hash { fail .Refused }
+            }
             let offer = data.offers.remove(i) ?? { fail Error.Refused }
+            if recovery || !usable(offer, now) {
+                persist("$root/host.json", data)?
+                fail .NotEnrolled
+            }
             let generation = data.devices.len() + 1
             data.devices.push(Device {
                 id: id.clone(), grant: offer.grant.clone(), generation,
@@ -160,7 +174,9 @@ pub fn authorize(root: str, credentials: Credentials) -> Option<Device>
             return .None
         }
     }
-    fail .Refused
+    // A prior replacement may be visible even when its directory flush failed.
+    std.os.sync_dir(root)?
+    fail .NotEnrolled
 }
 
 pub fn devices(root: str) -> Vec<Device> needs { std.os.Libc, std.sys.Clock } fails { Error, std.os.Errno } {

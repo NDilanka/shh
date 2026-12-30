@@ -59,6 +59,11 @@ pub fn prepare(root: str, alias: str, invitation: str) -> Login needs { ClientSt
     check_alias(alias)?
     let login = parse_invite(invitation) catch { _ => fail Error.Refused }
     login.seed = random_key()?.into_vec()
+    ClientStore.reserve(root, alias, encode_login(alias, login))?
+    move login
+}
+
+priv fn encode_login(alias: str, login: Login) -> Vec<u8> {
     // The durable schema has no invitation field, even on first contact.
     let e = cbor.Encoder.new()
     e.array(6)
@@ -68,8 +73,7 @@ pub fn prepare(root: str, alias: str, invitation: str) -> Login needs { ClientSt
     e.u64(login.port.to_u64())
     e.bytes(login.der)
     e.bytes(login.seed)
-    ClientStore.reserve(root, alias, e.finish())?
-    move login
+    e.finish()
 }
 
 priv fn decode_login(alias: str, data: [u8]) -> Login fails { Error, cbor.Error } {
@@ -94,6 +98,11 @@ pub fn lookup(root: str, alias: str) -> Login needs { ClientStore } fails { Erro
 
 pub fn dial(login: Login, local: std.sys.SocketAddr) -> quic.Client
     needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
+    dial_attempt(login, local, b"")?
+}
+
+priv fn dial_attempt(login: Login, local: std.sys.SocketAddr, offer: [u8]) -> quic.Client
+    needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
     let remote = private_address(login.host, login.port)?
     if local == std.sys.SocketAddr.unspecified(local.port()) || local == std.sys.SocketAddr.unspecified_v6(local.port()) {
         fail .Refused
@@ -114,7 +123,7 @@ pub fn dial(login: Login, local: std.sys.SocketAddr) -> quic.Client
         }
         let client = quic.Client.connect(remote, cfg)?
         let accepted: bool = try {
-            authenticate_until(mut client, login.der, login.seed, login.invite, deadline)?
+            authenticate_attempt(mut client, login.der, login.seed, login.invite, offer, deadline)?
             true
         } catch {
             Error.Busy => false,

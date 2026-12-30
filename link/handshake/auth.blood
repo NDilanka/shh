@@ -4,6 +4,7 @@ pub struct Credentials {
     pub key: Vec<u8>
     pub invite: Vec<u8>
     priv machine: Vec<u8>
+    priv recovery: Vec<u8> = []
 }
 
 pub fn authenticate(mut client: quic.Client, der: [u8], seed: [u8], invite: [u8])
@@ -13,25 +14,37 @@ pub fn authenticate(mut client: quic.Client, der: [u8], seed: [u8], invite: [u8]
 
 priv const BUSY_REPLY: str = "\x00\x00\x00\x05\x64busy"
 priv const ACCEPT_REPLY: str = "\x00\x00\x00\x07\x66accept"
+priv const NOT_ENROLLED_REPLY: str = "\x00\x00\x00\x0d\x6cnot-enrolled"
 
 priv fn authenticate_until(mut client: quic.Client, der: [u8], seed: [u8], invite: [u8], deadline: u64)
     needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
+    authenticate_attempt(mut client, der, seed, invite, b"", deadline)?
+}
+
+priv fn authenticate_attempt(mut client: quic.Client, der: [u8], seed: [u8], invite: [u8], offer: [u8], deadline: u64)
+    needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
     let pair = !invite.is_empty()
-    if pair && invite.len() != 32 { fail .Identity }
+    let recover = !offer.is_empty()
+    if (pair && invite.len() != 32) || (recover && (pair || offer.len() != 32)) { fail .Identity }
+    let kind = if recover { "pair-recover" } else if pair { "pair" } else { "control" }
     let id = client.open_bidi_stream()?
     if id.raw() != 0 { fail .Protocol }
     let binding = client.channel(der)?
     let e = cbor.Encoder.new()
-    e.map(if pair { 3 } else { 2 })
+    e.map(if pair || recover { 3 } else { 2 })
     e.text("key")
     e.bytes(public_key(seed)?)
+    if recover {
+        e.text("offer")
+        e.bytes(offer)
+    }
     e.text("proof")
-    e.bytes(prove(pair, der, seed, binding)?)
+    e.bytes(sign_proof(kind, der, seed, binding, offer)?)
     if pair {
         e.text("invite")
         e.bytes(invite)
     }
-    let data = link.opener(if pair { "pair" } else { "control" }, e.finish())?
+    let data = link.opener(kind, e.finish())?
     let frame = std.bytes.Bytes.new()
     frame.push_u32_be(data.len().to_u32())
     frame.push_bytes(data)
@@ -43,6 +56,7 @@ priv fn authenticate_until(mut client: quic.Client, der: [u8], seed: [u8], invit
     let ms = (deadline - now) / 1_000_000
     let _ = client.stream_read_to_end(id, mut reply, 1024, std.num.min(ms, 5000))?
     if reply.view_of().eq(BUSY_REPLY) { fail .Busy }
+    if (pair || recover) && reply.view_of().eq(NOT_ENROLLED_REPLY) { fail .NotEnrolled }
     if !reply.view_of().eq(ACCEPT_REPLY) { fail .Refused }
 }
 
@@ -53,12 +67,20 @@ pub fn credentials(frame: [u8], der: [u8], binding: [u8]) -> Credentials
     }
     let .Some((kind, params)) = link.parse_opener(frame[4..])? else { fail .Protocol }
     let pair = kind == "pair"
-    if !pair && kind != "control" { fail .Protocol }
+    let recover = kind == "pair-recover"
+    if !pair && !recover && kind != "control" { fail .Protocol }
     let d = cbor.Decoder.new(params, cbor.Options.deterministic())?
-    let fields: u64 = if pair { 3 } else { 2 }
+    let fields: u64 = if pair || recover { 3 } else { 2 }
     if d.map(params)? != .Some(fields) || d.text(params)? != "key" { fail .Protocol }
     let key = d.bytes(params)?
-    if key.len() != 32 || d.text(params)? != "proof" { fail .Protocol }
+    if key.len() != 32 { fail .Protocol }
+    let recovery: Vec<u8> = []
+    if recover {
+        if d.text(params)? != "offer" { fail .Protocol }
+        recovery = d.bytes(params)?
+        if recovery.len() != 32 { fail .Protocol }
+    }
+    if d.text(params)? != "proof" { fail .Protocol }
     let signature = d.bytes(params)?
     let invite: Vec<u8> = []
     if pair {
@@ -67,10 +89,10 @@ pub fn credentials(frame: [u8], der: [u8], binding: [u8]) -> Credentials
         if invite.len() != 32 { fail .Protocol }
     }
     d.expect_end()?
-    if !verified(pair, der, key, binding, signature)? { fail .Identity }
+    if !verify_proof(kind, der, key, binding, signature, recovery)? { fail .Identity }
     let machine = std.bytes.Bytes.new()
     machine.push_bytes(der)
-    Credentials { key: move key, invite: move invite, machine: machine.into_vec() }
+    Credentials { key: move key, invite: move invite, machine: machine.into_vec(), recovery: move recovery }
 }
 
 priv fn answer(mut server: quic.Server, peer: u64, reply: str) needs { quic.Native } fails { quic.Error, Error } {

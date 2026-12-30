@@ -3,6 +3,7 @@ namespace remote
 priv enum Action {
     Help
     Pair
+    PairClear
     Terminal
     List
     Attach(str)
@@ -87,6 +88,7 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
     if at == 0 && args.len() >= 2 && alias(args[1]) {
         let host = args[1].clone()
         if args[0] == "pair" && args.len() == 2 { return .Some(Command { host: move host, action: .Pair }) }
+        if args[0] == "pair-clear" && args.len() == 2 { return .Some(Command { host: move host, action: .PairClear }) }
         if args[0] == "list" && args.len() == 2 { return .Some(Command { host: move host, action: .List }) }
         if args[0] == "attach" && args.len() == 3 && identifier(args[2]) {
             return .Some(Command { host: move host, action: .Attach(args[2].clone()) })
