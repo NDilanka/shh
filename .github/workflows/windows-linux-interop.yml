@@ -1,0 +1,54 @@
+name: Windows to Linux private interop
+
+on:
+  workflow_dispatch:
+  push:
+    # Explicit manual pilot ref until workflow_dispatch is available on main.
+    branches: [droid/windows-interop-pilot]
+    paths: ['.github/windows-interop/**', '.github/workflows/windows-linux-interop.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Export a clean Linux guest and hash the artifact
+        run: |
+          set -euo pipefail
+          docker build --target guest --tag shh-interop-guest .github/windows-interop
+          guest=$(docker create --network none shh-interop-guest)
+          trap 'docker rm "$guest" >/dev/null' EXIT
+          out="$RUNNER_TEMP/linux-guest"
+          mkdir "$out"
+          docker export "$guest" -o "$out/guest.tar"
+          (cd "$out" && sha256sum guest.tar > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clean-linux-guest
+          path: ${{ runner.temp }}/linux-guest
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    needs: guest
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: clean-linux-guest
+          path: ${{ runner.temp }}/linux-guest
+      - name: Boot the disposable guest and check private UDP only
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python .github/windows-interop/wsl-pilot.py "$env:RUNNER_TEMP\linux-guest" "$env:RUNNER_TEMP"
