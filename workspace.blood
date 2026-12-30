@@ -20,6 +20,7 @@ Workspace {
         "term/encrypted",
         "link/quic",
         "link/handshake",
+        "link/pairing",
         "link/trial",
         "link/roam",
         "host",

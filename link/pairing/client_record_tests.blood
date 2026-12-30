@@ -1,0 +1,19 @@
+namespace pairing
+
+test "client pairing codec preserves frozen v1 bytes and rejects unknown or incomplete records" {
+    let seed = Vec.filled<u8>(32, 7)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\x86\x01\x63lab\x69127.0.0.1\x19\x0a\x1d\x42\x30\x00\x58\x20")
+    bytes.push_bytes(seed.view_of())
+    let encoded = encode_client("lab", "127.0.0.1", 2589, b"\x30\x00", seed)
+    assert std.bytes.eq(bytes.view_of(), encoded)
+    let record = decode_client("lab", encoded)?
+    assert record.host == "127.0.0.1" && record.port == 2589
+    assert std.bytes.eq(record.der.view_of(), b"\x30\x00") && record.seed == seed
+    let truncated: Option<ClientRecord> = try decode_client("lab", encoded.view_of()[..encoded.len() - 1])
+    let wrong_name: Option<ClientRecord> = try decode_client("unrelated", encoded)
+    assert truncated.is_none() && wrong_name.is_none()
+    bytes.set(1, 2)
+    let newer: Option<ClientRecord> = try decode_client("lab", bytes.view_of())
+    assert newer.is_none()
+}
