@@ -38,6 +38,7 @@ pub linear struct HostPorts {
     priv request: link.Request
     priv route: Route
     priv ports: Vec<u16>
+    priv revision: u64
     priv listener: Listener
     priv attached: bool = false
     priv retired: bool = false
@@ -52,18 +53,24 @@ pub linear struct HostPorts {
 
 pub fn HostPorts.start(req: link.Request, route: Route, ports: Vec<u16>) -> HostPorts
     needs { Posix } fails { Error } {
-    if !route.allowed(req) || route.dynamic == ports.is_empty() || ports.len() > SLOTS
+    HostPorts.start_current(req, route, ports, 1)?
+}
+
+/// Policy, revision and registration come from the same host admission fence.
+pub fn HostPorts.start_current(req: link.Request, route: Route, ports: Vec<u16>, revision: u64) -> HostPorts
+    needs { Posix } fails { Error } {
+    if revision == 0 || !route.allowed(req) || route.dynamic == ports.is_empty() || ports.len() > SLOTS
         || ports.contains(0) { fail .Refused }
     if !reserve_window(LISTENER_POOL, 64) { fail .Refused }
     errdefer { let _ = Posix.add(LISTENER_POOL, -1) }
     let listener = if route.reverse { Listener.open(route.listener)? } else { Listener { path: [] } }
-    HostPorts { request: req.clone(), route: route.clone(), ports: ports.clone(), listener: move listener,
+    HostPorts { request: req.clone(), route: route.clone(), ports: ports.clone(), revision, listener: move listener,
         incoming: Frame.new(), outgoing: Frame.new(), slots: Vec.filled<Slot>(SLOTS, Slot.empty()),
         events: Vec.filled<Event>(SLOTS + 2, watch(-1, false, false)) }
 }
 
-priv fn HostPorts.matches(h: HostPorts, current: link.Principal, route: Route, ports: Vec<u16>) -> bool {
-    if current.device != h.request.principal.device || current.generation != h.request.principal.generation
+priv fn HostPorts.matches(h: HostPorts, current: link.Principal, route: Route, ports: Vec<u16>, revision: u64) -> bool {
+    if revision != h.revision || current.device != h.request.principal.device || current.generation != h.request.principal.generation
         || !ports.view_of().eq(h.ports.view_of()) { return false }
     let request = h.request.clone()
     request.principal = current.clone()
@@ -73,12 +80,17 @@ priv fn HostPorts.matches(h: HostPorts, current: link.Principal, route: Route, p
 /// Called on the short setup handler, never inside step.
 pub fn HostPorts.attach(mut h: HostPorts, mut stream: link.Stream, req: link.Request,
     route: Route, ports: Vec<u16>) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    h.attach_current(mut stream, req, route, ports, 1)?
+}
+
+pub fn HostPorts.attach_current(mut h: HostPorts, mut stream: link.Stream, req: link.Request,
+    route: Route, ports: Vec<u16>, revision: u64) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
     if !forward_version(req) {
         stream.refuse(400, "unsupported forward version; use v2 on both ends")?
         fail .Refused
     }
     if h.attached || h.retired || req.kind != h.request.kind ||
-        !req.params.view_of().eq(h.request.params.view_of()) || !h.matches(req.principal, route, ports) {
+        !req.params.view_of().eq(h.request.params.view_of()) || !h.matches(req.principal, route, ports, revision) {
         stream.refuse(403, "forward not permitted")?
         fail .Refused
     }
@@ -141,9 +153,14 @@ pub fn HostPorts.disconnect(mut h: HostPorts, id: u64) -> bool needs { Posix } {
 
 pub fn HostPorts.admit(mut h: HostPorts, id: u64, current: link.Principal, route: Route,
     ports: Vec<u16>, now_ns: u64) -> bool needs { Posix } {
+    h.admit_current(id, current, route, ports, 1, now_ns)
+}
+
+pub fn HostPorts.admit_current(mut h: HostPorts, id: u64, current: link.Principal, route: Route,
+    ports: Vec<u16>, revision: u64, now_ns: u64) -> bool needs { Posix } {
     let i = h.find(id) ?? return false
     if !(h.slots[i].phase is .Held) { return false }
-    if now_ns >= h.slots[i].deadline || !h.matches(current, route, ports) {
+    if now_ns >= h.slots[i].deadline || !h.matches(current, route, ports, revision) {
         let _ = h.reject(id)
         return false
     }
