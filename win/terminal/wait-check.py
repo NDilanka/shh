@@ -10,7 +10,7 @@ import sys
 import time
 from contextlib import ExitStack
 
-from check import Screen, flags, handle, kernel, keyboard, probe_line, screen_buffer
+from check import Event, Screen, flags, handle, kernel, keyboard, probe_line, screen_buffer
 
 
 kernel.CreateEventW.restype = w.HANDLE
@@ -55,17 +55,29 @@ def run(exe, case):
         before = state()
         assert kernel.FlushConsoleInputBuffer(handle(source))
         if case.startswith("idle-"):
-            p = subprocess.run([exe, "idle"], stdin=source, stdout=out, stderr=subprocess.PIPE, timeout=16)
-            assert p.returncode == 0, (case, p.returncode, p.stderr)
-            m = re.fullmatch(rb"idle wait returned (\d+) times, (\d+) before the 10-second deadline\r?\n", p.stderr)
-            assert m, p.stderr
+            with subprocess.Popen([exe, "idle-before" if case == "idle-before" else "idle"],
+                                  stdin=source, stdout=out, stderr=subprocess.PIPE) as p:
+                try:
+                    if case == "idle-after":
+                        assert probe_line(p, "idle wait") == b"waiting"
+                        focus, written = Event(0x0010, 1, 0, 0, 0, "\0", 0), w.DWORD()
+                        assert kernel.WriteConsoleInputW(handle(source), ctypes.byref(focus), 1, ctypes.byref(written))
+                        assert written.value == 1
+                    _, result = p.communicate(timeout=16)
+                    assert p.returncode == 0, (case, p.returncode, result)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=5)
+            m = re.fullmatch(rb"idle wait returned (\d+) times, (\d+) before the 10-second deadline\r?\n", result)
+            assert m, result
             returns, early = map(int, m.groups())
             if case == "idle-before":
                 assert returns > 100 and early == returns - 1, (returns, early)
             else:
                 assert (returns, early) == (1, 0), (returns, early)
             assert state() == before
-            print(case, p.stderr.decode().strip())
+            print(case, result.decode().strip())
             return
 
         go, cancel, extra = (event(stack) for _ in range(3))
@@ -89,8 +101,6 @@ def run(exe, case):
                 assert probe_line(child, "wait readiness") == b"ready"
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
-                assert kernel.FlushConsoleInputBuffer(handle(source))
-
                 if case == "both":
                     udp.sendto(b"udp", ("127.0.0.1", int(udp_port)))
                     keyboard(source, "x")
