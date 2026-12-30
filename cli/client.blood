@@ -2,11 +2,14 @@ namespace remote
 
 priv fn help() -> u8 needs { std.sys.Stdio } {
     let features = if std.os.target() is .Windows {
-        "Windows preview: copy, copy comparison, forwarding and tool mode are not available.\n"
+        "Windows preview: copy, copy comparison, forwarding, SSH import and tool mode are not available.\n"
     } else {
         """
   shh --tool [SSH options] NAME tail...
                                Run Git, rsync or configured Ansible over SHH
+  shh import [NAME]            List SSH names or save one as an unpaired hint
+  shh pair NAME --confirm-address IP
+                               Confirm a saved name against the invitation
   shh cp FROM TO               Copy with exactly one NAME:path
   shh cp --check FROM TO       Compare current regular-file contents, read only
   shh -N -L PORT:HOST:PORT NAME  Forward a loopback port
@@ -94,9 +97,15 @@ priv fn report(cmd: Command, job: str, outcome: Option<forward.Outcome>) -> u8
     }
 }
 
-priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
+priv fn pair(home: str, root: str, name: str, local: std.sys.SocketAddr, confirmation: str) -> u8
     needs { handshake.ClientStore, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Clock,
-        std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
+        std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let hint: Option<shh_setup.HostHint> = if std.os.target() is .Linux {
+        shh_setup.read_hint(home, name) ?? return error("cannot read the saved hint for $name safely. Nothing sent. Check ~/.shh-imports.")
+    } else { .None }
+    if !confirmation.is_empty() && hint.is_none() {
+        return error("no saved hint for $name. Nothing sent. Pair without --confirm-address.")
+    }
     let bytes = if std.sys.Stdio.is_tty(0) {
         std.sys.Tty.prompt_no_echo("Paste invitation: ", 10928) ?? return error("cannot hide input. Nothing sent. Use a private pipe.")
     } else {
@@ -105,6 +114,10 @@ priv fn pair(root: str, name: str, local: std.sys.SocketAddr) -> u8
     defer bytes.zeroize()
     let text = bytes.to_str() ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
     let deadline = sign_in_deadline(std.sys.Clock.now())
+    if hint is .Some(saved) {
+        let address = handshake.invitation_host(text.trim()) ?? return error("invalid invitation. Nothing sent. Copy the full invitation.")
+        if !shh_setup.pairing_hint(saved, address, confirmation) { return 255 }
+    }
     let login = handshake.prepare(root, name, text.trim()) ?? return error("cannot reserve $name. Nothing sent. Check the invitation, name and private storage.")
     let connected: Option<quic.Client> = try { handshake.dial_until(login, local, .Some(deadline)) catch {
         handshake.Error.Busy => return error("host identity store busy. Pairing did not start. The invitation is still usable if unexpired, with a different name. $name remains reserved."),
@@ -139,16 +152,22 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     if std.os.target() is .Windows && cmd.action is .Forward(_) {
         return error("forwarding is not available on Windows. Nothing sent.")
     }
-    let root = if std.os.target() is .Windows {
-        winstore.default_root() ?? return error("cannot find private client storage. Nothing sent. Check the Windows account.")
+    let (home, root) = if std.os.target() is .Windows {
+        if cmd.action is .Import { return error("SSH import is not available on Windows. Nothing sent.") }
+        if cmd.action is .Pair(confirmation) && !confirmation.is_empty() {
+            return error("SSH import confirmation is not available on Windows. Nothing sent.")
+        }
+        ("", winstore.default_root() ?? return error("cannot find private client storage. Nothing sent. Check the Windows account."))
     } else {
         let .Some(home) = std.sys.Env.var("HOME") else { return error("no HOME. Nothing ran. Set a private home directory.") }
-        "$home/.shh"
+        if cmd.action is .Import { return shh_setup.import_settings(home, cmd.host) }
+        let root = "$home/.shh"
+        (move home, move root)
     }
     let bind = std.sys.Env.var("SHH_BIND") ?? "127.0.0.1"
     let local = std.sys.SocketAddr.parse_ip(bind, 0) ?? return error("invalid SHH_BIND. Nothing ran. Use a local IP.")
     let name = cmd.host
-    if cmd.action is .Pair { return pair(root, name, local) }
+    if cmd.action is .Pair(confirmation) { return pair(home, root, name, local, confirmation) }
     let guard = std.sys.ignore_sigpipe_scoped() ?? return error("cannot protect result output. Nothing ran. Check the local pipe.")
     defer guard.restore()
     let job: str = ""

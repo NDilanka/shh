@@ -12,8 +12,8 @@ import tempfile
 client = Path(sys.argv[1]).resolve(strict=True)
 
 
-def invoke(*args, expected=255):
-    p = subprocess.run([client, *args], input=b"", capture_output=True, timeout=5)
+def invoke(*args, expected=255, env=None):
+    p = subprocess.run([client, *args], input=b"", capture_output=True, timeout=5, env=env)
     assert p.returncode == expected, (args[0], p.returncode)
     return p
 
@@ -28,6 +28,12 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
                  ("--tool", "lab", "true")]:
         disabled = invoke(*args)
         assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
+    no_home = dict(os.environ, SHH_BIND="not an address")
+    no_home.pop("HOME", None)
+    for args in [("import",), ("import", "lab"), ("pair", "lab", "--confirm-address", "127.0.0.1")]:
+        disabled = invoke(*args, env=no_home)
+        assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
+    assert b"not paired" in invoke("import", "--", "true").stderr
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr
     assert b"descriptor" in invoke("--result-fd", "2147483647", "lab", "true").stderr
     invalid = invoke("--request", "a" * 32, "--result-fd", "999", "lab", "--", "echo", "test")
@@ -60,4 +66,4 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     job = json.loads(receipt)
     assert re.fullmatch("[0-9a-f]{32}", job["id"]) and job["state"] == "connection"
     assert json.loads(invoke("status", "lab", job["id"]).stdout) == job
-    print("Native help, disabled file and forwarding modes, refusals and result descriptor passed")
+    print("Native help, disabled file, forwarding and import modes, refusals and result descriptor passed")
