@@ -1,5 +1,14 @@
 namespace remote
 
+pub fn linux_arguments() -> Option<Vec<str>> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() {
+        let word = raw.to_str() ?? return .None
+        args.push(move word)
+    }
+    .Some(move args)
+}
+
 priv enum Action {
     Help
     Pair(str)
