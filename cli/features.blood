@@ -118,8 +118,21 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
         }
         let answer: link.Continuation = if !(ready.recv() ?? false) {
             .Unknown
-        } else if (try stream.open(kind, params)).is_ok() && (try stream.reply()) is .Ok(.Accept) {
-            f.run(mut stream)
+        } else if (try stream.open(kind, params)).is_ok() {
+            match (try stream.reply()) {
+                .Ok(.Accept) => f.run(mut stream),
+                .Ok(.Refuse { code: 503, .. }) => {
+                    let tail = std.bytes.Bytes.new()
+                    if (try stream.finish()).is_ok() && (try stream.read(mut tail, 1)) is .Ok(0) {
+                        .Done { status: error("host busy. This attempt did not start.") }
+                    } else { .Unknown }
+                }
+                .Ok(.Refuse { code: 400, .. }) if f is .Ports(_) =>
+                    .Done { status: error("unsupported forward version; use v2 on both ends.") },
+                .Ok(.Refuse { .. }) if f is .File(_) =>
+                    .Done { status: error("copy refused. Check permissions and confirm compatible versions.") },
+                _ => .Unknown,
+            }
         } else { .Unknown }
         stream.close()
         let delivered = wire.join_ok()

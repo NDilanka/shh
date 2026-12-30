@@ -44,11 +44,11 @@ def refused_terminal(client, *args):
         os.close(master)
 
 
-def console(client, stack):
+def console(client, stack, alias="mybox"):
     master, slave = pty.openpty()
     stack.callback(os.close, master)
     termios.tcsetwinsize(slave, (28, 100))
-    proc = client.start("mybox", stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_tty)
+    proc = client.start(alias, stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_tty)
     os.close(slave)
     stack.callback(stop, proc)
     output = bytearray()

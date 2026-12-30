@@ -75,6 +75,14 @@ SHH errors return 255 with a diagnostic on stderr, never fake program output. Af
 
 `shhd --listen IP:PORT --claim-limit N` sets the host-wide command record limit (default 4096, maximum 65536), including abandoned requests and other devices. At capacity, new commands are refused. Status queries still work. Check the records in `$HOME/.shhd/commands` on the host. Once safe to interrupt active work, restart with the same home and port and a higher limit. **Do not delete, rotate or truncate records.** Repeating a command with a fresh ID may repeat its effects.
 
+## Concurrent work
+
+One paired device can run up to 32 regular jobs, and a host can admit up to 96. This includes active commands, terminal attachments and copies. A detached terminal does not occupy a handler. The oldest 16 devices have two protected places each, including devices whose removal is still pending. The other places are shared. `shhd devices` identifies devices using only the shared pool. Status and terminal list have separate bounded capacity.
+
+A confirmed busy result means this attempt did not start or enter a queue. Missing confirmation is not proof of no effect. Use the same command request ID and look up its status.
+
+One device can keep up to 32 loopback listeners and the daemon up to 64. Idle listeners do not hold handlers. The host allows at most 256 forwarded connections, and one device can occupy at most 128. This preview grants **one forwarding target per device**.
+
 ## Private integration test
 
 Run as an ordinary user after building. Requires Linux, Python 3.12+, `ip`, `unshare`, `setpriv`, `flock`, `bwrap`, `ldd` and unprivileged user namespaces. The harness creates private filesystems and PID namespaces with no SSH tools and joins two private network namespaces with a single virtual cable. It uses disposable homes and keys.
@@ -84,6 +92,10 @@ python3 cli/end_to_end.py --check-isolation
 python3 cli/end_to_end.py --commands-only
 python3 cli/end_to_end.py
 python3 -B cli/check_registry.py
+python3 -B cli/check_capacity.py --jobs 96 --rounds 5
+blood build remote.slow.main -o build/slow
+python3 -B cli/check_net_load.py
+python3 -B cli/check_killed_upload.py
 ```
 
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.
