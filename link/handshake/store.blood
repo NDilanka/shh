@@ -82,16 +82,3 @@ priv fn read_bytes(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std
     }
     .Some(move bytes)
 }
-
-priv fn read_record<T: std.Json>(path: str) -> Option<T> needs { std.os.Libc } fails { Error, std.os.Errno } {
-    let .Some(bytes) = read_bytes(path, STORE_LIMIT)? else { return .None }
-    let text = bytes.to_str() catch { _ => fail Error.Refused }
-    let value = std.json.decode<T>(text) catch { _ => fail Error.Refused }
-    .Some(move value)
-}
-
-priv fn persist<T: std.Json>(path: str, data: T) needs { std.os.Libc } fails { Error, std.os.Errno } {
-    let text = std.json.encode(data)
-    if text.len() > STORE_LIMIT { fail .Refused }
-    std.os.save_atomic(path, text)?
-}

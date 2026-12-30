@@ -1,0 +1,170 @@
+namespace handshake
+
+test "route JSON distinguishes legacy and empty and rejects broad and mismatched routes" {
+    let legacy = std.json.decode<Grant>("{\"rights\":[\"forward.local\"],\"target\":\"0:127.0.0.1:9001\"}")?
+    assert legacy.forwarding.is_none()
+    assert !std.json.encode(legacy).contains("\"forwarding\"")
+    let empty = Grant { rights: ["forward.local"], forwarding: .Some([]) }
+    let encoded = std.json.encode(empty)
+    assert encoded.contains("\"forwarding\":[]")
+    assert std.json.decode<Grant>(encoded)?.forwarding.is_some()
+    assert (try check_routes(Grant { target: legacy.target.clone(), forwarding: .Some([]) })).is_err()
+    for scope in [TcpWideScope.Loopback, .WideIpv4Filtered, .ReachableIpv4Enforced] {
+        let broad = ForwardEntry.Tcp {
+            direction: .Local, listener: 9000, destination: .AllTcp { scope },
+        }
+        assert (try check_routes(Grant { rights: ["terminal", "forward.local"], forwarding: .Some([broad]) })).is_err()
+    }
+    let named = ForwardEntry.Tcp {
+        direction: .Socks, listener: 1080, destination: .Named {
+            name: "db.internal", port: 5432, approved: [NamedEndpoint { address: "10.0.0.1", port: 5432 }],
+        },
+    }
+    assert std.json.encode(named).contains("\"kind\":\"named\"")
+    assert (try check_routes(Grant { rights: ["forward.dynamic"], forwarding: .Some([named]) })).is_err()
+    assert (try exact_private_ipv4("10.0.0.1")).is_ok()
+    for bad in ["10.0.0.01", "::ffff:10.0.0.1", "fd00::1", "127.0.0.2", "0.0.0.0", "224.0.0.1", "localhost"] {
+        assert (try exact_private_ipv4(bad)).is_err()
+    }
+    let unix = ForwardEntry.Unix { direction: .Reverse, listener: "/private/listener", destination: "/private/dest" }
+    assert (try check_routes(Grant { rights: ["forward.unix"], forwarding: .Some([unix.clone()]) })).is_err()
+    check_routes(Grant { rights: ["forward.unix", "forward.reverse"], forwarding: .Some([unix]) })?
+    assert (try check_socket_path("/private/dest/../other")).is_err()
+}
+
+test "route edits serialize with admission and fence the exact revision until cleanup" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-route-edit")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let host = "$root/host"
+        let target = TcpDestination.MachinePort { port: 9001 }
+        let route = ForwardEntry.Tcp { direction: .Local, listener: 0, destination: target.clone() }
+        let grant = Grant {
+            rights: ["exec", "jump", "forward.local"],
+            jump: .Some(JumpGrant { alias: "next", address: "10.77.0.2", port: 9002 }),
+            forwarding: .Some([route.clone()]),
+        }
+        let _ = start(host, "127.0.0.1", 24001)?
+        let login = prepare("$root/client", "somebox", invite(host, grant)?)?
+        assert authorize(host, proof_for(login)?)?.is_none()
+        let signing = lookup("$root/client", "somebox")?
+        let paired = devices(host)?[0].clone()
+        let who = paired.principal()
+        let saved = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        let invalid = decode_registry(saved)?
+        invalid.devices[0].route_revision = 0
+        let malformed = "[2,${std.json.encode(invalid)}]"
+        std.os.save_atomic("$host/host.json", malformed)?
+        assert (try current(host, who)).is_err()
+        let proof = proof_for(signing)?
+        let refused = try {
+            let _ = authorize(host, proof)?
+            false
+        } catch { Error.Refused => true, e => fail e }
+        assert refused
+        let after = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        assert after.view_of().eq(malformed)
+        std.os.save_atomic("$host/host.json", saved)?
+        let lease = lock_routes(host, who, .None)?
+        {
+            defer lease.release()
+            assert lease.device().route_revision == 1
+            assert lease.permits(route)
+            assert lease.tcp_target(.Local, 0, target)? == std.sys.SocketAddr.localhost(9001)
+            let wrong: Option<std.sys.SocketAddr> = try lease.tcp_target(.Local, 9000, target)
+            let wrong_alias: Option<std.sys.SocketAddr> = try lease.jump_target("wrong")
+            assert wrong.is_none() && wrong_alias.is_none()
+            let busy = try {
+                let _ = replace_routes(host, paired.id, paired.generation, 1, .Some([]), .None)?
+                false
+            } catch { Error.Busy => true, e => fail e }
+            assert busy
+        }
+        let change = replace_routes(host, paired.id, paired.generation, 1, .Some([]), .None)?
+        assert change.revision == 2 && current(host, who)?.route_pending
+        assert (try current_routes(host, who)).is_err()
+        let stale_completion: Option<()> = try routes_completed(host, RouteChange {
+            device: paired.id.clone(), generation: paired.generation, revision: 1,
+        })
+        assert stale_completion.is_none()
+        let _ = start(host, "127.0.0.1", 24002)?
+        assert (try current_routes(host, who)).is_err()
+        routes_completed(host, change)?
+        assert current_routes(host, who)?.route_revision == 2
+        assert current_routes(host, who)?.grant.jump.is_none()
+        {
+            let latest = lock_routes(host, who, .Some(2))?
+            defer latest.release()
+            assert !latest.permits(route)
+            let blocked: Option<std.sys.SocketAddr> = try latest.tcp_target(.Local, 0, target)
+            assert blocked.is_none()
+        }
+        let old: Option<RouteLease> = try lock_routes(host, who, .Some(1))
+        match move old {
+            .Some(lease) => { lease.release(); assert false },
+            .None => (),
+        }
+        let latest = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        std.os.save_atomic("$host/host.json", saved)?
+        let restored: Option<Machine> = try start(host, "127.0.0.1", 24003)
+        assert restored.is_none()
+        assert (try current(host, who)).is_err()
+        let unchanged = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        assert unchanged.view_of().eq(saved)
+        std.os.save_atomic("$host/host.json", latest)?
+        assert current_routes(host, who)?.route_revision == 2
+        let _ = remove(host, paired.id)?
+        std.os.save_atomic("$host/host.json", latest)?
+        assert (try current(host, who)).is_err()
+        let removed: Option<Machine> = try start(host, "127.0.0.1", 24003)
+        assert removed.is_none()
+    }
+}
+
+test "a legacy route edit requires an explicit replacement list" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-legacy-edit")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let host = "$root/host"
+        let spec = "0:127.0.0.1:9001"
+        let _ = start(host, "127.0.0.1", 24001)?
+        let offer = invite(host, Grant { rights: ["forward.local"], target: spec.clone() })?
+        let login = prepare("$root/client", "somebox", offer)?
+        assert authorize(host, proof_for(login)?)?.is_none()
+        let d = devices(host)?[0].clone()
+        let refused: Option<RouteChange> = try replace_routes(host, d.id, d.generation, 1, .None, .None)
+        assert refused.is_none()
+        assert current_routes(host, d.principal())?.grant.target == spec
+        let entry = ForwardEntry.Tcp {
+            direction: .Local, listener: 0, destination: .MachinePort { port: 9001 },
+        }
+        let change = replace_routes(host, d.id, d.generation, 1, .Some([entry.clone()]), .None)?
+        assert (try current_routes(host, d.principal())).is_err()
+        routes_completed(host, change)?
+        let lease = lock_routes(host, d.principal(), .Some(2))?
+        defer lease.release()
+        assert lease.permits(entry) && lease.device().grant.target.is_empty()
+    }
+}
+
+test "v2 registry rejects wrong envelopes and never initializes over them" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-route-envelope")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let host = "$root/host"
+        let _ = start(host, "127.0.0.1", 24001)?
+        for invalid in ["[3,{}]", "[2,{}]", "broken", "{}"] {
+            std.os.save_atomic("$host/host.json", invalid)?
+            let started: Option<Machine> = try start(host, "127.0.0.1", 24001)
+            assert started.is_none()
+            let bytes = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+            assert bytes.view_of().eq(invalid)
+        }
+    }
+}

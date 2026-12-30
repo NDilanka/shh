@@ -1,0 +1,245 @@
+namespace handshake
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RouteDirection {
+    Local
+    Reverse
+    Socks
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum TcpDestination {
+    MachinePort { port: u16 }
+    PrivateEndpoint { address: str, port: u16 }
+    Named { name: str, port: u16, approved: Vec<NamedEndpoint> }
+    AllTcp { scope: TcpWideScope }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NamedEndpoint {
+    pub address: str
+    pub port: u16
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TcpWideScope {
+    Loopback
+    WideIpv4Filtered
+    ReachableIpv4Enforced
+}
+
+@derive(Eq, std.Json)
+@std.Json(tag: "transport", rename_all: "lowercase", deny_unknown_fields)
+pub enum ForwardEntry {
+    Tcp { direction: RouteDirection, listener: u16, destination: TcpDestination }
+    Unix { direction: RouteDirection, listener: str, destination: str }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JumpGrant {
+    pub alias: str
+    pub address: str
+    pub port: u16
+}
+
+priv fn exact_private_ipv4(address: str) -> std.sys.Ipv4Addr fails { Error } {
+    let ip = std.sys.Ipv4Addr.parse(address) catch { _ => fail Error.Refused }
+    let b = ip.octets()
+    let allowed = b[0] == 10 || (b[0] == 192 && b[1] == 168) ||
+        (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+    if !allowed || ip.text() != address { fail .Refused }
+    ip
+}
+
+priv fn external_private(address: str, port: u16) -> std.sys.SocketAddr
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if port == 0 { fail .Refused }
+    let ip = exact_private_ipv4(address)?
+    if std.sys.Net.local_addrs()?.contains(ip) { fail .Refused }
+    std.sys.SocketAddr.v4(ip, port)
+}
+
+/// Call on the machine making the TCP connection, immediately before dialing.
+pub fn TcpDestination.endpoint(d: TcpDestination) -> std.sys.SocketAddr
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    match d {
+        .MachinePort { port } => {
+            if port == 0 { fail .Refused }
+            std.sys.SocketAddr.localhost(port)
+        },
+        .PrivateEndpoint { address, port } => external_private(address, port)?,
+        .Named { .. } | .AllTcp { .. } => fail .Refused,
+    }
+}
+
+priv fn route_right(direction: RouteDirection) -> str {
+    match direction {
+        .Local => "forward.local",
+        .Reverse => "forward.reverse",
+        .Socks => "forward.dynamic",
+    }
+}
+
+priv fn check_socket_path(path: str) fails { Error } {
+    if !path.starts_with("/") || path.len() > 107 || path.contains("\0") { fail .Refused }
+    let tail = path[1..].clone()
+    for component in tail.split("/") {
+        if component.is_empty() || component == "." || component == ".." { fail .Refused }
+    }
+}
+
+priv fn check_routes(grant: Grant) fails { Error } {
+    if grant.jump is .Some(j) {
+        if !grant.rights.contains("jump") || j.port == 0 { fail .Refused }
+        check_alias(j.alias)?
+        let _ = exact_private_ipv4(j.address)?
+    }
+    let .Some(entries) = grant.forwarding else { return }
+    if !grant.target.is_empty() || entries.len() > 32 { fail .Refused }
+    for i in 0..entries.len() {
+        let entry: view ForwardEntry = entries[i]
+        for previous in 0..i {
+            if entry == entries[previous] { fail .Refused }
+        }
+        match entry {
+            .Tcp { direction, destination, .. } => {
+                if !grant.rights.contains(route_right(direction)) { fail .Refused }
+                match destination {
+                    .MachinePort { port } => if port == 0 { fail .Refused },
+                    .PrivateEndpoint { address, port } => {
+                        if port == 0 { fail .Refused }
+                        let _ = exact_private_ipv4(address)?
+                    },
+                    .Named { .. } | .AllTcp { .. } => fail .Refused,
+                }
+            },
+            .Unix { direction, listener, destination } => {
+                if direction == .Socks || !grant.rights.contains(route_right(direction)) ||
+                    !grant.rights.contains("forward.unix") { fail .Refused }
+                check_socket_path(listener)?
+                check_socket_path(destination)?
+            },
+        }
+    }
+}
+
+priv fn Device.jump_target(d: Device, alias: str) -> std.sys.SocketAddr
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if d.revoked || d.route_pending || d.route_revision == 0 || !d.grant.rights.contains("jump") { fail .Refused }
+    let .Some(grant) = d.grant.jump else { fail .Refused }
+    if alias != grant.alias { fail .Refused }
+    external_private(grant.address, grant.port)?
+}
+
+/// Read a route grant without taking the transaction lock. Not an effect permit.
+pub fn current_routes(root: str, principal: link.Principal) -> Device
+    needs { std.os.Libc } fails { Error } {
+    let device = current(root, principal)?
+    if device.route_pending || device.route_revision == 0 { fail .Refused }
+    check_routes(device.grant)?
+    move device
+}
+
+pub linear struct RouteLease {
+    priv lock: std.os.Fd
+    priv device: Device
+}
+
+/// Serialize registration and the immediate nonblocking effect with policy installation.
+/// A resumed registration must pass its captured revision, not None.
+pub fn lock_routes(root: str, principal: link.Principal, expected_revision: Option<u64>) -> RouteLease
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = lock_now(root)?
+    errdefer std.os.close_quiet(move lock)
+    let device = current_routes(root, principal)?
+    if expected_revision is .Some(revision) && revision != device.route_revision { fail .Refused }
+    RouteLease { lock: move lock, device: move device }
+}
+
+pub fn RouteLease.device(lease: view RouteLease) -> view Device from { lease } { lease.device }
+
+pub fn RouteLease.permits(lease: view RouteLease, requested: ForwardEntry) -> bool {
+    let .Some(entries) = lease.device.grant.forwarding else { return false }
+    for installed in entries {
+        if installed == requested { return true }
+    }
+    false
+}
+
+/// Check the exact stored route, then choose the numeric sockaddr on the dialing side.
+pub fn RouteLease.tcp_target(lease: view RouteLease, direction: RouteDirection,
+    listener: u16, destination: TcpDestination) -> std.sys.SocketAddr
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if !lease.permits(.Tcp { direction, listener, destination: destination.clone() }) { fail .Refused }
+    destination.endpoint()?
+}
+
+/// Resolve the one granted next hop, never an address supplied by the requester.
+pub fn RouteLease.jump_target(lease: view RouteLease, alias: str) -> std.sys.SocketAddr
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    lease.device.jump_target(alias)?
+}
+
+pub fn RouteLease.release(move lease: RouteLease) needs { std.os.Libc } {
+    let RouteLease { lock, .. } = move lease
+    std.os.close_quiet(move lock)
+}
+
+@derive(Eq)
+pub struct RouteChange {
+    pub device: str
+    pub generation: u64
+    pub revision: u64
+}
+
+/// Trusted local administration only. Returns a committed edit, not a cleanup receipt.
+pub fn replace_routes(root: str, id: str, generation: u64, expected_revision: u64,
+    forwarding: Option<Vec<ForwardEntry>>, jump: Option<JumpGrant>) -> RouteChange
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = lock_now(root)?
+    defer std.os.close_quiet(move lock)
+    let state = registry(root)?
+    for i in 0..state.devices.len() {
+        let d: view Device = state.devices[i]
+        if d.id != id || d.generation != generation { continue }
+        let revision = d.route_revision
+        if d.revoked || d.route_pending || revision == 0 || revision == std.u64.MAX ||
+            expected_revision != revision { fail .Refused }
+        let grant = d.grant.clone()
+        if !grant.target.is_empty() && forwarding.is_none() { fail .Refused }
+        grant.jump = jump.clone()
+        grant.forwarding = forwarding.clone()
+        if grant.forwarding.is_some() { grant.target = "" }
+        check_routes(grant)?
+        state.devices[i].grant = move grant
+        state.devices[i].route_revision = revision + 1
+        state.devices[i].route_pending = true
+        state.offers.clear()
+        persist_registry(root, mut state, true)?
+        return RouteChange { device: id.clone(), generation, revision: revision + 1 }
+    }
+    fail .Refused
+}
+
+/// Call only after every relevant registration has acknowledged the matching cleanup.
+pub fn routes_completed(root: str, change: RouteChange) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let lock = lock_now(root)?
+    defer std.os.close_quiet(move lock)
+    let state = registry(root)?
+    for i in 0..state.devices.len() {
+        let d: view Device = state.devices[i]
+        if d.id != change.device || d.generation != change.generation { continue }
+        if d.revoked || d.route_revision != change.revision { fail .Refused }
+        if d.route_pending {
+            state.devices[i].route_pending = false
+            persist_registry(root, mut state, true)?
+        }
+        return
+    }
+    fail .Refused
+}

@@ -1,0 +1,85 @@
+namespace handshake
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Offer {
+    priv hash: str
+    priv grant: Grant
+    priv issued: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Registry {
+    priv machine: Machine
+    priv host: str
+    priv port: u16
+    priv devices: Vec<Device>
+    priv offers: Vec<Offer>
+    priv policy_epoch: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyRegistry {
+    priv machine: Machine
+    priv host: str
+    priv port: u16
+    priv devices: Vec<Device>
+    priv offers: Vec<Offer>
+}
+
+priv fn read_epoch(root: str) -> Option<u64> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(raw) = read_bytes("$root.epoch", 32)? else { return .None }
+    let epoch = std.json.decode_bytes<u64>(raw) catch { _ => fail Error.Refused }
+    if epoch == 0 { fail .Refused }
+    .Some(epoch)
+}
+
+priv fn decode_registry(raw: [u8]) -> Registry fails { Error } {
+    if raw.len() < 5 || !raw[0..3].eq(b"[2,") || raw[raw.len() - 1] != ']' { fail .Refused }
+    let state = std.json.decode_bytes<Registry>(raw[3..raw.len() - 1]) catch { _ => fail Error.Refused }
+    if state.policy_epoch == 0 { fail .Refused }
+    for device in state.devices {
+        if device.route_revision == 0 { fail .Refused }
+    }
+    move state
+}
+
+priv fn registry(root: str) -> Registry needs { std.os.Libc } fails { Error, std.os.Errno } {
+    for _ in 0..2 {
+        let .Some(raw) = read_bytes("$root/host.json", STORE_LIMIT)? else { fail .Refused }
+        let state = decode_registry(raw)?
+        if read_epoch(root)? == .Some(state.policy_epoch) { return move state }
+    }
+    fail .Refused
+}
+
+priv fn startup_registry(root: str) -> Option<Registry> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    if read_epoch(root)?.is_some() { return .Some(registry(root)?) }
+    let .Some(raw) = read_bytes("$root/host.json", STORE_LIMIT)? else { return .None }
+    let legacy = std.json.decode_bytes<LegacyRegistry>(raw) catch { _ => fail Error.Refused }
+    let LegacyRegistry { machine, host, port, devices, .. } = move legacy
+    for i in 0..devices.len() {
+        if devices[i].route_revision != 0 || devices[i].route_pending ||
+            devices[i].grant.jump.is_some() || devices[i].grant.forwarding.is_some() { fail .Refused }
+        devices[i].route_revision = 1
+    }
+    .Some(Registry { machine: move machine, host: move host, port, devices: move devices, offers: [], policy_epoch: 0 })
+}
+
+priv fn persist_registry(root: str, mut state: Registry, policy_changed: bool)
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let advance = policy_changed || state.policy_epoch == 0
+    if advance {
+        if state.policy_epoch == std.u64.MAX { fail .Refused }
+        state.policy_epoch += 1
+    }
+    let payload = std.json.encode(state)
+    let text = "[2,$payload]"
+    if text.len() > STORE_LIMIT { fail .Refused }
+    // Keep the high-water mark outside the restorable state directory.
+    // A crash between writes must not make an older authorization snapshot usable.
+    if advance { std.os.save_atomic("$root.epoch", std.json.encode(state.policy_epoch))? }
+    std.os.save_atomic("$root/host.json", text)?
+}
