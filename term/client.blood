@@ -138,6 +138,8 @@ priv fn queue_input(mut c: Client, mut p: Pump) {
 priv fn pump(mut c: Client, mut stream: link.Stream, size: u64) -> Outcome needs { Sys, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let p = Pump { size }
     let writer = c.mode == .Create || c.mode == .Attach
+    let resize = if writer { Sys.resize_fd() } else { -1 }
+    let wake = [0u8; 256]
     stream.set_nonblocking(true)?
     while true {
         if process(mut c, mut p) is .Some(result) { return result }
@@ -159,8 +161,11 @@ priv fn pump(mut c: Client, mut stream: link.Stream, size: u64) -> Outcome needs
         if stream.pending() || !p.outgoing.is_empty() { interests |= 2 }
         if c.mode == .View || (writer && p.shown && c.typed.len() < 65536) { interests |= 4 }
         if !p.output.is_empty() { interests |= 8 }
-        let poll = Sys.poll([stream.borrow().raw_fd(), c.tty], interests, 80)
+        if resize >= 0 { interests |= 16 }
+        let timeout = if writer && resize < 0 { 80 } else { -1 }
+        let poll = Sys.poll([stream.borrow().raw_fd(), c.tty, resize], interests, timeout)
         if poll < 0 { return .Failed }
+        if (poll & 16) != 0 { let _ = Sys.read(resize, mut wake) }
         if (poll & 4) != 0 && c.mode == .View {
             let keys = std.bytes.Bytes.new()
             if receive(c.tty, mut keys) <= 0 { return .Failed }

@@ -21,6 +21,7 @@ Install `shh-term-worker` beside `shhd`. Wire `term.Sys` at both roots, `term.Tt
 - Host: reject invalid openers with `term.valid_params(request)`. For creation follow the registration steps below. For `attach` look up `term.worker_id(request)` instead. Pass `.Some(access)` to `term.serve(mut stream, request, access)?` with current owner and share grants. Close live streams on removal. Use `term.describe(worker)` to show authorized sessions on connect, when listing, and before ending one or removing its owner. `term.revoke(worker, removal)` distinguishes stopping owned work, detaching a guest and unconfirmed cleanup. Retry unresolved removals before accepting connections. Keep unresolved jobs revoked and pending.
 - A new authorized writer replaces the previous one and sets the size. Its input, including Ctrl-C, goes to the PTY; no local predictive echo. A read-only viewer has no input or resize rights. One writer, viewer and history fetch may run together. Device/generation plus a fresh writer lease bind reconnects. A worker reports the exact PTY write offset, including short writes. Only the unaccepted suffix may resume. A receipt proves PTY acceptance, not program execution.
 - On reconnect the worker draws the current screen before live output. Slow readers get replacement screens instead of a growing display queue. A separate 128 MiB memory ring holds PTY bytes; a history request emits explicit missing ranges if it has wrapped.
+- The Linux client waits for socket, tty or resize readiness. Its raw-mode guard installs a SIGWINCH wake pipe when the signal is available. If SIGWINCH is blocked or another handler owns it, the writer keeps the 80 ms size check. A read-only viewer or history fetch does not check the window on a timer.
 - No timer ends a known running, background or stopped job. The default detached idle limit is seven days. Set `SHH_IDLE_DAYS=never` or a positive day count up to 3650 on the daemon before creation. Expiry requires a shell prompt marker (OSC 133 B), no subsequent input/output, foreground shell and no other detected session processes. If uncertain, keep the terminal. Stop an unwanted terminal explicitly. A worker is independent of the connection and daemon process, not its service cgroup or the machine. A service manager that stops an entire cgroup needs a separate worker scope or service.
 
 ## Linux worker registration
@@ -44,6 +45,7 @@ Run as an ordinary user in a disposable Linux environment after building both bi
 ```sh
 python3 -B term/tests/terminal.py build/term-local --flood
 python3 -B term/tests/retirement.py build/term-local --faults
+python3 -B term/tests/idle.py build/term-local --event-driven
 python3 -B term/tests/compare.py
 unshare --user --map-current-user --keep-caps --mount --propagation private \
   --pid --fork --mount-proc python3 -B term/tests/managed.py build/term-local
@@ -52,6 +54,8 @@ unshare --user --map-current-user --keep-caps --mount --propagation private \
 The first command runs local link pairs. It cuts the worker relay within input and acknowledgment records, holds a reconnect while typing, and checks the resulting file independently of the screen. It also checks applications, real PTY control, detached progress, distinct guest grants, revocation and terminal cleanup. The retirement suite checks descendants, exit/removal races and durable evidence. Its optional `--faults` uses `strace` syscall injection for interrupted writes and failed launches. The comparison runs a temporary loopback OpenSSH server with pinned throwaway keys, not a system service. It needs Debian-style OpenSSH paths and a checkout whose ancestors satisfy StrictModes.
 
 The final command needs unprivileged user namespaces, `runsv` and `sv`. It overlays synthetic account files **only in the private mount namespace**, starts the installed worker via the local launcher and uses an isolated runit service. It checks shell identity and state across a managed stop/start of that launcher, not a stop of the whole cgroup or the real encrypted daemon. None of these commands measures network performance.
+
+The idle fixture traces expired waits with `strace`, sends the first key after 10 seconds, and checks three resizes without needing any more input. Omit `--event-driven` to log per-process CPU time and scheduling separately, without tracing overhead. `--blocked` tests the resize fallback with SIGWINCH masked.
 
 ## Encrypted loopback fixture
 
