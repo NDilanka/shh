@@ -38,13 +38,16 @@ func exercise(ch ssh.Channel) error {
 		if enabled {
 			mode = 1
 		}
-		focus := []byte(fmt.Sprintf("\x1b[?1004;%d$y", mode))
+		focusOn, focusOff := []byte("\x1b[?1004;1$y"), []byte("\x1b[?1004;2$y")
 		paste := []byte(fmt.Sprintf("\x1b[?2004;%d$y", mode))
-		focusReply, pasteReply, report := false, false, false
+		focusState := 0
+		pasteReply, report := false, false
 		for {
 			switch {
-			case !focusReply && bytes.HasPrefix(got, focus):
-				got, focusReply = got[len(focus):], true
+			case focusState == 0 && bytes.HasPrefix(got, focusOn):
+				got, focusState = got[len(focusOn):], 1
+			case focusState == 0 && bytes.HasPrefix(got, focusOff):
+				got, focusState = got[len(focusOff):], 2
 			case !pasteReply && bytes.HasPrefix(got, paste):
 				got, pasteReply = got[len(paste):], true
 			case enabled && (bytes.HasPrefix(got, []byte("\x1b[I")) || bytes.HasPrefix(got, []byte("\x1b[O"))):
@@ -54,8 +57,8 @@ func exercise(ch ssh.Channel) error {
 			}
 		}
 	validated:
-		if !focusReply || !pasteReply || (enabled && !report) {
-			return fmt.Errorf("phase %d: missing terminal mode reply or focus report, remaining input %x", i, got)
+		if focusState == 0 || !pasteReply || (enabled && (focusState != 1 || !report)) {
+			return fmt.Errorf("phase %d: focus state %d, expected paste reply %t, focus report %t", i, focusState, pasteReply, report)
 		}
 		want := []byte("one\r\ntwo\r\n\x1b[I!")
 		if enabled {
@@ -64,7 +67,7 @@ func exercise(ch ssh.Channel) error {
 		if !bytes.Equal(got, want) {
 			return fmt.Errorf("phase %d: received %x, expected %x", i, got, want)
 		}
-		fmt.Printf("phase %d: exact input, remote mode enabled=%t\n", i, enabled)
+		fmt.Printf("phase %d: exact input, focus state=%d, paste state=%d\n", i, focusState, mode)
 	}
 	_, err := ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 	if err != nil {

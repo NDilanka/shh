@@ -10,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-from check import Point, Screen, flags, handle, kernel, keyboard, screen_buffer
+from check import Point, Screen, flags, handle, kernel, keyboard, mode_readback, report_window_visibility, screen_buffer
 
 
 def expect_screen(out, tag, process):
@@ -42,6 +42,8 @@ def console(peer):
 
         before = state()
         assert kernel.FlushConsoleInputBuffer(handle(source))
+        report_window_visibility()
+        mode_readback(source, out, "before stock SSH")
         with sp.Popen([peer], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
                       creationflags=sp.CREATE_NO_WINDOW) as test_peer:
             log = Path(scratch) / "debug.log"
@@ -86,11 +88,15 @@ def console(peer):
                 assert test_peer.wait(timeout=5) == 0, test_peer.stderr.read().decode("utf-8", "replace")
                 print(test_peer.stdout.read().decode("ascii"), end="")
                 assert state() == before, "stock SSH did not restore the original console"
+                mode_readback(source, out, "after stock SSH")
             except BaseException:
                 stop(test_peer)
                 print(test_peer.stdout.read().decode("ascii", "replace"), end="")
-                peer_error = test_peer.stderr.read().decode("ascii", "replace")
-                print("peer ended before input:", bool(peer_error), file=sys.stderr)
+                peer_error = test_peer.stderr.read().decode("ascii", "replace").strip()
+                if re.fullmatch(r"phase \d+: focus state \d+, expected paste reply (true|false), focus report (true|false)", peer_error):
+                    print(peer_error, file=sys.stderr)
+                else:
+                    print("peer reported an error:", bool(peer_error), file=sys.stderr)
                 if log.exists():
                     # Preserve stage diagnostics without runner paths, usernames, versions or the pin.
                     debug = log.read_text(encoding="utf-8", errors="replace")
