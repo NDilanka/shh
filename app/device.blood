@@ -285,7 +285,8 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     if event == "receipt" {
         let reply = f[7].split("!")
         if pending == "" || reply.len() != 7 || reply[0] != "R1" ||
-           f[7] != "R1!${reply[1]}!${reply[2]}!$pending" { fail Invalid {} }
+           f[7] != "R1!${reply[1]}!${reply[2]}!$pending" ||
+           (reply[1] == "applied" || reply[1] == "held") && reply[2] != reply[6] { fail Invalid {} }
         return "ok"
     }
     let receipt = f[5].split("!")
