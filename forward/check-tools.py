@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as home:
                        (b"-p", ["-p", "2201"]), (b"-l", ["-l", "other"]),
                        (b"-o User", ["-o", "User=other"]), (b"-o ConnectTimeout", ["-oConnectTimeout=3"]),
                        (b"-o ControlMaster", ["-oControlMaster=ask"]), (b"-S", ["-S", "socket"]),
-                       (b"-O", ["-O", "check"]), (b"-t", ["-tt"])]:
+                       (b"-O", ["-O", "check"])]:
         r = run(binary, *args, "fixture", "touch bad", status=255)
         assert not (root / "bad").exists() and name in r.stderr and not r.stdout
     assert run(binary, "-p22", "-T", "fixture@fixture", "printf '%s' 'a b'").stdout == b"a b"
@@ -80,16 +80,18 @@ retry_files_enabled = False
 ssh_executable = {binary}
 """
     (root / "ansible.cfg").write_text(config)
+    env["ANSIBLE_TIMEOUT"] = "0"
     stock = run("ansible", "fixture", "-vvvv", "-m", "raw", "-a", "touch bad", status=4)
-    assert not (root / "bad").exists() and b"unsupported or invalid -t" in stock.stdout
+    assert not (root / "bad").exists() and b"terminal command unavailable; nothing started" in stock.stdout
     for flag in (b"-C", b"ControlMaster=auto", b"ControlPersist=60s"):
         assert flag in stock.stdout
-    print("Default Ansible SSH arguments refused at -tt; no remote effect", flush=True)
+    print("Default Ansible requested -tt; the fixture without a PTY runner refused before dispatch", flush=True)
     (root / "ansible.cfg").write_text(config + """\
 usetty = False
 pipelining = True
 transfer_method = piped
 """)
+    del env["ANSIBLE_TIMEOUT"]
     waiting = run("ansible", "fixture", "-vvvv", "-m", "raw", "-a", "touch bad", status=4)
     assert b"cannot honor -o ConnectTimeout" in waiting.stdout and not (root / "bad").exists()
     env["ANSIBLE_TIMEOUT"] = "0"

@@ -14,7 +14,7 @@ test "tool options must not redirect or change accounts silently" {
     let call = compatibility(["-p", "2200", "-luser", "-T", "user@fixture", "echo", "'two words'"])?
     assert call.port == 2200 && call.user == "user" && call.host == "fixture"
     assert call.script == "echo 'two words'"
-    for flag in ["-t", "-i", "-oStrictHostKeyChecking=no", "-oForwardAgent=yes", "-oProxyJump=bad"] {
+    for flag in ["-i", "-oStrictHostKeyChecking=no", "-oForwardAgent=yes", "-oProxyJump=bad"] {
         assert (try compatibility([flag.clone(), "host", "id"])).is_err()
     }
     assert (try compatibility(["-luser", "other@fixture", "id"])).is_err()
@@ -25,6 +25,20 @@ test "tool options must not redirect or change accounts silently" {
     assert rsync.script == "rsync --server -logDtpre.iLsfxCIvu . a\\ b"
     let probe = compatibility(["-G", "fixture"])?
     assert prepare_tool(probe, "fixture", "", 2200, 10, "")? is .Probe("hostname fixture\nport 2200\n")
+}
+
+test "tool distinguishes disabled requested and forced terminals before transport" {
+    let a = parse_tool(["-tt", "fixture", "id"])?
+    let b = parse_tool(["-t", "fixture", "id"])?
+    let c = parse_tool(["-tt", "-T", "fixture", "id"])?
+    let .Run(force) = prepare_tool(a, "fixture", "", 22, 0, "")? else { fail Error.Protocol }
+    let .Run(requested) = prepare_tool(b, "fixture", "", 22, 0, "")? else { fail Error.Protocol }
+    let .Run(pipe) = prepare_tool(c, "fixture", "", 22, 0, "")? else { fail Error.Protocol }
+    assert force.tty() is .Force && requested.tty() is .Request && pipe.tty() is .Pipe
+    assert (try force.without_tty()).is_err()
+    assert requested.without_tty()?.tty() is .Pipe
+    let no_input = parse_tool(["-n", "-tt", "fixture", "id"])?
+    assert (try prepare_tool(no_input, "fixture", "", 22, 0, "")).is_err()
 }
 
 test "tool timeout must be supported by dial and zero requests no limit" {

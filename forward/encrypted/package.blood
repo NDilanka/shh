@@ -1,7 +1,7 @@
 Package {
     name: "forward.encrypted"
-    ffi: Ffi {}
-    caps: [.Env, .Clock, .Fs, .Net, .Process, .Stdio, .Scheduler]
+    ffi: Ffi { symbols: ["poll", "shutdown"] }
+    caps: [.Env, .Clock, .Fs, .Net, .Process, .Stdio, .Scheduler, .Random]
     deps: [
         // Blood keeps the first occurrence of libcrypto. Link TLS users first.
         Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true },
@@ -10,5 +10,8 @@ Package {
         Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
         Dep { name: "trial", caps: [.Net, .Clock, .Fs, .Scheduler], allow_ffi: true },
+        Dep { name: "term", caps: [.Net, .Env, .Stdio, .Random, .Process, .Fs, .Scheduler, .Clock], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
     ]
 }

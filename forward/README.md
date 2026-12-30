@@ -171,6 +171,37 @@ then the original command bytes on submit only. After acceptance, byte 1
 enters the normal command stream. Byte 2 returns just state and value bytes
 (1 exit, 2 signal, 3 not started, 4 running, 5 unknown, 6 refused).
 
+### One tracked command in a PTY
+
+The terminal submit variant remains an `exec` stream. Its params are byte
+34, the 32-byte request ID, a big-endian u64 terminal size (`rows << 16 |
+columns`), then the original command bytes. The claim binds that tag, size,
+and exact command; it uses the same device, generation, ID and store as
+ordinary exec. Status stays an `exec`-only, read-only query. A duplicate
+returns a cached result without opening or attaching to a terminal.
+
+On the host, use `is_terminal_submit(request)` to choose
+`serve_terminal_submit(mut stream, request, shell, store, cancel, limit)`
+with a `forward.TerminalRunner` layer that calls `term.serve_command`.
+Both the `exec` and `terminal` rights must be current before claiming; the
+runner's cancellation fd lets revocation stop a released job. Hosts without
+the layer use the ordinary dispatcher, which refuses 501 with “this attempt
+did not start” before claiming the ID. The layer's `available()` check does
+the same when its local worker is missing. The runner's record callback stores
+the typed outcome before a final reply. An unconfirmed run stays `Unknown`,
+never a request to retry. `TerminalCompletion.stopped` is separate, live
+cleanup evidence from the runner. `None` means no runner was called by this
+request, not that any previous job stopped.
+
+On the client prepare `term.CommandClient` before submitting. Pass its size
+to `begin_terminal_submit` or `begin_tool_terminal`. Only `.Run` calls
+`term.run_command`; `.Result(outcome)` is already the complete result.
+Close the local console on every return path, including refusal. `-t`
+without a local input TTY warns and chooses ordinary exec before submission;
+`-tt` forces a remote PTY. PTY output merges remote stdout and stderr, with
+terminal line endings. Local input EOF is not remote command EOF. Use
+ordinary exec to preserve binary pipes.
+
 ## Forwarding API
 
 `forward.route(flag, value)` accepts `-L` or `-R` with
@@ -312,9 +343,11 @@ independently verified pairing details, the timeout in seconds the dial
 will enforce through sign-in (0 if none), and `GIT_PROTOCOL` (or `""`).
 An unknown account (`""`) cannot match an explicit user. A mismatched port,
 timeout, user or unsupported protocol request fails.
-Print `.Probe(text)` locally and return; for `.Run(job)` call
-`forward.run_tool(mut stream, job)` once on an unopened stream. No automatic
-SSH fallback. Supports `-T`, `-n`, `-l`, `-p`, `-G`, Git's explicit protocol
+Print `.Probe(text)` locally and return. For `.Run(job)`, `job.tty()`
+selects ordinary `run_tool` or the tracked terminal entry point. For an
+unforced terminal request on non-TTY input, `job.without_tty()` changes
+the plan to ordinary exec before dialing. No automatic SSH fallback.
+Supports `-t`, `-tt`, `-T`, `-n`, `-l`, `-p`, `-G`, Git's explicit protocol
 request and a restricted set of noninteractive `-o` options. All other options
 fail closed. The exact passwordless preference list emitted by Ansible
 allows `publickey`; SHH authenticates only with its paired device key.
@@ -323,7 +356,7 @@ allows `publickey`; SHH authenticates only with its paired device key.
 are optional speedups. SHH opens a fresh uncompressed connection and never
 uses the control path. With `-v`, `-vv` or `-vvv`, print the nonempty
 `call.tool_notice()` to stderr. SHH does not accept master-only modes,
-explicit control commands (`-O`, `-S`), PTYs, alternate routes or another
+explicit control commands (`-O`, `-S`), alternate routes or another
 authentication method in tool mode.
 
 Both `parse_tool` and `prepare_tool` return `ToolError.Unsupported(name)` on
@@ -343,24 +376,23 @@ whole import. A suggestion supplies no trust or authorization.
 
 ### Ansible 2.19.15
 
-The default profile forces `-tt` and does not work with tool mode yet.
-Set `ssh_executable` to the Blood tool-mode executable, not an SSH program
-or an option-stripping wrapper. Add this to `ansible.cfg`:
+Ansible's default `-tt` can use tracked terminal exec where the host provides
+the terminal runner and both grants. Set `ssh_executable` to the Blood
+tool-mode executable, not an SSH program or an option-stripping wrapper.
+Keep this in `ansible.cfg`:
 
 ```ini
 [ssh_connection]
-usetty = False
-pipelining = True
 transfer_method = piped
 ```
 
 Keep `piped`. The default `smart` profile tries SFTP and SCP first, using
-their own executables; those can silently fall back to real SSH. Tasks
-requiring a terminal, including some `sudo` policies, do not work with
-this profile. Leave Ansible's default timeout when the authenticated dial
-can enforce it. The current development fixture cannot enforce a positive
-deadline and needs `ANSIBLE_TIMEOUT=0` for tests; it refuses a positive
-value before sending a command.
+their own executables; those can silently fall back to real SSH. Leave
+Ansible's default timeout when the authenticated dial can enforce it. The
+development fixture cannot enforce a positive deadline and needs
+`ANSIBLE_TIMEOUT=0` for tests; it refuses a positive value before sending
+a command. Terminal support alone does not establish support for all
+privilege-escalation policies.
 
 The two-pass `lineinfile` play changes the file once. `shell` reports exit
 255 as a task failure and writes once with either zero or one SSH retry. In

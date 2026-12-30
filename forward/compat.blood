@@ -17,6 +17,7 @@ pub struct Invocation {
     priv persist: bool = false
     priv control_path: bool = false
     priv verbose: bool = false
+    priv tty: ToolTty = .Pipe
 }
 
 priv fn simple_name(s: str) -> bool {
@@ -96,7 +97,9 @@ pub fn parse_tool(args: Vec<str>) -> Invocation fails { ToolError } {
         let arg = args[i]
         i += 1
         if arg == "--" { break }
-        if arg == "-T" { continue }
+        if arg == "-T" { call.tty = .Pipe; continue }
+        if arg == "-t" { call.tty = if call.tty is .Pipe { .Request } else { .Force }; continue }
+        if arg == "-tt" { call.tty = .Force; continue }
         if arg == "-G" { call.probe = true; continue }
         if arg == "-n" { call.no_input = true; continue }
         if arg == "-C" { call.compression = true; continue }
@@ -151,9 +154,22 @@ pub enum Tool {
     Run(ToolCommand)
 }
 
+@derive(Copy)
+pub enum ToolTty { Pipe, Request, Force }
+
 pub struct ToolCommand {
     priv params: Vec<u8>
     priv input: i32
+    priv tty: ToolTty
+}
+
+pub fn ToolCommand.tty(job: ToolCommand) -> ToolTty { job.tty }
+
+/// Only a non-forced request may fall back, before any stream has opened.
+pub fn ToolCommand.without_tty(move job: ToolCommand) -> ToolCommand fails { Error } {
+    if job.tty is .Force { fail .InvalidCommand }
+    job.tty = .Pipe
+    move job
 }
 
 /// Pass the actual account (empty if unknown) and transport timeout, not defaults
@@ -170,6 +186,10 @@ pub fn prepare_tool(call: Invocation, alias: str, user: str, port: u16, timeout_
     if call.git && !protocol.is_empty() && protocol != "version=2" {
         fail .Unsupported("-o SendEnv=GIT_PROTOCOL")
     }
+    if !(call.tty is .Pipe) {
+        if call.no_input { fail .Unsupported("-n") }
+        if call.git && !protocol.is_empty() { fail .Unsupported("-o SendEnv=GIT_PROTOCOL") }
+    }
     if call.probe {
         let account_line = if user.is_empty() { "" } else { "user $user\n" }
         return .Probe("hostname $alias\n${account_line}port $port\n")
@@ -184,11 +204,12 @@ priv fn prepare_script(call: Invocation, protocol: str) -> ToolCommand fails { E
         if protocol != "version=2" { fail .InvalidCommand }
         params[0] = 2
     }
-    ToolCommand { params: move params, input: if call.no_input { -1 } else { 0 } }
+    ToolCommand { params: move params, input: if call.no_input { -1 } else { 0 }, tty: call.tty }
 }
 
 pub fn run_tool(mut stream: link.Stream, job: ToolCommand) -> Exit
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !(job.tty is .Pipe) { fail .InvalidCommand }
     execute(mut stream, job.params, job.input, 1, 2)?
 }
 

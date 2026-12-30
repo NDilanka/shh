@@ -209,6 +209,10 @@ pub fn fixture(compatibility: bool) -> u8
                 return 0
             }
             .Run(job) => {
+                if !(job.tty() is .Pipe) {
+                    std.sys.Stdio.eprintln("shh: terminal command unavailable; nothing started")
+                    return 255
+                }
                 call = .Some(move job)
                 args = ["tool", "fixture"]
             }
