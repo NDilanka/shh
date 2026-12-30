@@ -1,0 +1,168 @@
+namespace forward
+
+priv layer ProbeRunner: TerminalRunner needs { std.sys.Fs } {
+    fn available() -> bool { true }
+
+    fn run(mut _stream: link.Stream, _principal: link.Principal, request: Option<str>,
+        launch: TerminalLaunch, _cancel: i32,
+        record: TerminalOutcome -> bool) -> TerminalCompletion fails { std.sys.IoError } {
+        assert launch.program == "probe" && launch.args.len() == 3 && launch.args[2].is_empty()
+        let marker = launch.args[1]
+        assert !std.sys.Fs.exists(marker)?
+        std.sys.Fs.write_durable(marker, std.bytes.of_str(if request.is_none() { "tool" } else { "one" }), .Stable)?
+        let outcome: TerminalOutcome = match launch.args[0] {
+            "exit" => .Exit(255),
+            "signal" => .Signal(15),
+            _ => fail std.sys.io(.BrokenPipe, "fixture terminal relay"),
+        }
+        assert record(outcome)
+        TerminalCompletion { outcome, stopped: true }
+    }
+}
+
+@derive(Copy)
+priv enum PtyCase { Disabled, ExecOnly, TerminalOnly, Submit, Tool, Repeat, Query, DifferentSize, PipeConflict }
+
+priv fn pty_host_trial(mut stream: link.Stream, which: PtyCase, mode: str, store: str)
+    needs { Posix, TerminalRunner, std.sys.Net, std.sys.Process } fails { Error } {
+    let rights: Vec<str> = match which {
+        .ExecOnly => ["exec"],
+        .TerminalOnly => ["terminal"],
+        _ => ["exec", "terminal"],
+    }
+    let principal = link.Principal { device: "pty-test", generation: 1, rights }
+    let request = stream.request(principal) catch {
+        std.sys.IoError { kind, .. } => {
+            if which is .TerminalOnly && kind is .Denied {
+                let tail = std.bytes.Bytes.new()
+                let length = stream.read(mut tail, 1) catch { _ => fail .Io }
+                assert length == 0
+                return
+            }
+            fail .Io
+        }
+    }
+    if which is .Disabled | .Query | .PipeConflict {
+        serve_request_limited(mut stream, request, "/bin/sh", store, 4) catch {
+            std.sys.IoError { .. } => fail .Io, _ => ?,
+        }
+    } else {
+        let completion = serve_terminal_submit(mut stream, request, "/bin/sh", store, -1, 4) catch {
+            std.sys.IoError { .. } => fail .Io, _ => ?,
+        }
+        if which is .Submit | .Tool {
+            let .Some(done) = completion else { fail .Protocol }
+            assert done.stopped == (mode != "error")
+            assert done.outcome is .Unknown || mode != "error"
+        } else { assert completion.is_none() }
+    }
+}
+
+priv fn pty_claim_case(which: PtyCase, id: str, mode: str, marker: str, store: str) -> TerminalSubmit
+    needs { Posix, TerminalRunner, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { Error, std.sys.IoError } {
+    let queue = std.sync.Channel.new<link.Stream>(1)
+    defer queue.close_drain { move extra => extra.close() }
+    let (client, host) = link.pair()?
+    match move queue.try_send(move host) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); client.close(); fail .Io }
+    }
+    let args: Vec<str> = ["probe", mode.clone(), marker.clone(), ""]
+    let size: u64 = if which is .DifferentSize { 25 * 65536 + 80 } else { 24 * 65536 + 80 }
+    scope {
+        let task = fork {
+            let stream = queue.recv() catch { std.sync.ChannelClosed { .. } => fail Error.Io }
+            defer stream.close()
+            pty_host_trial(mut stream, which, mode, store)?
+        }
+        defer { assert task.join().is_ok() }
+        defer client.close()
+        let result = if which is .Query {
+            TerminalSubmit.Result(status(mut client, id)?)
+        } else if which is .PipeConflict {
+            TerminalSubmit.Result(submit(mut client, id, args, false, -1, 1, 2)?)
+        } else if which is .Tool {
+            let job = ToolCommand { params: command(args, false)?, input: -1, tty: .Force }
+            begin_tool_terminal(mut client, job, size)?
+        } else { begin_terminal_submit(mut client, id, args, false, size)? }
+        result
+    }
+}
+
+test "disabled or unauthorized terminal requests leave the ID unclaimed" {
+    provide { std.sys.Host, Posix, ProbeRunner, std.tasks.PoolTasks } {
+        let store = std.r#test.TempDir.with_prefix("pty-claims")?
+        defer store.close_quiet()
+        let effects = std.r#test.TempDir.with_prefix("pty-effects")?
+        defer effects.close_quiet()
+        let dir = Posix.store(std.bytes.of_str("${store.path()}\0"))
+        defer close_fd(mut dir)
+        let id = "0123456789abcdef0123456789abcdef"
+        let marker = "${effects.path()}/marker"
+        for which in [PtyCase.Disabled, PtyCase.ExecOnly, PtyCase.TerminalOnly] {
+            let answer = pty_claim_case(which, id, "exit", marker, store.path())?
+            if which is .Disabled { assert answer is .Result(.NotStarted) }
+            else { assert answer is .Result(.Refused) }
+            assert Posix.count(dir, 2) == 0 && !std.sys.Fs.exists(marker)?
+        }
+        assert pty_claim_case(.Submit, id, "exit", marker, store.path())? is .Run
+        assert Posix.count(dir, 2) == 1 && std.sys.Fs.read_text(marker)? == "one"
+    }
+}
+
+test "tool PTY passes no ID to its runner and never claims the command ledger" {
+    provide { std.sys.Host, Posix, ProbeRunner, std.tasks.PoolTasks } {
+        let store = std.r#test.TempDir.with_prefix("pty-claims")?
+        defer store.close_quiet()
+        let marker = "${store.path()}/effect"
+        let absent = "${store.path()}/no-ledger"
+        let id = "0123456789abcdef0123456789abcdef"
+        assert pty_claim_case(.Tool, id, "exit", marker, absent)? is .Run
+        assert std.sys.Fs.read_text(marker)? == "tool" && !std.sys.Fs.exists(absent)?
+    }
+}
+
+test "terminal receipt distinguishes 255 signal and unknown, and repeats only read it" {
+    provide { std.sys.Host, Posix, ProbeRunner, std.tasks.PoolTasks } {
+        let store = std.r#test.TempDir.with_prefix("pty-claims")?
+        defer store.close_quiet()
+        let effects = std.r#test.TempDir.with_prefix("pty-effects")?
+        defer effects.close_quiet()
+        let dir = Posix.store(std.bytes.of_str("${store.path()}\0"))
+        defer close_fd(mut dir)
+        for i in 0..3 {
+            let id = std.text.join(["0123456789abcdef0123456789abcde", "$i"], "")
+            let mode = ["exit", "signal", "error"][i]
+            let marker = "${effects.path()}/$mode"
+            let expected: Outcome = [Outcome.Exit(255), .Signal(15), .Unknown][i]
+            assert pty_claim_case(.Submit, id, mode, marker, store.path())? is .Run
+            for which in [PtyCase.Repeat, PtyCase.Query, PtyCase.Query] {
+                let .Result(got) = pty_claim_case(which, id, mode, marker, store.path())? else { fail Error.Protocol }
+                assert got == expected
+            }
+            for which in [PtyCase.DifferentSize, PtyCase.PipeConflict] {
+                assert pty_claim_case(which, id, mode, marker, store.path())? is .Result(.Refused)
+            }
+            assert std.sys.Fs.read_text(marker)? == "one"
+            let fd = Posix.record(dir, std.bytes.of_str("pty-test.1.$id\0"), false)
+            assert fd >= 0
+            defer close_fd(mut fd)
+            let receipt: [u8; 35] = [0; 35]
+            assert Posix.read(fd, mut receipt)? == 35 && receipt[33..].eq(encode(expected))
+        }
+    }
+}
+
+test "terminal opener bounds geometry and keeps literal arguments exact" {
+    let argv: Vec<str> = ["probe", "", "two words", "$$HOME; &", ""]
+    let cmd = command(argv, false)?
+    let size: u64 = 256 * 65536 + 512
+    let built = decode_terminal(cmd, "/bin/sh", size)?
+    assert built.program == "probe" && built.size == size
+    assert built.args.len() == 4 && built.args[0].is_empty() && built.args[3].is_empty()
+    assert built.args[1] == "two words" && built.args[2] == "$$HOME; &"
+    assert (try decode_terminal(cmd, "/bin/sh", 80)).is_err()
+    assert (try decode_terminal(cmd, "/bin/sh", size + 1)).is_err()
+    assert (try decode_terminal(b"\x02true\0", "/bin/sh", size)).is_err()
+}

@@ -42,7 +42,7 @@ They bring up only the isolated namespace's own loopback.
 ```sh
 python3 forward/check-exec.py ./exec-local --large
 python3 forward/check-results.py ./exec-local
-python3 forward/check-tools.py ./tool-local
+python3 forward/check-tools.py ./tool-local ./exec-local
 python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
 unshare --map-current-user --net --keep-caps sh -c 'ip link set lo up && python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so --proxy-jump'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
@@ -170,6 +170,46 @@ Tracked params start with byte 32 (submit) or 33 (query), 32 ASCII ID bytes,
 then the original command bytes on submit only. After acceptance, byte 1
 enters the normal command stream. Byte 2 returns just state and value bytes
 (1 exit, 2 signal, 3 not started, 4 running, 5 unknown, 6 refused).
+
+### One command in a PTY
+
+The terminal submit variant remains an `exec` stream. Its params are byte
+34, the 32-byte request ID, a big-endian u64 terminal size (`rows << 16 |
+columns`), then the original command bytes. The claim binds that tag, size,
+and exact command; it uses the same device, generation, ID and store as
+ordinary exec. Status stays an `exec`-only, read-only query. A duplicate
+returns a cached result without opening or attaching to a terminal.
+
+Tool PTY params are byte 35, the same big-endian size, then the original
+command bytes. They carry no request ID and never read or write the command
+ledger. A tool cannot query or reattach to this command. A lost result means
+exit 255, without re-running the command.
+
+On the host, use `is_terminal_submit(request)` to choose
+`serve_terminal_submit(mut stream, request, shell, store, cancel, limit)`
+with a `forward.TerminalRunner` layer. Reserve the exact launch under the
+host registry lock and call `term.serve_reserved_command`. The runner receives
+the current principal and an optional request ID. For tool PTY it gets
+`.None`; it still reserves a private launch and proves teardown.
+Both the `exec` and `terminal` rights must be current before claiming; the
+runner's cancellation fd lets revocation stop a released job. Hosts without
+the layer use the ordinary dispatcher, which refuses 501 with “this attempt
+did not start” before claiming the ID. The layer's `available()` check does
+the same when its local worker is missing. For tracked requests, the runner's
+record callback stores the typed outcome before a final reply. For tools the
+callback does not write a ledger entry. An unconfirmed run stays `Unknown`,
+never a request to retry. `TerminalCompletion.stopped` is separate, live
+cleanup evidence from the runner. `None` means no runner was called by this
+request, not that any previous job stopped.
+
+On the client prepare `term.CommandClient` before submitting. Pass its size
+to `begin_terminal_submit` or `begin_tool_terminal`. Only `.Run` calls
+`term.run_command`; `.Result(outcome)` is already the complete result.
+Close the local console on every return path, including refusal. `-t`
+without a local input TTY warns and chooses ordinary exec before submission;
+`-tt` forces a remote PTY. PTY output merges remote stdout and stderr, with
+terminal line endings. Local input EOF is not remote command EOF. Use
+ordinary exec to preserve binary pipes.
 
 ## Forwarding API
 
@@ -301,14 +341,39 @@ outage or a comparison with an expert session manager.
 
 ## Tool compatibility and import
 
-`forward.compatibility(args)` parses a separate SSH-tool invocation. Validate
-the requested user and port against the paired alias, honor the connection
-timeout, and handle `-G` locally **before** calling `forward.tool`. No automatic
-SSH fallback. Supports `-T`, `-n`, `-l`, `-p`, `-G`, Git's explicit protocol
+`forward.parse_tool(args)` takes arguments after explicit `shh --tool`.
+The tail after the alias is shell text, joined once with spaces, not literal
+argv. Capture the monotonic start time on entry. `call.dial_deadline(start_ns)`
+converts `ConnectTimeout` to an absolute deadline before alias lookup. Zero
+or an omitted timeout requests the transport default. Resolve `call.host`
+locally. Before dialing, call
+`forward.prepare_tool(call, alias, user, port, timeout_seconds, protocol)` with
+independently verified pairing details, the timeout in seconds the dial
+will enforce through sign-in (0 if none), and `GIT_PROTOCOL` (or `""`).
+An unknown account (`""`) cannot match an explicit user. A mismatched port,
+timeout, user or unsupported protocol request fails.
+Print `.Probe(text)` locally and return. For `.Run(job)`, `job.tty()`
+selects ordinary `run_tool` or the tracked terminal entry point. For an
+unforced terminal request on non-TTY input, `job.without_tty()` changes
+the plan to ordinary exec before dialing. No automatic SSH fallback.
+Supports `-t`, `-tt`, `-T`, `-n`, `-l`, `-p`, `-G`, Git's explicit protocol
 request and a restricted set of noninteractive `-o` options. All other options
-fail closed. The Ansible test sets `ssh_args = -T`, `pipelining = True`,
-`usetty = False` and `transfer_method = piped` rather than asking for SSH
-control sockets, compression or a PTY. The local test alias is `fixture`.
+fail closed. The exact passwordless preference list emitted by Ansible
+allows `publickey`; SHH authenticates only with its paired device key.
+
+`-C`, `ControlMaster=auto`, its `ControlPath`, and `ControlPersist=60s`
+are optional speedups. SHH opens a fresh uncompressed connection and never
+uses the control path. With `-v`, `-vv` or `-vvv`, print the nonempty
+`call.tool_notice()` to stderr. SHH does not accept master-only modes,
+explicit control commands (`-O`, `-S`), alternate routes or another
+authentication method in tool mode.
+
+Both `parse_tool` and `prepare_tool` return `ToolError.Unsupported(name)` on
+refusal. Print the name on stderr, not the command or option value. The real
+tools test uses the Blood tool executable for Ansible, and optionally the
+corresponding native fixture with `GIT_SSH_COMMAND="shh --tool"` and
+`rsync -s -e "shh --tool"`. Git probes `-G`; no `GIT_SSH_VARIANT` override
+is required. The native Git helpers keep their literal-argv entry point.
 
 Call `forward.import_ssh()` **only** on an explicit request. It reads a
 regular `~/.ssh/config` owned by the user (no symlinks or hard links), never
@@ -318,7 +383,25 @@ literal `Host`, `HostName`, `User`, `Port` (0 means unspecified) and a single
 matching, shell commands, duplicate names or conflicting fields reject the
 whole import. A suggestion supplies no trust or authorization.
 
-### Ansible 2.19.15: raw and shell are different
+### Ansible 2.19.15
+
+Ansible's default `-tt` can use tracked terminal exec where the host provides
+the terminal runner and both grants. Set `ssh_executable` to the Blood
+tool-mode executable, not an SSH program or an option-stripping wrapper.
+Keep this in `ansible.cfg`:
+
+```ini
+[ssh_connection]
+transfer_method = piped
+```
+
+Keep `piped`. The default `smart` profile tries SFTP and SCP first, using
+their own executables; those can silently fall back to real SSH. Leave
+Ansible's default timeout when the authenticated dial can enforce it. The
+development fixture cannot enforce a positive deadline and needs
+`ANSIBLE_TIMEOUT=0` for tests; it refuses a positive value before sending
+a command. Terminal support alone does not establish support for all
+privilege-escalation policies.
 
 The two-pass `lineinfile` play changes the file once. `shell` reports exit
 255 as a task failure and writes once with either zero or one SSH retry. In

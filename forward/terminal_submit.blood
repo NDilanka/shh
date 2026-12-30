@@ -1,0 +1,219 @@
+namespace forward
+
+priv const TERMINAL_SUBMIT: u8 = 34
+priv const TOOL_TERMINAL: u8 = 35
+
+/// Identify the wire variant for dispatch, not authorization or validation.
+pub fn is_terminal_submit(request: link.Request) -> bool {
+    request.kind == "exec" && !request.params.is_empty() &&
+        (request.params[0] == TERMINAL_SUBMIT || request.params[0] == TOOL_TERMINAL)
+}
+
+@derive(Copy)
+pub enum TerminalSubmit {
+    Run
+    Result(Outcome)
+}
+
+@derive(Copy)
+pub enum TerminalOutcome { Exit(u8), Signal(u8), Unknown }
+
+pub struct TerminalLaunch {
+    pub program: str
+    pub args: Vec<str>
+    pub size: u64
+}
+
+@derive(Copy)
+pub struct TerminalCompletion {
+    pub outcome: TerminalOutcome
+    pub stopped: bool
+}
+
+/// Reserve a private launch for the current principal even when request_id is
+/// None. A runner calls record at most once, with a known outcome and confirmed
+/// teardown, before emitting the final frame. On false it must withhold that
+/// frame. Unknown outcomes do not invoke record.
+pub service TerminalRunner {
+    fn available() -> bool
+    fn run(mut stream: link.Stream, principal: link.Principal, request_id: Option<str>,
+        launch: TerminalLaunch, cancel: i32,
+        record: TerminalOutcome -> bool) -> TerminalCompletion fails { std.sys.IoError }
+}
+
+priv fn terminal_size_ok(size: u64) -> bool {
+    let rows = size >> 16
+    let cols = size & 65535
+    rows > 0 && rows <= 256 && cols > 0 && cols <= 512
+}
+
+priv fn terminal_opener(id: Option<str>, cmd: [u8], size: u64) -> Vec<u8> fails { Error } {
+    if !terminal_size_ok(size) || !valid(cmd) || cmd[0] > 1 {
+        fail .InvalidCommand
+    }
+    let bytes = std.bytes.Bytes.new()
+    if id is .Some(request) {
+        if !valid_id(request) { fail .InvalidCommand }
+        bytes.push_byte(TERMINAL_SUBMIT)
+        bytes.push_str(request)
+    } else { bytes.push_byte(TOOL_TERMINAL) }
+    bytes.push_u64_be(size)
+    bytes.push_bytes(cmd)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn open_terminal(mut stream: link.Stream, params: Vec<u8>, tracked: bool) -> TerminalSubmit
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    stream.open("exec", params)?
+    if stream.reply()? is .Refuse { code, .. } {
+        let outcome = refused(mut stream)?
+        return .Result(match code {
+            501 => .NotStarted,
+            503 => .Busy,
+            _ => outcome,
+        })
+    }
+    let first = read_exact(mut stream, 1)?
+    match first.view_of()[0] {
+        FIRST => .Run,
+        CACHED if tracked => .Result(cached(mut stream)?),
+        _ => fail .Protocol,
+    }
+}
+
+/// Prepare and open a tracked request. Call the terminal client pump only on
+/// .Run. A previous single-run claim returns an outcome, not a PTY attachment.
+pub fn begin_terminal_submit(mut stream: link.Stream, id: str, args: Vec<str>, shell: bool,
+    size: u64) -> TerminalSubmit needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let cmd = command(args, shell) catch { Error.InvalidCommand => return .Result(.NotStarted), _ => ? }
+    let params = terminal_opener(.Some(id.clone()), cmd, size) catch { Error.InvalidCommand => return .Result(.NotStarted), _ => ? }
+    open_terminal(mut stream, params, true)?
+}
+
+/// Submit a one-shot tool PTY without a command ID or a retry path.
+pub fn begin_tool_terminal(mut stream: link.Stream, job: ToolCommand,
+    size: u64) -> TerminalSubmit needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if job.tty is .Pipe { return .Result(.NotStarted) }
+    let params = terminal_opener(.None, job.params, size) catch { Error.InvalidCommand => return .Result(.NotStarted), _ => ? }
+    open_terminal(mut stream, params, false)?
+}
+
+pub fn terminal_outcome(outcome: TerminalOutcome) -> Outcome {
+    match outcome {
+        .Exit(n) => .Exit(n),
+        .Signal(n) if n > 0 && n <= 64 => .Signal(n),
+        .Signal(_) | .Unknown => .Unknown,
+    }
+}
+
+priv fn decode_terminal(cmd: [u8], shell: str, size: u64) -> TerminalLaunch fails { Error } {
+    if !terminal_size_ok(size) || !valid(cmd) || cmd[0] > 1 { fail .InvalidCommand }
+    let args: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..cmd.len() {
+        if cmd[i] != 0 { continue }
+        args.push(std.text.from_utf8_slice(cmd[start..i]) ?? fail .InvalidCommand)
+        start = i + 1
+    }
+    if cmd[0] == 0 { return TerminalLaunch { program: args[0].clone(), args: args.slice(1, args.len()), size } }
+    if !shell.starts_with("/") || shell.contains("\0") { fail .InvalidCommand }
+    TerminalLaunch { program: shell.clone(), args: ["-c", args[0].clone()], size }
+}
+
+priv fn terminal_fingerprint_body(params: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(TERMINAL_SUBMIT)
+    bytes.push_bytes(params[33..])
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Revalidate both rights before claiming. The cancel fd is level-triggered
+/// for revocation/teardown; the runner checks it again before releasing a job.
+/// None means this call did not invoke the runner, not that an older job stopped.
+pub fn serve_terminal_submit(mut stream: link.Stream, request: link.Request, shell: str,
+    store: str, cancel: i32, limit: i32) -> Option<TerminalCompletion>
+    needs { Posix, TerminalRunner, std.sys.Net }
+    fails { Error, std.sys.IoError } {
+    if !is_terminal_submit(request) || !request.principal.has("exec") || !request.principal.has("terminal")
+        || !simple_name(request.principal.device) || request.principal.generation == 0 {
+        tracked_refusal(mut stream, 403, "terminal exec not permitted")?
+        return .None
+    }
+    let params = request.params.view_of()
+    let tracked = params[0] == TERMINAL_SUBMIT
+    let geometry: u64 = if tracked { 33 } else { 1 }
+    if params.len() <= geometry + 8 {
+        tracked_refusal(mut stream, 400, "invalid terminal command envelope")?
+        return .None
+    }
+    let id = if tracked { std.text.from_utf8_slice(params[1..33]) ?? "" } else { "" }
+    if tracked && !valid_id(id) {
+        tracked_refusal(mut stream, 400, "invalid request id")?
+        return .None
+    }
+    let size = std.bytes.load_u64_be(params, geometry)
+    let launch = decode_terminal(params[geometry + 8..], shell, size) catch {
+        _ => {
+            tracked_refusal(mut stream, 400, "invalid terminal command envelope")?
+            return .None
+        }
+    }
+    if !TerminalRunner.available() {
+        tracked_refusal(mut stream, 501, "terminal commands unavailable; this attempt did not start")?
+        return .None
+    }
+    if cancel >= 0 {
+        let events = [watch(cancel, true, false)]
+        wait(mut events, 0)?
+        if events[0].readable() {
+            tracked_refusal(mut stream, 403, "terminal exec no longer permitted")?
+            return .None
+        }
+    }
+    if !tracked {
+        stream.accept()?
+        stream.send(b"\x01")?
+        let completion = TerminalRunner.run(mut stream, request.principal, .None, launch, cancel) { _ => true } catch {
+            std.sys.IoError { .. } => TerminalCompletion { outcome: .Unknown, stopped: false },
+        }
+        return .Some(completion)
+    }
+    let body = terminal_fingerprint_body(params)
+    match move claim(store, request.principal, id, body, limit)? {
+        .Full => {
+            tracked_refusal(mut stream, 507, "command ledger full")?
+            .None
+        }
+        .Previous(outcome) => {
+            answer_previous(mut stream, outcome)?
+            .None
+        }
+        .Owned(handle) => {
+            let Record { fd } = move handle
+            defer { let _ = Posix.close(fd) }
+            stream.accept()?
+            stream.send(b"\x01")?
+            let recorded = std.sync.Atomic.new<u8>(0)
+            let completion = try {
+                TerminalRunner.run(mut stream, request.principal, .Some(id.clone()), launch, cancel) { observed =>
+                    let committed = (try record_result(fd, terminal_outcome(observed))).is_ok()
+                    recorded.store(if committed { 2 } else { 1 }, .Relaxed)
+                    committed
+                }?
+            } catch {
+                std.sys.IoError { .. } => TerminalCompletion { outcome: .Unknown, stopped: false },
+            }
+            // An unknown completion does not invoke the callback. Never
+            // append a second result after an attempted write or fsync.
+            let written = recorded.load(.Relaxed)
+            if written == 0 {
+                record_result(fd, .Unknown) catch {
+                    Error.Io => return .Some(TerminalCompletion { outcome: .Unknown, stopped: completion.stopped }),
+                    _ => ?,
+                }
+            }
+            if written == 2 { .Some(completion) }
+            else { .Some(TerminalCompletion { outcome: .Unknown, stopped: completion.stopped }) }
+        }
+    }
+}

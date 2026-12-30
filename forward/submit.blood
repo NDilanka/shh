@@ -94,6 +94,27 @@ priv fn refused(mut stream: link.Stream) -> Outcome needs { std.sys.Net } fails 
     .Refused
 }
 
+priv fn tracked_refusal(mut stream: link.Stream, code: u64, message: str)
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    stream.refuse(code, message)?
+    let tail = std.bytes.Bytes.new()
+    if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+}
+
+priv fn answer_previous(mut stream: link.Stream, outcome: Outcome)
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if outcome is .Refused {
+        tracked_refusal(mut stream, 409, "request id already used for different content")?
+        return
+    }
+    stream.accept()?
+    stream.send(b"\x02")?
+    stream.send(encode(outcome))?
+    stream.finish()?
+    let tail = std.bytes.Bytes.new()
+    if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+}
+
 pub fn serve_request(mut stream: link.Stream, request: link.Request, shell: str, store: str)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
     serve_request_limited(mut stream, request, shell, store, DEFAULT_CLAIMS)?
@@ -108,6 +129,10 @@ pub fn serve_request_limited(mut stream: link.Stream, request: link.Request, she
 
 priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, store: str, cancel: i32, limit: i32)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
+    if is_terminal_submit(request) {
+        tracked_refusal(mut stream, 501, "terminal commands unavailable; this attempt did not start")?
+        return
+    }
     let params = request.params.view_of()
     if params.is_empty() || (params[0] != QUERY && params[0] != SUBMIT) {
         serve_exec(mut stream, request, shell, cancel)?
@@ -127,23 +152,10 @@ priv fn dispatch(mut stream: link.Stream, request: link.Request, shell: str, sto
     let admission = claim(store, request.principal, id, params[33..], limit)?
     match move admission {
         .Full => {
-            stream.refuse(507, "command ledger full")?
-            let tail = std.bytes.Bytes.new()
-            if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+            tracked_refusal(mut stream, 507, "command ledger full")?
         }
         .Previous(outcome) => {
-            if outcome is .Refused {
-                stream.refuse(409, "request id already used for different content")?
-                let tail = std.bytes.Bytes.new()
-                if stream.read(mut tail, 1)? != 0 { fail .Protocol }
-                return
-            }
-            stream.accept()?
-            stream.send(b"\x02")?
-            stream.send(encode(outcome))?
-            stream.finish()?
-            let tail = std.bytes.Bytes.new()
-            if stream.read(mut tail, 1)? != 0 { fail .Protocol }
+            answer_previous(mut stream, outcome)?
         }
         .Owned(handle) => {
             let Record { fd: record } = move handle
