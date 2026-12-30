@@ -1,0 +1,28 @@
+name: Windows OpenSSH console reference
+
+on:
+  push:
+    branches: [droid/windows-openssh-console-reference]
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Compare stock SSH's focus and paste bytes on private loopback
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:GOTOOLCHAIN = 'local'
+          ssh.exe -V
+          $peer = "$env:RUNNER_TEMP\ssh-console-reference.exe"
+          Push-Location .github/windows-ssh-reference
+          go build -mod=readonly -trimpath -o "$peer" .
+          Pop-Location
+          python win/terminal/ssh-reference.py "$peer"
