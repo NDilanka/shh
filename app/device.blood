@@ -16,7 +16,7 @@ priv fn escape(text: str) -> str {
 }
 
 priv fn show_hex(hex: str) -> str fails { std.Malformed, Invalid } {
-    escape(plain(hex)?)
+    visible(plain(hex)?, false)
 }
 
 priv fn show_files(rows: Vec<str>, start: u64, modes: bool) -> str fails { std.Malformed, Invalid } {
@@ -26,7 +26,7 @@ priv fn show_files(rows: Vec<str>, start: u64, modes: bool) -> str fails { std.M
         let f = rows[i].split("\t")
         if f.len() == 4 && f[0] == "F" {
             let path = show_hex(f[2])?
-            let text = show_hex(f[3])?
+            let text = visible(plain(f[3])?, true)
             html.push("<div class='file'><label>$path${if modes { " <small>${escape(f[1])}</small>" } else { "" }}</label><code>$text</code></div>")
         } else if f.len() == 3 && f[0] == "D" {
             html.push("<label>${show_hex(f[2])?}/${if modes { " <small>${escape(f[1])}</small>" } else { "" }}</label>")
@@ -39,13 +39,14 @@ priv struct Review {
     priv slot: str
     priv directory: str
     priv command: str
+    priv raw_command: str
     priv revision: str
     priv overview: str
     priv files: str
     priv grant: str
     priv previous: str
     priv changes: bool
-    priv blocked: bool
+    priv blocked: str
     priv baseline: str
     priv provenance: str
 }
@@ -61,7 +62,7 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
     if h.len() != 8 || h[0] != "E1" || h[1].len() != 2 || h[1] < "01" || h[1] > "20" || h[4] != "droid" { fail Invalid {} }
     let previous = ""
     let changes = false
-    let blocked = false
+    let blocked = ""
     let baseline = ""
     let overview = ""
     let files = ""
@@ -74,14 +75,20 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
         files = "<label>Project baseline · generation 1</label><code>$pin</code>"
     } else if rows.len() >= 3 && (rows[1].starts_with("B2\t") || rows[1].starts_with("X2\t")) {
         let version = rows[1].split("\t")
-        if h[3] != "2" || version.len() != 4 || !fingerprint(version[1])? || !fingerprint(version[2])? ||
+        if h[3] != "2" || version.len() < 4 || version.len() > 5 || !fingerprint(version[1])? || !fingerprint(version[2])? ||
            !fingerprint(version[3])? { fail Invalid {} }
         baseline = version[1].clone()
         previous = version[3].clone()
-        blocked = version[0] == "X2"
-        if blocked && (rows.len() != 3 || rows[2] != "") { fail Invalid {} }
-        let v = if blocked { Versions {} } else { versions(rows)? }
-        blocked = blocked || v.limited
+        let note = if version.len() == 5 { version[4].clone() } else { "" }
+        let v = Versions {}
+        if version[0] == "X2" {
+            if rows.len() != 3 || rows[2] != "" { fail Invalid {} }
+            blocked = review_reason(note)
+        } else {
+            if note != "" && note != "text" && note != "lookalikes" { fail Invalid {} }
+            v = versions(rows, note == "lookalikes")?
+            if v.limited { blocked = review_reason("bounds") }
+        }
         overview = v.overview.clone()
         changes = v.has_changes
         files = "<label>Selected baseline</label><code>$baseline</code><label>Generation 2 · not a new baseline</label><code>${version[2]}</code><label>Previous approval</label><code>$previous</code>${v.full}"
@@ -94,14 +101,15 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
         }
         files = "<pre>Permissions$modes</pre>"
     }
-    if baseline != "" && !clear_text(plain(q[3])?, false) { blocked = true }
+    let command = plain(q[3])?
+    if baseline != "" && !text_limit(command) { blocked = "a command line is too long to review here" }
     let session = show_hex(h[5])?
     let rpc = show_hex(h[6])?
     let tool = show_hex(h[7])?
     let origin = "Droid · ${escape(h[1])} · ${escape(h[2])} · generation ${escape(h[3])}\nSession $session\nRequest $rpc\nTool $tool\nRevision ${q[1]}"
     let dir = show_hex(q[5])?
     let directory = if dir == "." { "/work" } else { "/work/$dir" }
-    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), overview, files, previous, changes, blocked, baseline, grant: show_hex(q[6])?, provenance: origin }
+    Review { slot: h[1].clone(), directory, command: visible(command, true), raw_command: utf8_facts("Command", command), revision: q[1].clone(), overview, files, previous, changes, blocked, baseline, grant: show_hex(q[6])?, provenance: origin }
 }
 
 priv fn identity(r: Review) -> str {
@@ -168,9 +176,9 @@ priv fn home(queue: Vec<Item>, history: bool) -> str fails { std.Malformed, Inva
 
 priv fn inspect(r: Review, allowed: bool, seen: bool) -> str {
     let scope = "<div class='permit'>${icon("shield")}<p>This command can run once on this version. It can read or change the whole private copy, not your originals.</p></div>"
-    let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}\nOutput limit: 1 GiB and 100,000 entries</code>${r.files}</details>"
-    let warning = if r.blocked {
-        "<div class='flag'>Read only</div><p>Incomplete review: the request is too large or includes content SHH can’t show as plain text. Review it on the trusted computer.</p>"
+    let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}\nOutput limit: 1 GiB and 100,000 entries</code>${r.raw_command}${r.files}</details>"
+    let warning = if r.blocked != "" {
+        "<div class='flag'>Read only</div><p>Incomplete review: ${r.blocked}. Review it on the trusted computer.</p>"
     } else if !allowed {
         "<div class='flag'>Read only</div><p>Check this baseline and the previous signed answer on your trusted computer before continuing.</p>"
     } else { "" }
@@ -296,7 +304,7 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
             if item.state != "pending" || item.question == "" { continue }
             let r = review(item.question)?
             if r.revision != selected { continue }
-            let allowed = !r.blocked && f[9] == r.baseline && previous_matches(r, receipt, proof, resolved && fields[3] == "applied")?
+            let allowed = r.blocked == "" && f[9] == r.baseline && previous_matches(r, receipt, proof, resolved && fields[3] == "applied")?
             let seen = !r.changes || f[10] == r.revision
             if event == "question" { return "${header(label)}${inspect(r, allowed, seen)}" }
             if !allowed || event == "approve" && !seen { fail Invalid {} }

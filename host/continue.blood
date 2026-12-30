@@ -11,38 +11,67 @@ priv fn legible(text: str, multiline: bool) -> bool {
     true
 }
 
+priv struct ReviewProblem { priv reason: str }
+
+priv fn too_wide(value: str) -> bool {
+    let count = 0u64
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if c == 10 { count = 0; continue }
+        if c == 13 && i+1 < value.len() && value.byte(i+1) == 10 { continue }
+        if c & 192 != 128 { count += 1 }
+        if count > 160 { return true }
+    }
+    false
+}
+
 priv fn file_text(tree: str, name: str, mode: str) -> str needs { std.sys.Fs }
-    fails { std.sys.IoError, std.Malformed, Unavailable } {
+    fails { std.sys.IoError, ReviewProblem } {
     if mode == "" { return "" }
     let path = "$tree/$name"
     let st = std.sys.Fs.stat(path)?
-    if !(st.kind is .File) || st.len > 49152 || file_mode(st) != mode { fail Unavailable {} }
-    let value = std.sys.Fs.read_regular_bounded_nofollow(path, 49152)?.to_str()?
-    if !legible(value, true) || std.sys.Fs.stat(path)? != st { fail Unavailable {} }
-    std.enc.hex_str(value)
+    if !(st.kind is .File) || file_mode(st) != mode { fail ReviewProblem { reason: "type" } }
+    if st.len > 49152 { fail ReviewProblem { reason: "bounds" } }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 49152)?
+    let bytes = data.view_of()
+    for c in bytes {
+        if c == 0 { fail ReviewProblem { reason: "binary" } }
+    }
+    let value: Option<str> = try std.text.from_utf8_slice(bytes)
+    if value is .Some(text) {
+        if too_wide(text) { fail ReviewProblem { reason: "bounds" } }
+        if std.sys.Fs.stat(path)? != st { fail ReviewProblem { reason: "changed" } }
+        return text
+    }
+    fail ReviewProblem { reason: "utf8" }
 }
 
 priv fn changed_inputs(p: Project) -> str needs { std.sys.Fs }
-    fails { std.sys.IoError, std.Malformed, Unavailable } {
+    fails { std.sys.IoError, ReviewProblem } {
     let before = "${p.root}/base"
-    if std.sys.Fs.stat(before)?.mode != std.sys.Fs.stat(p.lower)?.mode { fail Unavailable {} }
+    if std.sys.Fs.stat(before)?.mode != std.sys.Fs.stat(p.lower)?.mode { fail ReviewProblem { reason: "type" } }
     let changes = ""
-    compare_trees(Comparison { before: before.clone(), after: p.lower.clone() }, mut changes)?
+    try { compare_trees(Comparison { before: before.clone(), after: p.lower.clone() }, mut changes)? } catch {
+        std.Malformed { .. } => fail ReviewProblem { reason: "utf8" },
+        Unavailable {} => fail ReviewProblem { reason: "bounds" },
+        _ => ?,
+    }
     let rows = ""
-    let count = 0u64
+    let paths: Vec<str> = []
     for line in changes.split("\n") {
         if line == "" { continue }
         let fields = line.split("\t")
-        if fields.len() != 4 || count >= 64 { fail Unavailable {} }
-        let name = std.text.from_utf8_slice(std.enc.hex_decode_vec(fields[3])?)?
-        if !legible(name, false) || name.trim() != name { fail Unavailable {} }
+        if fields.len() != 4 || paths.len() >= 64 { fail ReviewProblem { reason: "bounds" } }
+        let name = std.text.from_utf8_slice(std.enc.hex_decode_vec(fields[3]) ?? []) ?? ""
+        if name == "" || name.len() > 256 { fail ReviewProblem { reason: "bounds" } }
         let from = file_text(before, name, fields[1])?
         let to = file_text(p.lower, name, fields[2])?
-        rows.push("M\t${fields[1]}\t${fields[2]}\t${fields[3]}\t$from\t$to\n")
-        if rows.len() > 98304 { fail Unavailable {} }
-        count += 1
+        if fields[1] == fields[2] && from == to { continue }
+        rows.push("M\t${fields[1]}\t${fields[2]}\t${fields[3]}\t${std.enc.hex_str(from)}\t${std.enc.hex_str(to)}\n")
+        if rows.len() > 98304 { fail ReviewProblem { reason: "bounds" } }
+        paths.push(name.clone())
     }
-    rows
+    "${if similar_names(paths) { "lookalikes" } else { "text" }}\n$rows"
 }
 
 priv fn project_inputs(p: Project) -> str needs { std.sys.Fs }
@@ -50,10 +79,13 @@ priv fn project_inputs(p: Project) -> str needs { std.sys.Fs }
     if p.n == 1 { return "B1\t${p.pin}\n" }
     let prior = std.sys.Fs.read_text("../question")?.split("|")
     if prior.len() != 7 { fail Unavailable {} }
-    let identity = "${p.pin}\t${p.seal}\t${prior[1]}\n"
-    let verified: Option<str> = try changed_inputs(p)
-    if verified is .Some(rows) { return "B2\t$identity$rows" }
-    "X2\t$identity"
+    let identity = "${p.pin}\t${p.seal}\t${prior[1]}"
+    try {
+        "B2\t$identity\t${changed_inputs(p)?}"
+    } catch {
+        ReviewProblem { reason } => "X2\t$identity\t$reason\n",
+        std.sys.IoError { .. } => "X2\t$identity\tunavailable\n",
+    }
 }
 
 priv fn continue_session() needs { std.sys.Fs, std.sys.Process, std.os.Libc }

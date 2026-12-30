@@ -61,7 +61,7 @@ async function test(kind){
     assert(!(await page.locator('main').innerText()).includes(t.expected));
     if(['binary','complex','long'].includes(kind)){
       await page.getByText('Read only',{exact:true}).waitFor();
-      await page.getByText(/too large/).waitFor();
+      await page.getByText(kind==='binary'?/contains binary data/:/too large/).waitFor();
       assert.equal(await approve.count(),0);
       assert.equal(await deny.count(),0);
       assert.equal(await picks.count(),0);

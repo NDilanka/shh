@@ -229,3 +229,5 @@ code.added,code.removed { white-space:pre-wrap; padding:6px 10px }
 .hunk code,.hunk small { padding:3px 9px }
 .hunk code:not([class]),.hunk small { color:var(--subtle) }
 .review pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px }
+.name-warning { color:var(--warning); margin-top:6px }
+code { unicode-bidi:isolate }

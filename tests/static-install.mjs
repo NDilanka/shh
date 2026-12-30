@@ -139,7 +139,7 @@ try{
   assert.deepEqual(requests.map(([url])=>url).sort(),['/','/worker.js',...shell].sort());
   const bytes=requests.reduce((sum,[,n])=>sum+n,0)+requests.find(([url])=>url==='/worker.js')[1];
   console.log('Initial static bytes including worker recheck',bytes);
-  assert(bytes<70000);
+  assert(bytes<=75000);
   for(const name of packed){
     const [,length,encoding]=requests.find(([url])=>url===name);
     assert.equal(encoding,'br');

@@ -1,0 +1,55 @@
+namespace shh
+
+priv fn scalar_key(mut out: str, c: u32) {
+    std.text.push_hex_u64(mut out, c.to_u64(), 6)
+}
+
+priv fn folded_name(path: str, table: Vec<str>) -> str {
+    let i = 0u64
+    let out = ""
+    while i < path.len() {
+        let d = std.text.decode_char(path, i)
+        let c: u32 = d.c
+        i += d.len
+        if c >= 0xe0000 && c <= 0xe0fff { continue }
+        // Hangul syllable decomposition is algorithmic in UnicodeData.
+        if c >= 0xac00 && c <= 0xd7a3 {
+            let n = c - 0xac00
+            scalar_key(mut out, 0x1100 + n / 588)
+            scalar_key(mut out, 0x1161 + n % 588 / 28)
+            if n % 28 != 0 { scalar_key(mut out, 0x11a7 + n % 28) }
+            continue
+        }
+        let key = ""
+        scalar_key(mut key, c)
+        let lo = 0u64
+        let hi = table.len()
+        while lo < hi {
+            let mid = lo + (hi-lo) / 2
+            if table[mid][0..6] < key { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < table.len() && table[lo][0..6] == key { out.push(table[lo][6..table[lo].len()]) }
+        else { out.push(key) }
+    }
+    out
+}
+
+priv fn similar_names(paths: Vec<str>) -> bool {
+    if paths.len() < 2 { return false }
+    let table = LOOKALIKE_KEYS.split("\n")
+    let keys: Vec<str> = []
+    for path in paths {
+        let key = folded_name(path, table)
+        for seen in keys { if seen == key { return true } }
+        keys.push(key)
+    }
+    false
+}
+
+test "visual lookalikes compare separately from the original name bytes" {
+    assert similar_names(["café.txt", "cafe\u{301}.txt"])
+    assert similar_names(["config.ini", "c\u{43e}nfig.ini"])
+    assert similar_names(["report.txt", "re\u{200b}port.txt"])
+    assert similar_names(["forms/item", "forms/itern"])
+    assert !similar_names(["patch.js", "notes.txt"])
+}

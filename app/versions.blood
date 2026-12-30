@@ -4,15 +4,15 @@ priv fn fingerprint(value: str) -> bool fails { std.Malformed } {
     value.len() == 64 && std.enc.hex_str(std.enc.hex_decode_vec(value)?) == value
 }
 
-priv fn clear_text(value: str, multiline: bool) -> bool {
-    let count = 0u64
-    for i in 0u64..value.len() {
-        let c = value.byte(i)
-        if c == 10 && multiline { count = 0; continue }
-        if c < 32 || c > 126 || count >= 160 { return false }
-        count += 1
+priv fn review_reason(code: str) -> str {
+    match code {
+        "utf8" => "a file or path is not valid UTF-8",
+        "binary" => "a changed file contains binary data",
+        "bounds" => "the changes are too large to show in full",
+        "type" => "the changes include an unsupported file type or structure",
+        "changed" => "the workspace changed while checking it",
+        _ => "some changes could not be shown",
     }
-    true
 }
 
 priv fn version_text(mode: str, hex: str) -> str fails { std.Malformed, Invalid } {
@@ -25,13 +25,12 @@ priv fn version_text(mode: str, hex: str) -> str fails { std.Malformed, Invalid 
         if mode.byte(i) < 48 || mode.byte(i) > 55 { fail Invalid {} }
     }
     let text = plain(hex)?
-    if !clear_text(text, true) { fail Invalid {} }
     text
 }
 
 priv fn version_side(label: str, mode: str, text: str) -> str {
     if mode == "" { return "<label>$label · file absent</label>" }
-    "<label>$label · $mode</label><code>${escape(std.json.encode(text))}</code>"
+    "<label>$label · $mode</label><code>${visible(std.json.encode(text), false)}</code>${utf8_facts(label, text)}"
 }
 
 priv fn permission_change(before: str, after: str) -> str {
@@ -59,7 +58,7 @@ priv struct Versions {
     priv has_changes: bool = false
 }
 
-priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
+priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malformed, Invalid } {
     if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
     let full = ""
     let links = ""
@@ -75,12 +74,15 @@ priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
             fail Invalid {}
         }
         let path = plain(row[3])?
-        if !clear_text(path, false) { fail Invalid {} }
+        if path.len() > 256 { fail Invalid {} }
         let before = version_text(row[1], row[4])?
         let after = version_text(row[2], row[5])?
         let a = version_side("Before", row[1], before)
         let b = version_side("Now", row[2], after)
-        full.push("<div class='file'><h2>${escape(std.json.encode(path))}</h2>$a$b</div>")
+        let label = visible(path, false)
+        let raw = if lookalikes { "<code>Path bytes: ${row[3]}</code>" } else { utf8_facts("Path", path) }
+        full.push("<div class='file'><h2>$label</h2>$raw$a$b</div>")
+        if !text_limit(before) || !text_limit(after) { limited = true }
         if limited || row[1] == row[2] && before == after { continue }
         let diff: Option<Diff> = try hunk(before, after)
         if diff is .Some(d) {
@@ -92,8 +94,7 @@ priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
                 else { "" }
             let net = if before == after { "" } else if d.additions == 0 && d.removals == 0 { "Line ending" }
                 else { "<b>+${d.additions}</b> <b>−${d.removals}</b>" }
-            let label = escape(path)
-            links.push("<a class='pick' href='#edit$count'><span>$label</span><small>$status</small><span>$net</span></a>")
+            links.push("<a class='pick' href='#edit$count'><span>${if lookalikes { "${count+1}. " } else { "" }}$label</span><small>$status</small><span>$net</span></a>")
             let note = if before == after && before == "" && (row[1] == "" || row[2] == "") { "Empty file" }
                 else if before == after { "Text is unchanged." } else { "" }
             panels.push("<div class='edit'><h3 id='edit$count' tabindex='-1'>$label</h3>${permission_change(row[1], row[2])}<div class='hunk'>$note${d.html}</div></div>")
@@ -104,7 +105,8 @@ priv fn versions(rows: Vec<str>) -> Versions fails { std.Malformed, Invalid } {
         else {
             let title = if count == 1 { "1 file changed" } else { "$count files changed" }
             let key = if panels.contains("·") || panels.contains("↵") { "<small>· space &nbsp; ↵ blank line</small>" } else { "" }
-            "<h2>$title</h2><nav class='picks' aria-label='Changed files'>$links</nav>$key$panels"
+            let alert = if lookalikes { "<p class='name-warning'>Some changed paths may look alike. Check their exact bytes in Request details.</p>" } else { "" }
+            "<h2>$title</h2>$alert<nav class='picks' aria-label='Changed files'>$links</nav>$key$panels"
         }
     Versions { full, overview, limited, has_changes: count != 0 && !limited }
 }
@@ -117,19 +119,18 @@ priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool, confirmed: b
 }
 
 test "full versions retain newlines, quotes, removed files and empty creations" {
-    let v = versions(["header", "identity", "M\t0600\t\t61\t610a\t", "M\t\t0700\t62\t\t", ""])?
+    let v = versions(["header", "identity", "M\t0600\t\t61\t610a\t", "M\t\t0700\t62\t\t", ""], false)?
     let files = v.full
     assert v.overview.contains("Deleted") && v.overview.contains("Empty file")
     assert files.contains("Before · 0600") && files.contains("Now · file absent")
     assert files.contains("a\\n") && files.contains("Now · 0700") && files.contains("\"\"")
-    assert !clear_text("tab\t", true) && !clear_text("break\nline", false)
-    assert !clear_text(std.text.repeat("x", 161), true)
+    assert !text_limit(std.text.repeat("x", 161))
 }
 
 test "mode-only changes and same-byte rewrites never invent changed lines" {
-    let v = versions(["header", "identity", "M\t0600\t0700\t61\t61\t61", ""])?
+    let v = versions(["header", "identity", "M\t0600\t0700\t61\t61\t61", ""], false)?
     assert v.overview.contains("Owner: now executable") && !v.overview.contains("0700") && v.overview.contains("Text is unchanged")
-    let identical = versions(["header", "identity", "M\t0600\t0600\t61\t61\t61", ""])?
+    let identical = versions(["header", "identity", "M\t0600\t0600\t61\t61\t61", ""], false)?
     assert identical.overview.contains("No files changed")
     assert identical.full.contains("Before")
 }

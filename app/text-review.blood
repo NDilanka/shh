@@ -1,0 +1,66 @@
+namespace decisions
+
+priv fn visible(value: str, multiline: bool) -> str {
+    let out = ""
+    let i = 0u64
+    let start = 0u64
+    while i < value.len() {
+        let d = std.text.decode_char(value, i)
+        let c: u32 = d.c
+        if c == 10 && multiline { i += 1; continue }
+        let hidden = obscured(c)
+        let emoji = c >= 0x1f000 && c <= 0x1faff
+        if !hidden && !emoji { i += d.len; continue }
+        out.push(value[start..i])
+        if !hidden { out.push(value[i..i+d.len]) }
+        if c == 13 && multiline && i+1 < value.len() && value.byte(i+1) == 10 {
+            out.push("⟦CRLF⟧")
+        } else {
+            out.push("⟦U+")
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), if c > 0xfffff { 6 } else if c > 65535 { 5 } else { 4 })
+            out.push("⟧")
+        }
+        i += d.len
+        start = i
+    }
+    out.push(value[start..value.len()])
+    escape(out)
+}
+
+priv fn without_space(value: str) -> str {
+    let i = 0u64
+    let out = ""
+    while i < value.len() {
+        let d = std.text.decode_char(value, i)
+        if !std.text.is_whitespace(d.c) { out.push(value[i..i+d.len]) }
+        i += d.len
+    }
+    out
+}
+
+priv fn text_limit(value: str) -> bool {
+    let count = 0u64
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if c == 10 { count = 0; continue }
+        if c == 13 && i+1 < value.len() && value.byte(i+1) == 10 { continue }
+        if c & 192 != 128 { count += 1 }
+        if count > 160 { return false }
+    }
+    true
+}
+
+test "hidden scalars and literal marker glyphs render distinctly" {
+    assert visible("a\u{202e}b\u{200b}\u{a0}\t\r\n", true) == "a⟦U+202E⟧b⟦U+200B⟧⟦U+00A0⟧⟦U+0009⟧⟦CRLF⟧\n"
+    assert visible("⟦U+202E⟧", false) != visible("\u{202e}", false)
+    assert visible("café සටහන් العربية 🧪", false) == "café සටහන් العربية 🧪⟦U+1F9EA⟧"
+    assert visible("\u{10ffff}", false) == "⟦U+10FFFF⟧"
+    assert visible("file\nname", false) == "file⟦U+000A⟧name"
+}
+
+priv fn utf8_facts(label: str, text: str) -> str {
+    for i in 0u64..text.len() {
+        if text.byte(i) >= 128 { return "<code>$label UTF-8 bytes: ${std.enc.hex_str(text)}</code>" }
+    }
+    ""
+}
