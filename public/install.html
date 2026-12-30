@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:,">
+<title>SHH</title>
+<style>
+  body { margin: 12vh auto; padding: 0 24px; max-width: 32rem; font: 16px/1.5 system-ui, sans-serif }
+  strong { font-size: 22px }
+</style>
+<strong>SHH</strong>
+<p role="status">Connecting to SHH…</p>
+<script>
+(async () => {
+  const sw = navigator.serviceWorker;
+  const reg = await sw.register('/worker.js', {updateViaCache:'none'});
+  const worker = reg.installing || reg.waiting || reg.active;
+  await new Promise((resolve, reject) => {
+    function check() {
+      if (worker.state === 'redundant') reject();
+      if (sw.controller) resolve();
+    }
+    sw.oncontrollerchange = worker.onstatechange = check;
+    check();
+  });
+  location.reload();
+})().catch(() => {
+  history.replaceState(null, '', location.pathname);
+  document.querySelector('p').textContent =
+    'Could not save SHH for offline use. Pairing was not sent. Reopen the invitation to try again.';
+});
+</script>
+</html>

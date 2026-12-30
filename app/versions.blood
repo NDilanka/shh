@@ -1,0 +1,158 @@
+namespace decisions
+
+priv fn fingerprint(value: str) -> bool fails { std.Malformed } {
+    value.len() == 64 && std.enc.hex_str(std.enc.hex_decode_vec(value)?) == value
+}
+
+priv fn review_reason(code: str) -> str {
+    match code {
+        "utf8" => "a file or path is not valid UTF-8",
+        "binary" => "a changed file contains binary data",
+        "bounds" => "the changes are too large to show in full",
+        "type" => "the changes include an unsupported file type or structure",
+        "changed" => "the workspace changed while checking it",
+        _ => "some changes could not be shown",
+    }
+}
+
+priv fn version_text(mode: str, hex: str) -> str fails { std.Malformed, Invalid } {
+    if mode == "" {
+        if hex != "" { fail Invalid {} }
+        return ""
+    }
+    if mode.len() != 4 || mode.byte(0) != 48 { fail Invalid {} }
+    for i in 1u64..4u64 {
+        if mode.byte(i) < 48 || mode.byte(i) > 55 { fail Invalid {} }
+    }
+    let text = plain(hex)?
+    text
+}
+
+priv fn version_side(label: str, mode: str, text: str) -> str {
+    if mode == "" { return "<label>$label · file absent</label>" }
+    "<label>$label · $mode</label><code>${visible(std.json.encode(text), false)}</code>${utf8_facts(label, text)}"
+}
+
+priv fn permission_change(before: str, after: str) -> str {
+    if before == "" || after == "" { return "" }
+    let html = ""
+    for i in 1u64..4u64 {
+        let a = before.byte(i) - 48
+        let b = after.byte(i) - 48
+        let who = if i == 1 { "Owner" } else if i == 2 { "Group" } else { "Others" }
+        for bit in [1u8, 2, 4] {
+            if a / bit % 2 != b / bit % 2 {
+                let state = if b / bit % 2 == 1 { "now" } else { "no longer" }
+                let word = if bit == 1 { "executable" } else if bit == 2 { "writable" } else { "readable" }
+                html.push("<p>$who: $state $word</p>")
+            }
+        }
+    }
+    html
+}
+
+priv struct Versions {
+    priv full: str = ""
+    priv overview: str = ""
+    priv limited: bool = false
+    priv has_changes: bool = false
+}
+
+priv fn file_pick(index: u64, label: str, counts: str) -> str {
+    "<a class='pick' href='#edit$index'><span>$label</span>$counts</a>"
+}
+
+priv fn file_links(links: Vec<str>, title: str, unit: str) -> str {
+    if links.len() == 0 { return "" }
+    let first = ""
+    let more = ""
+    for i in 0u64..links.len() {
+        if i < 5 { first.push(links[i]) } else { more.push(links[i]) }
+    }
+    let extra = if more == "" { "" } else { "<details><summary>${links.len()-5} more $unit</summary>$more</details>" }
+    "<nav class='picks' aria-label='$title'>$first$extra</nav>"
+}
+
+priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malformed, Invalid } {
+    if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
+    let full = ""
+    let links: Vec<str> = []
+    let panels = ""
+    let bytes = 0u64
+    let lines = 0u64
+    let count = 0u64
+    let limited = false
+    for i in 2u64..rows.len()-1 {
+        let row = rows[i].split("\t")
+        bytes += rows[i].len()+1
+        if row.len() != 6 && !(lookalikes && row.len() == 7) || row[0] != "M" || row[1] == "" && row[2] == "" || row[3] == "" || bytes > 98304 {
+            fail Invalid {}
+        }
+        let path = plain(row[3])?
+        if path.len() > 256 { fail Invalid {} }
+        let before = version_text(row[1], row[4])?
+        let after = version_text(row[2], row[5])?
+        let a = version_side("Before", row[1], before)
+        let b = version_side("Now", row[2], after)
+        let label = if row.len() == 7 { file_label(path, row[6])? } else { visible(path, false) }
+        let raw = if lookalikes { "<code>Path bytes: ${row[3]}</code>" } else { utf8_facts("Path", path) }
+        full.push("<div class='file'><h2>$label</h2>$raw$a$b</div>")
+        if !text_limit(before) || !text_limit(after) { limited = true }
+        if limited || row[1] == row[2] && before == after { continue }
+        let diff: Option<Diff> = try hunk(before, after)
+        if diff is .Some(d) {
+            lines += d.lines
+            if lines > 4096 { limited = true; continue }
+            let status = if row[1] == "" { "New" }
+                else if row[2] == "" { "Deleted" }
+                else if row[1] != row[2] { "Permissions" }
+                else { "" }
+            let net = if before == after { "" } else if d.additions == 0 && d.removals == 0 { "Line ending" }
+                else { "<b>+${d.additions}</b> <b>−${d.removals}</b>" }
+            links.push(file_pick(count, label, "<small>$status</small><span>$net</span>"))
+            let note = if before == after && before == "" && (row[1] == "" || row[2] == "") { "Empty file" }
+                else if before == after { "Text is unchanged." } else { "" }
+            panels.push("<div class='edit'><h3 id='edit$count' tabindex='-1'>$label</h3>${permission_change(row[1], row[2])}<div class='hunk'>$note${d.html}</div></div>")
+            count += 1
+        } else { limited = true }
+    }
+    let overview = if limited { "" } else if count == 0 { "<p>No files changed since your last approval.</p>" }
+        else {
+            let title = if count == 1 { "1 file changed" } else { "$count files changed" }
+            let key = if panels.contains("·") || panels.contains("↵") { "<small>· space &nbsp; ↵ blank line</small>" } else { "" }
+            let alert = if lookalikes { "<p class='name-warning'>Some changed paths look alike. The differences are marked.</p>" } else { "" }
+            "<h2>$title</h2>$alert${file_links(links, "Changed files", "files")}$key$panels"
+        }
+    Versions { full, overview, limited, has_changes: count != 0 && !limited }
+}
+
+priv fn previous_matches(r: Review, receipt: Vec<str>, proof: bool, confirmed: bool) -> bool fails { std.Malformed, Invalid } {
+    if r.previous == "" { return true }
+    if !proof || !confirmed && receipt[1] != "applied" || receipt[2] != receipt[6] || receipt[5] != "approve" { return false }
+    let prior = review(receipt[6])?
+    prior.previous == "" && prior.baseline == r.baseline && prior.revision == r.previous
+}
+
+test "full versions retain newlines, quotes, removed files and empty creations" {
+    let v = versions(["header", "identity", "M\t0600\t\t61\t610a\t", "M\t\t0700\t62\t\t", ""], false)?
+    let files = v.full
+    assert v.overview.contains("Deleted") && v.overview.contains("Empty file")
+    assert files.contains("Before · 0600") && files.contains("Now · file absent")
+    assert files.contains("a\\n") && files.contains("Now · 0700") && files.contains("\"\"")
+    assert !text_limit(std.text.repeat("x", 161))
+}
+
+test "mode-only changes and same-byte rewrites never invent changed lines" {
+    let v = versions(["header", "identity", "M\t0600\t0700\t61\t61\t61", ""], false)?
+    assert v.overview.contains("Owner: now executable") && !v.overview.contains("0700") && v.overview.contains("Text is unchanged")
+    let identical = versions(["header", "identity", "M\t0600\t0600\t61\t61\t61", ""], false)?
+    assert identical.overview.contains("No files changed")
+    assert identical.full.contains("Before")
+}
+
+test "permission summaries cover all affected groups and access" {
+    let memo = permission_change("0641", "0452")
+    assert memo.contains("Owner: no longer writable") && memo.contains("Group: now executable")
+    assert memo.contains("Others: no longer executable") && memo.contains("Others: now writable")
+    assert permission_change("0600", "") == ""
+}

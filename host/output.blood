@@ -2,11 +2,13 @@ namespace shh
 
 @derive(Copy)
 priv struct Capacity {
+    priv managed: bool = false
+    priv flush: bool = true
     priv bytes: u64 = 1073741824
     priv entries: u64 = 100001
 }
 
-priv fn inspect_output(path: str, mut space: Capacity, dev: u64, depth: u64) -> str
+priv fn inspect_output(path: str, lower: str, mut space: Capacity, dev: u64, depth: u64) -> str
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     let st = std.sys.Fs.stat(path)?
     if st.dev != dev || st.mode & 0o7000 != 0 { return "type" }
@@ -17,19 +19,32 @@ priv fn inspect_output(path: str, mut space: Capacity, dev: u64, depth: u64) -> 
         if list.invalid.len() != 0 { return "type" }
         if list.entries.len() > space.entries { return "entries" }
         for item in list.entries {
-            let why = inspect_output("$path/${item.name}", mut space, dev, depth+1)?
+            let base = if lower == "" { "" } else { "$lower/${item.name}" }
+            let why = inspect_output("$path/${item.name}", base, mut space, dev, depth+1)?
             if why != "" { return why }
         }
-        std.os.sync_dir(path)?
+        if space.flush { std.os.sync_dir(path)? }
+    } else if space.managed && st.kind is .Symlink {
+        let target = std.sys.Fs.read_link(path)?
+        if target == "" || target == "." || target == ".." || target.contains("/") { return "type" }
     } else {
-        if !(st.kind is .File) || st.nlink != 1 { return "type" }
+        if !(st.kind is .File) { return "type" }
+        if st.nlink != 1 {
+            // Held generations may already share the baseline. Only the same file at the
+            // same path in that private baseline is allowed, never an agent-created alias.
+            if lower == "" { return "type" }
+            let original = try std.sys.Fs.stat(lower)
+            if original is .Ok(old) {
+                if old.file_id() != st.file_id() || st.inode == 0 { return "type" }
+            } else { return "type" }
+        }
         if st.len > space.bytes { return "size" }
         space.bytes -= st.len
         if st.mode & 0o400 == 0 { return "permission" }
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.os.close_quiet(move fd)
         if std.sys.Fs.stat_fd(fd)? != st { return "changed" }
-        std.sys.Fs.sync(fd, .Stable)?
+        if space.flush { std.sys.Fs.sync(fd, .Stable)? }
     }
     if std.sys.Fs.stat(path)? != st { return "changed" }
     ""
@@ -49,7 +64,9 @@ pub fn validate_output(run: str) -> str needs { std.sys.Fs, std.os.Libc } {
     try {
         let root = std.sys.Fs.stat(path)?
         let space = Capacity {}
-        inspect_output(path, mut space, root.dev, 0)?
+        let why = inspect_output(path, "", mut space, root.dev, 0)?
+        if why == "" && space.bytes < 1073741824 - 49152 { put("$run/preview", "large")? }
+        why
     } catch {
         std.sys.IoError { kind, .. } => io_reason(kind),
         std.os.Errno { code } => io_reason(std.sys.io_of(code, path).kind),

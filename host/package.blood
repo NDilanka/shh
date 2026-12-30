@@ -1,7 +1,7 @@
 Package {
     name: "shh"
     version: "0.1.0"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["renameat2"] }
     test_caps: [.Scheduler, .Stdio]
     deps: [Dep { name: "crypto", source: .Blood }, Dep { name: "crypto.openssl", source: .Blood, allow_ffi: true }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
 }

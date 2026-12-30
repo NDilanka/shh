@@ -36,16 +36,17 @@ async function verify(pin, proof) {
   return text;
 }
 
-async function post(body) {
+async function post(body, signal = AbortSignal.timeout(35000)) {
   const response = await fetch('/api', {
     method:'POST', headers:{'X-SHH':'1'}, body, redirect:'error', referrerPolicy:'no-referrer',
-    signal:AbortSignal.timeout(35000),
+    signal,
   });
   if (!response.ok) throw Error('Not accepted');
   return response.text();
 }
 
 export async function connect(api, mount) {
+  if (!navigator.serviceWorker.controller) throw Error('Offline shell unavailable');
   const fragment = location.hash.slice(1);
   history.replaceState(null, '', location.pathname);
   function storageFailed() {
@@ -57,7 +58,8 @@ export async function connect(api, mount) {
   const capacity = 2*1024*1024;
   const input = api.blood_alloc(capacity, 16);
   const output = api.blood_alloc(capacity, 16);
-  let row, selected = '', view = 'home', pairing = fragment;
+  let reachable = false;
+  let row, selected = '', seen = '', view = 'home', pairing = fragment;
   function lastReply() {
     if (!row.verifiedAt) return 'No reply yet';
     const when = new Date(row.verifiedAt);
@@ -67,7 +69,7 @@ export async function connect(api, mount) {
   }
   function step(event, nonce, reply) {
     const data = enc.encode([event, lastReply(), row.key, row.snapshot,
-      row.queued?.body, row.receipt, nonce, reply, selected].join('\n'));
+      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline, seen].join('\n'));
     if (data.length > capacity) throw Error('Input too long');
     new Uint8Array(api.memory.buffer, input, data.length).set(data);
     const n = api.device(input, data.length, output, capacity);
@@ -75,8 +77,22 @@ export async function connect(api, mount) {
     return dec.decode(new Uint8Array(api.memory.buffer, output, n));
   }
 
+  function unlock() {
+    if (view !== 'question' || seen === selected) return;
+    const end = mount.querySelector('#review-end');
+    if (!end) return;
+    const bar = mount.querySelector('.review-bar');
+    const edge = end.getBoundingClientRect();
+    const top = window.visualViewport?.offsetTop || 0;
+    const height = window.visualViewport?.height || innerHeight;
+    if (edge.top < top || edge.bottom > Math.min(top + height, bar.getBoundingClientRect().top)) return;
+    seen = selected;
+    bar.querySelector('[data-action=approve]').disabled = false;
+    bar.querySelector('[role=status]').textContent = 'Ready to approve';
+  }
   function draw() {
     mount.innerHTML = step(row.queued ? 'last' : view);
+    if (view === 'question') requestAnimationFrame(unlock);
     const heading = mount.querySelector('h1');
     heading.tabIndex = -1;
     document.title = heading.textContent + ' · SHH';
@@ -95,23 +111,81 @@ export async function connect(api, mount) {
     if (step('snapshot', nonce, snapshot) !== 'ok') throw Error('Invalid snapshot');
     await save({snapshot, signedSnapshot, pending:false, verifiedAt:Date.now()});
     pairing = '';
+    reachable = true;
+  }
+  let checking = false, outgoing;
+  async function accept(current, proof) {
+    const receipt = await verify(current.pin, proof);
+    if (!receipt.startsWith('R1!')) return;
+    const saved = await navigator.locks.request('shh-device', async () => {
+      const latest = await transfer();
+      if (latest?.queued?.signed !== current.queued.signed || latest.pin !== current.pin) return false;
+      row = latest;
+      row.snapshot = await verify(row.pin, row.signedSnapshot);
+      if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');
+      const receipts = [...(row.receipts || []), {proof,answer:row.queued.signed}];
+      await save({proof,receipt,receipts,queued:null,verifiedAt:Date.now()});
+      view = 'last';
+      selected = '';
+      window.scrollTo(0,0);
+      draw();
+      return true;
+    });
+    if (saved) dispatch('status').catch(()=>{});
+  }
+  async function answer(current) {
+    const abort = new AbortController();
+    let retry;
+    const timer = setTimeout(function poll() {
+      if (!outgoing) return;
+      dispatch('recover').catch(()=>{});
+      if (outgoing === abort) retry = setTimeout(poll, 4000);
+    },2500);
+    outgoing = abort;
+    try {
+      await accept(current, await post(current.queued.signed, AbortSignal.any([abort.signal, AbortSignal.timeout(35000)])));
+    } catch {
+      dispatch('recover').catch(()=>{});
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(retry);
+      if (outgoing === abort) outgoing = null;
+    }
+  }
+  async function recover(current) {
+    if (checking) return;
+    checking = true;
+    try {
+      const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+      const q = current.queued.body.split('!')[3];
+      const id = hex(await crypto.subtle.digest('SHA-256', enc.encode(q)));
+      const poll = `S1!${current.key}!${nonce}!receipt:${id}`;
+      const proof = await post(await sign(current, poll), AbortSignal.timeout(3500));
+      await accept(current, proof);
+      if (!row.queued) outgoing?.abort();
+    } finally {
+      checking = false;
+    }
   }
   async function dispatch(action) {
     const reviewed = selected;
-    return navigator.locks.request('shh-device', async () => {
+    const work = await navigator.locks.request('shh-device', async () => {
       try { row = await transfer(); }
       catch { storageFailed(); return; }
       const enrolling = !row || row.pending;
       if (!row) {
-        const [pin, invite] = pairing.split('.');
+        const [pin, token, baseline = '', ...extra] = pairing.split('.');
+        if (extra.length) throw Error('Invalid invitation');
+        if (baseline) bytes(baseline, 32);
+        const invite = baseline ? token + '.' + baseline : token;
         if (!invite) throw Error('Pairing required');
         bytes(pin, 32);
-        bytes(invite, 24);
+        bytes(token, 24);
         const pair = await crypto.subtle.generateKey('Ed25519', false, ['sign','verify']);
         const key = hex(await crypto.subtle.exportKey('raw', pair.publicKey));
         // Persist before the host can consume the one-time invitation.
         try {
-          await save({key, secret:pair.privateKey, pin, pending:true});
+          await save({key, secret:pair.privateKey, pin, baseline, pending:true});
         } catch {
           storageFailed();
           return;
@@ -131,23 +205,26 @@ export async function connect(api, mount) {
         // A second tab may have replaced the request while this tab was reading.
         if (!reviewed || reviewed !== selected || row.queued) return draw();
         const body = step(action);
-        await save({queued:{body, signed:await sign(row, body)}});
+        await save({queued:{body, signed:await sign(row, body), started:false}});
       }
+      if (action === 'recover' && !row.queued) return;
       draw();
-      // A tailnet or loopback host can be reachable even when Chrome reports offline.
       if (row.queued) {
-        const proof = await post(row.queued.signed);
-        const receipt = await verify(row.pin, proof);
-        if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');
-        const receipts = [...(row.receipts || []), {proof,answer:row.queued.signed}];
-        await save({proof,receipt,receipts,queued:null,verifiedAt:Date.now()});
-        view = 'last';
-        selected = '';
-        window.scrollTo(0,0);
+        // Once armed, a crash or network error cannot prove that the answer was not sent.
+        if (row.queued.started === false && action !== 'status' && action !== 'recover') {
+          if (!reachable) await refresh();
+          await save({queued:{...row.queued, started:true}});
+          return {send:row};
+        }
+        if (row.queued.started !== false && (!outgoing || action === 'recover' || action === 'status'))
+          return {poll:row};
+        return;
       }
       if (view !== 'question' && !enrolling) await refresh();
       draw();
     });
+    if (work?.send) void answer(work.send);
+    if (work?.poll) await recover(work.poll);
   }
   function failed() {
     if (row?.pending) {
@@ -156,12 +233,20 @@ export async function connect(api, mount) {
     else mount.textContent = 'Could not verify this device. Open a current pairing link from your computer.';
   }
   function home() {
-    selected = '';
+    selected = seen = '';
     view = 'home';
     history.replaceState(null, '', location.pathname);
     dispatch('refresh').catch(failed);
   }
   mount.addEventListener('click', event => {
+    const jump = event.target.closest('.picks a');
+    if (jump) {
+      event.preventDefault();
+      const heading = document.getElementById(jump.hash.slice(1));
+      heading.focus({preventScroll:true});
+      heading.scrollIntoView();
+      return;
+    }
     const button = event.target.closest('button');
     const action = button?.dataset.action;
     if (!action) return;
@@ -171,6 +256,7 @@ export async function connect(api, mount) {
       return;
     }
     if (action === 'question' || action === 'last') {
+      seen = '';
       selected = button.dataset.request || '';
       view = action;
       history.pushState({detail:true}, '', '#request');
@@ -178,13 +264,17 @@ export async function connect(api, mount) {
       draw();
     } else dispatch(action).catch(failed);
   });
+  window.addEventListener('scroll', unlock, {passive:true});
+  window.addEventListener('resize', unlock);
+  window.visualViewport?.addEventListener('scroll', unlock, {passive:true});
+  window.visualViewport?.addEventListener('resize', unlock);
+  mount.addEventListener('focusin', () => requestAnimationFrame(unlock));
   window.addEventListener('popstate', home);
-  for (const event of ['online','offline','focus'])
+  window.addEventListener('offline', () => { reachable = false; });
+  for (const event of ['online','focus'])
     window.addEventListener(event, () => dispatch('refresh').catch(failed));
   setInterval(() => {
-    if (row?.queued) dispatch('retry').catch(failed);
+    if (row?.queued && !outgoing && !checking) dispatch('refresh').catch(()=>{});
   }, 4000);
-  await navigator.serviceWorker.register('/worker.js');
-  await navigator.serviceWorker.ready;
   await dispatch('pair').catch(failed);
 }

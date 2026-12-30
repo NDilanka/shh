@@ -1,0 +1,57 @@
+namespace decisions
+
+// Unicode 16.0.0: controls, default ignorables, unusual spaces, overlays and private-use scalars.
+priv fn obscured(c: u32) -> bool {
+    (c >= 0x0 && c <= 0x1f)
+        || (c >= 0x7f && c <= 0xa0)
+        || c == 0xad
+        || c == 0xb7
+        || (c >= 0x334 && c <= 0x338)
+        || c == 0x34f
+        || (c >= 0x488 && c <= 0x489)
+        || (c >= 0x600 && c <= 0x605)
+        || c == 0x61c
+        || c == 0x6dd
+        || c == 0x70f
+        || (c >= 0x890 && c <= 0x891)
+        || c == 0x8e2
+        || (c >= 0x115f && c <= 0x1160)
+        || c == 0x1680
+        || (c >= 0x17b4 && c <= 0x17b5)
+        || (c >= 0x180b && c <= 0x180f)
+        || (c >= 0x1ab9 && c <= 0x1aba)
+        || c == 0x1abe
+        || c == 0x1ded
+        || c == 0x1df0
+        || (c >= 0x2000 && c <= 0x200f)
+        || (c >= 0x2028 && c <= 0x202f)
+        || (c >= 0x205f && c <= 0x206f)
+        || (c >= 0x20d2 && c <= 0x20d3)
+        || (c >= 0x20d8 && c <= 0x20da)
+        || (c >= 0x20dd && c <= 0x20e0)
+        || (c >= 0x20e2 && c <= 0x20e6)
+        || (c >= 0x20ea && c <= 0x20eb)
+        || c == 0x21b5
+        || (c >= 0x27e6 && c <= 0x27e7)
+        || c == 0x3000
+        || c == 0x3164
+        || (c >= 0xa670 && c <= 0xa672)
+        || (c >= 0xe000 && c <= 0xf8ff)
+        || (c >= 0xfe00 && c <= 0xfe0f)
+        || c == 0xfeff
+        || c == 0xffa0
+        || (c >= 0xfff0 && c <= 0xfffb)
+        || c == 0xfffd
+        || c == 0x101fd
+        || c == 0x10efc
+        || c == 0x10f50
+        || c == 0x110bd
+        || c == 0x110cd
+        || (c >= 0x13430 && c <= 0x1343f)
+        || (c >= 0x1bca0 && c <= 0x1bca3)
+        || c == 0x1cf37
+        || (c >= 0x1d173 && c <= 0x1d17a)
+        || (c >= 0xe0000 && c <= 0xe0fff)
+        || (c >= 0xf0000 && c <= 0xffffd)
+        || (c >= 0x100000 && c <= 0x10fffd) || c == 0x2800 || c >= 0xfdd0 && c <= 0xfdef || c & 0xfffe == 0xfffe
+}

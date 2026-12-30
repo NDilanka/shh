@@ -8,6 +8,28 @@ pub layer Trial: Api needs { std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     fn request(body: str) -> str { respond(body) ?? "" }
 }
 
+priv fn device_page(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text("$base/index.html")?
+    let initial = std.text.replace(html, "<html ", "<html data-device ")
+    std.text.replace(initial, "<noscript>", "<p role='status'>Connecting to SHH…</p><noscript>")
+}
+
+priv fn integrity(data: [u8]) -> str {
+    "sha256-${std.enc.base64_str(std.crypto.sha256(data), .Standard)}"
+}
+
+priv fn installer(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let page = device_page(base)?
+    let manifest = "const assets = {'/shell.html':'${integrity(page)}',"
+    for file in ["browser.js", "device.js", "decisions.wasm", "style.css"] {
+        let bytes = std.sys.Fs.read("$base/$file")?
+        manifest.push("'/$file':'${integrity(bytes)}',")
+    }
+    let script = std.sys.Fs.read_text("$base/worker.js")?
+    let body = "$manifest};\n$script"
+    "const shell = 'shh-shell-${digest(body)}';\n$body"
+}
+
 pub layer Site: http.App needs { std.sys.Fs, Api, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
@@ -23,6 +45,7 @@ pub layer Site: http.App needs { std.sys.Fs, Api, std.sys.Env } {
         b.add(.Post, "/api", 2)?
         b.add(.Get, "/health", 12)?
         b.add(.Get, "/device.js", 13)?
+        b.add(.Get, "/shell.html", 14)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(r) { return r }
@@ -34,25 +57,43 @@ pub layer Site: http.App needs { std.sys.Fs, Api, std.sys.Env } {
             if data == "" { return http.Response.status(403) }
             return http.Response.text(200, move data).with_header("Cache-Control", "no-store")
         }
-        let file = match req.route_id() { 0 => "index.html", 3 => "index.html", 4 => "decisions.wasm", 5 => "browser.js", 6 => "worker.js", 7 => "style.css", 8 => "app.webmanifest", 9 => "192.png", 10 => "512.png", 11 => "inter.woff2", 13 => "device.js", _ => return http.Response.status(404) }
+        let base = std.os.env("SHH_PUBLIC") ?? "../public"
+        if req.route_id() == 14 || req.route_id() == 6 {
+            let code = req.route_id() == 6
+            let content = if code { installer(base) ?? "" } else { device_page(base) ?? "" }
+            if content == "" { return http.Response.status(503) }
+            let mime = if code { "text/javascript" } else { "text/html; charset=utf-8" }
+            return http.Response.text(200, move content).with_content_type(mime).with_header("Cache-Control", "no-store")
+        }
+        let file = match req.route_id() { 0 => "install.html", 3 => "install.html", 4 => "decisions.wasm", 5 => "browser.js", 7 => "style.css", 8 => "app.webmanifest", 9 => "192.png", 10 => "512.png", 11 => "inter.woff2", 13 => "device.js", _ => return http.Response.status(404) }
         let mime = match file {
-            "index.html" => "text/html; charset=utf-8",
+            "install.html" => "text/html; charset=utf-8",
             "decisions.wasm" => "application/wasm",
-            "browser.js" | "worker.js" | "device.js" => "text/javascript",
+            "browser.js" | "device.js" => "text/javascript",
             "style.css" => "text/css",
             "app.webmanifest" => "application/manifest+json",
             "192.png" | "512.png" => "image/png",
             "inter.woff2" => "font/woff2",
             _ => return http.Response.status(404),
         }
-        let base = std.os.env("SHH_PUBLIC") ?? "../public"
         let path = if file == "inter.woff2" { "$base/fonts/$file" } else { "$base/$file" }
-        if file == "index.html" {
-            let html = std.sys.Fs.read_text(path) ?? ""
-            let page = std.text.replace(html, "<html ", "<html data-device ")
-            return http.Response.text(200, move page).with_content_type(mime).with_header("Cache-Control", "no-store")
-        }
         let bytes = std.sys.Fs.read(path) ?? []
-        http.Response.bytes(200, move bytes).with_content_type(mime).with_header("Cache-Control", "no-store")
+        if file == "install.html" && bytes.len() == 0 { return http.Response.status(503) }
+        let accept = req.header("Accept-Encoding") ?? ""
+        for token in accept.split(",") {
+            if token.trim() != "br" { continue }
+            // Name sidecars by the original bytes so an older deployment cannot
+            // supply a stale encoded body for the new integrity manifest.
+            let name = std.enc.hex_str(std.crypto.sha256(bytes))
+            let compressed = try std.sys.Fs.read("$path.$name.br")
+            if compressed is .Ok(data) {
+                return http.Response.bytes(200, move data).with_content_type(mime)
+                    .with_header("Content-Encoding", "br").with_header("Vary", "Accept-Encoding")
+                    .with_header("Cache-Control", "no-store")
+            }
+            break
+        }
+        http.Response.bytes(200, move bytes).with_content_type(mime)
+            .with_header("Vary", "Accept-Encoding").with_header("Cache-Control", "no-store")
     }
 }

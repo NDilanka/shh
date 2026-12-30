@@ -84,7 +84,12 @@ priv fn perform(j: Job) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sy
             }
             return
         }
-        shh.put("$active/result", "unavailable")?
+        if !std.sys.Fs.exists("$active/result")? {
+            let retired = shh.retire_unclaimed(active) ?? "unknown"
+            shh.put("$active/result", retired)?
+            if retired == "unknown" { return }
+        }
+        if optional("$active/result") == "unknown" { return }
     }
     if shh.generation(dir)? == 0 {
         let mounts = std.sys.Fs.read_text("/proc/self/mountinfo")?

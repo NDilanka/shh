@@ -12,7 +12,8 @@ export async function model(dir, action=command) {
   assert.deepEqual(Object.keys(networkInterfaces()), ['lo'], 'Run inside a fresh network namespace');
   mkdirSync(`${dir}/work`, {mode:0o700});
   write(dir,'work/notes.txt',notes);
-  let asked=false;
+  const actions=Array.isArray(action)?action:[action];
+  let index=0,resumed=false;
   const server=createServer(async (req,res)=>{
     const chunks=[];
     for await(const part of req)chunks.push(part);
@@ -24,10 +25,17 @@ export async function model(dir, action=command) {
       choices:[{index:0,delta,finish_reason}],
     })+'\n\n');
     send({role:'assistant'});
-    if(tools?.length && !asked && last.role==='user' && JSON.stringify(last.content).includes('Record isolated marker')){
-      asked=true;
-      const args={command:action,timeout:20,riskLevel:'medium',summary:'Copy release notes'};
-      send({tool_calls:[{index:0,id:'call_demo',type:'function',function:{name:'Execute',arguments:JSON.stringify(args)}}]});
+    const step=actions[index];
+    const expected=index===0?'Record isolated marker':'Continue the isolated work';
+    if(tools?.length && step && last.role==='user' && JSON.stringify(last.content).includes(expected)){
+      if(index===1){
+        const history=JSON.stringify(messages.slice(0,-1));
+        const priorCall=messages.some(m=>m.role==='assistant'&&m.tool_calls?.some(c=>JSON.parse(c.function.arguments).command===actions[0]));
+        resumed=history.includes('Record isolated marker')&&priorCall&&messages.some(m=>m.role==='tool');
+      }
+      const id=index++===0?'call_demo':'call_follow';
+      const args={command:step,timeout:20,riskLevel:'medium',summary:'Copy release notes'};
+      send({tool_calls:[{index:0,id,type:'function',function:{name:'Execute',arguments:JSON.stringify(args)}}]});
       send({},'tool_calls');
     }else{
       send({content:'Acknowledged.'});send({},'stop');
@@ -36,5 +44,5 @@ export async function model(dir, action=command) {
   });
   server.listen(5114,'127.0.0.1');
   await once(server,'listening');
-  return ()=>{server.close();server.closeAllConnections()};
+  return Object.assign(()=>{server.close();server.closeAllConnections()},{resumed:()=>resumed});
 }

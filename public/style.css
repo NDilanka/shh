@@ -53,10 +53,11 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.45 Inter, system-ui, sans-serif;
+  font: 15px/1.45 system-ui, sans-serif;
   letter-spacing: -.015em;
   -webkit-font-smoothing: antialiased;
 }
+:root:not([data-device]) body { font-family: Inter, system-ui, sans-serif }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation }
 button:focus-visible { outline: 3px solid var(--sky); outline-offset: 3px }
 button:active { transform: translateY(1px) }
@@ -196,3 +197,37 @@ details code { font-size:12px }
 .file code.removed,code.removed { border-color:var(--highlight); color:var(--highlight); background:var(--tint) }
 .file code.added,code.added { border-color:var(--accent); color:var(--accent); background:var(--green-bg) }
 code.added,code.removed { white-space:pre-wrap; padding:6px 10px }
+
+.review .back { margin-bottom:5px }
+.review h1 { font-size:23px; margin:13px 0 }
+.review label { margin-bottom:5px }
+.review .details { margin-top:12px; padding:14px }
+.review .inputs { margin-top:0 }
+.review h2 { font-size:16px }
+.review details { margin:5px 0 }
+.review summary { color:var(--accent); font-weight:550; padding:11px 0 }
+.review .permit p { margin:0 }
+.review .permit { padding-top:12px }
+.review button:disabled { opacity:.55; cursor:not-allowed }
+.picks { margin:7px 0 }
+.pick { display:flex; align-items:center; min-height:42px; padding:6px 9px; gap:7px; color:var(--text); font:13px monospace }
+.pick:focus-visible { outline:2px solid var(--sky); outline-offset:-2px }
+.pick span:first-child { margin-right:auto; overflow-wrap:anywhere; white-space:pre-wrap }
+.pick small { color:var(--highlight); flex:none }
+.pick span:nth-child(3) { white-space:nowrap; color:var(--subtle) }
+.pick b:first-child { color:var(--accent) }
+.pick b:last-child { color:var(--highlight) }
+.edit { margin-top:12px }
+.inputs h3 { margin:0 0 5px; font:600 14px/1.4 monospace; overflow-wrap:anywhere; white-space:pre-wrap }
+.edit p { font-size:13px; margin-bottom:4px }
+#review-end { margin-top:14px; scroll-margin-bottom:130px }
+.review:has(.review-bar) { padding-bottom:calc(135px + env(safe-area-inset-bottom)) }
+.review-bar { position:fixed; z-index:1; bottom:0; left:50%; transform:translateX(-50%); width:min(100%,540px); padding:7px 20px calc(9px + env(safe-area-inset-bottom)); background:var(--bg); border-top:1px solid var(--rule) }
+.review-bar .actions { margin:0; padding:0 }
+.review-bar p { font-size:13px; margin-bottom:6px }
+.hunk { background:var(--code); border-radius:8px; overflow:hidden; font-size:13px }
+.hunk code,.hunk small { padding:3px 9px }
+.hunk code:not([class]),.hunk small { color:var(--subtle) }
+.review pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px }
+.name-warning { color:var(--warning); margin-top:6px }
+code { unicode-bidi:isolate }
