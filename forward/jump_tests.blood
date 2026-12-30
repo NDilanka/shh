@@ -1,0 +1,58 @@
+namespace forward
+
+test "jump pair holds distinct loopback endpoints before the outer attachment" {
+    provide { std.sys.Host, Posix } {
+        let (relay, inner) = jump_pair("target")?
+        defer relay.close()
+        defer std.sys.Net.close_quiet(move inner)
+        let bound = std.sys.SocketAddr.localhost(std.sys.Net.local_port(inner)?)
+        let endpoint = relay.endpoint()?
+        let (kind, params) = relay.opener()
+        assert kind == "jump" && params.view_of().eq(b"target")
+        assert bound.port() != 0 && endpoint.port() != 0 && bound != endpoint
+        let _ = std.sys.Net.send_to(inner, endpoint, b"datagram")?
+        let events = [watch(relay.socket.borrow().raw_fd(), true, false)]
+        wait(mut events, 1000)?
+        assert events[0].readable()
+        let payload = std.bytes.Bytes.new()
+        let got = std.sys.Net.recv_from(relay.socket, mut payload, 16)?
+        assert got.addr == bound && got.len == 8 && payload.view_of().eq(b"datagram")
+    }
+}
+
+test "a replacement outer jump must still match the whole checked grant" {
+    provide { std.sys.Host, Posix } {
+        let destination = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move destination)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(destination)?)
+        let principal = link.Principal { device: "origin", generation: 1, rights: ["jump"] }
+        let (client, host) = link.pair()?
+        defer client.close()
+        defer host.close()
+        client.open("jump", std.bytes.of_str("target"))?
+        let request = host.request(principal)?
+        let relay = JumpHost.bind_current(request, "target", addr, 11)?
+        defer relay.close()
+        assert jump_matches(relay, request, "target", addr, 11)
+        assert !jump_matches(relay, request, "target", addr, 12)
+        assert !jump_matches(relay, request, "target", std.sys.SocketAddr.localhost(0), 11)
+        assert !jump_matches(relay, request, "another", addr, 11)
+        let current = request.clone()
+        current.principal.rights = ["exec"]
+        assert !jump_matches(relay, current, "target", addr, 11)
+        current.principal.rights = ["jump"]
+        current.principal.generation = 2
+        assert !jump_matches(relay, current, "target", addr, 11)
+        current.principal.generation = 1
+        current.principal.device = "another"
+        assert !jump_matches(relay, current, "target", addr, 11)
+        let (stop, watch_stop) = link.pair()?
+        defer stop.close()
+        defer watch_stop.close()
+        stop.send(b"cancel")?
+        let cancelled: Option<()> = try relay.serve_current(mut host, request, "target", addr, 11,
+            watch_stop.borrow().raw_fd())
+        assert cancelled.is_none()
+        assert client.reply()? is .Refuse { code: 403, .. }
+    }
+}

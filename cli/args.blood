@@ -15,6 +15,7 @@ priv enum Action {
 
 priv struct Command {
     priv host: str
+    priv jump: str = ""
     priv action: Action
 }
 
@@ -57,18 +58,32 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
     let at: u64 = 0
     let fd: i32 = -1
     let id: str = ""
-    while at < args.len() && (args[at] == "--result-fd" || args[at] == "--request") {
+    let jump: str = ""
+    while at < args.len() && (args[at] == "--result-fd" || args[at] == "--request" || args[at] == "-J") {
         if at + 1 >= args.len() { return .None }
         let value = args[at + 1]
         if args[at] == "--result-fd" {
             let n = std.num.parse_u64(value) ?? return .None
             if fd >= 0 || n < 3 || n > 2147483647 { return .None }
             fd = n.to_i32()
-        } else {
+        } else if args[at] == "--request" {
             if !id.is_empty() || !hex_id(value, 32) { return .None }
             id = value.clone()
+        } else {
+            if !jump.is_empty() || !alias(value) { return .None }
+            jump = value.clone()
         }
         at += 2
+    }
+    if !jump.is_empty() && id.is_empty() && fd < 0 && at + 1 < args.len() && alias(args[at + 1]) &&
+        args[at + 1] != jump {
+        let host = args[at + 1].clone()
+        if args[at] == "pair" && args.len() == at + 2 {
+            return .Some(Command { host: move host, jump: move jump, action: .Pair })
+        }
+        if args[at] == "status" && args.len() == at + 3 && hex_id(args[at + 2], 32) {
+            return .Some(Command { host: move host, jump: move jump, action: .Status(args[at + 2].clone()) })
+        }
     }
     if at == 0 && args.len() == 4 && args[0] == "cp" && args[1] == "--check" {
         let plan = files.parse(args[2], args[3]) ?? return .None
@@ -98,9 +113,11 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
     if at == 0 && args.len() == 4 && args[0] == "-N" && args[1] == "-L" && alias(args[3]) {
         return .Some(Command { host: args[3].clone(), action: .Forward(args[2].clone()) })
     }
-    if at >= args.len() || !alias(args[at]) { return .None }
+    if at >= args.len() || !alias(args[at]) || args[at] == jump { return .None }
     let host = args[at].clone()
-    if at == 0 && args.len() == 1 { return .Some(Command { host: move host, action: .Terminal }) }
+    if args.len() == at + 1 && fd < 0 && id.is_empty() {
+        return .Some(Command { host: move host, jump: move jump, action: .Terminal })
+    }
     at += 1
     if at >= args.len() { return .None }
     let shell = args[at] != "--"
@@ -110,6 +127,7 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
     }
     .Some(Command {
         host: move host,
+        jump: move jump,
         action: .Exec { argv: args.slice(at, args.len()), shell: shell, id: move id, fd: fd },
     })
 }

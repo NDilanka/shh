@@ -15,14 +15,22 @@ pub linear struct JumpHost {
     priv target: std.sys.SocketAddr
     priv device: str
     priv generation: u64
+    priv revision: u64
+}
+
+/// The caller supplies the current grant and registers the socket under the
+/// same admission fence. A later snapshot cannot authorize an old relay.
+pub fn JumpHost.bind_current(req: link.Request, name: str, target: std.sys.SocketAddr, revision: u64) -> JumpHost
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if !permitted(req, name) || revision == 0 || target.port() == 0 { fail .Refused }
+    let socket = std.sys.dial_udp(target)?
+    JumpHost { socket: move socket, name: name.clone(), target, device: req.principal.device.clone(),
+        generation: req.principal.generation, revision }
 }
 
 pub fn JumpHost.bind(req: link.Request, name: str, target: std.sys.SocketAddr) -> JumpHost
     needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    if !permitted(req, name) { fail .Refused }
-    let socket = std.sys.dial_udp(target)?
-    JumpHost { socket: move socket, name: name.clone(), target, device: req.principal.device.clone(),
-        generation: req.principal.generation }
+    JumpHost.bind_current(req, name, target, 1)?
 }
 
 pub fn JumpHost.close(move relay: JumpHost) needs { std.sys.Net } {
@@ -30,15 +38,37 @@ pub fn JumpHost.close(move relay: JumpHost) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move socket)
 }
 
-pub fn JumpHost.serve(relay: JumpHost, mut stream: link.Stream, req: link.Request, name: str,
-    target: std.sys.SocketAddr, cancel: i32) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
-    if !permitted(req, name) || name != relay.name || target != relay.target
-        || req.principal.device != relay.device || req.principal.generation != relay.generation {
+priv fn jump_matches(relay: JumpHost, req: link.Request, name: str, target: std.sys.SocketAddr,
+    revision: u64) -> bool {
+    permitted(req, name) && name == relay.name && target == relay.target && revision == relay.revision &&
+        req.principal.device == relay.device && req.principal.generation == relay.generation
+}
+
+priv fn serve_jump_relay(relay: JumpHost, mut stream: link.Stream, req: link.Request, name: str,
+    target: std.sys.SocketAddr, revision: u64, cancel: i32, graceful_stop: bool)
+    needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    let active = true
+    if cancel >= 0 {
+        let events = [watch(cancel, true, false)]
+        wait(mut events, 0)?
+        active = !events[0].readable()
+    }
+    if !active || !jump_matches(relay, req, name, target, revision) {
         stream.refuse(403, "jump not permitted")?
         fail .Refused
     }
     stream.accept()?
-    datagrams(mut stream, relay.socket, relay.target, cancel)?
+    datagrams(mut stream, relay.socket, relay.target, cancel, graceful_stop)?
+}
+
+pub fn JumpHost.serve_current(relay: JumpHost, mut stream: link.Stream, req: link.Request, name: str,
+    target: std.sys.SocketAddr, revision: u64, cancel: i32) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    serve_jump_relay(relay, mut stream, req, name, target, revision, cancel, false)?
+}
+
+pub fn JumpHost.serve(relay: JumpHost, mut stream: link.Stream, req: link.Request, name: str,
+    target: std.sys.SocketAddr, cancel: i32) needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    serve_jump_relay(relay, mut stream, req, name, target, 1, cancel, true)?
 }
 
 /// The middle host selects a single UDP endpoint from its per-device policy.
@@ -73,6 +103,19 @@ pub fn Jump.start(name: str, source: u16) -> Jump needs { std.sys.Net } fails { 
     Jump { socket: move socket, target, name: name.clone() }
 }
 
+/// Reserve the inner source port before the outer jump stream starts.
+pub fn jump_pair(name: str) -> (Jump, std.os.Fd) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if !simple_name(name) || name.starts_with(".") { fail .InvalidCommand }
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move socket)
+    let relay = Jump.start(name, std.sys.Net.local_port(socket)?)?
+    (move relay, move socket)
+}
+
+pub fn Jump.endpoint(j: Jump) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.SocketAddr.localhost(std.sys.Net.local_port(j.socket)?)
+}
+
 pub fn Jump.close(move j: Jump) needs { std.sys.Net } {
     let Jump { socket, .. } = move j
     std.sys.Net.close_quiet(move socket)
@@ -83,7 +126,7 @@ pub fn Jump.opener(j: Jump) -> (str, Vec<u8>) { ("jump", std.bytes.of_str(j.name
 priv fn attach_jump(j: Jump, mut stream: link.Stream, cancel: i32, ready: u16 -> ())
     needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
     ready(std.sys.Net.local_port(j.socket)?)
-    datagrams(mut stream, j.socket, j.target, cancel)?
+    datagrams(mut stream, j.socket, j.target, cancel, true)?
 }
 
 /// Only re-open the outer stream. The original C connection must remain
@@ -112,7 +155,7 @@ pub fn jump(mut stream: link.Stream, name: str, source: u16, cancel: i32, ready:
     attach_jump(j, mut stream, cancel, ready)?
 }
 
-priv fn datagrams(mut stream: link.Stream, udp: std.os.Fd, target: std.sys.SocketAddr, cancel: i32)
+priv fn datagrams(mut stream: link.Stream, udp: std.os.Fd, target: std.sys.SocketAddr, cancel: i32, graceful_stop: bool)
     needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
     stream.set_nonblocking(true)?
     std.sys.Net.set_nonblocking(udp, true)?
@@ -127,7 +170,9 @@ priv fn datagrams(mut stream: link.Stream, udp: std.os.Fd, target: std.sys.Socke
         ]
         wait(mut events, -1)?
         if events[2].readable() {
-            end_stream(mut stream, mut incoming)?
+            if graceful_stop { end_stream(mut stream, mut incoming)? }
+            // Policy teardown must not wait for the other end to drain or send FIN.
+            else { stream.finish() ?? () }
             return
         }
         if events[0].writable() { outgoing.send(mut stream)? }

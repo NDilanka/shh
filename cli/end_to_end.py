@@ -78,8 +78,8 @@ def bindings(programs):
 
 
 class Endpoint:
-    def __init__(self, base, pid, name):
-        self.home = base / name
+    def __init__(self, base, pid, name, *, instance=None, bind=None):
+        self.home = base / (instance or name)
         self.home.mkdir(mode=0o700)
         self.pid = pid
         uid, gid = str(os.getuid()), str(os.getgid())
@@ -94,9 +94,9 @@ class Endpoint:
         self.sandbox = [
             "setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs",
             "bwrap", "--unshare-pid", "--unshare-user", "--uid", uid, "--gid", gid,
-            "--unshare-ipc", "--unshare-uts", "--hostname", name, "--die-with-parent",
+            "--unshare-ipc", "--unshare-uts", "--hostname", instance or name, "--die-with-parent",
             "--clearenv", "--setenv", "PATH", "/bin", "--setenv", "HOME", "/home/test",
-            "--setenv", "SHH_BIND", HOST if name == "shhd" else CLIENT,
+            "--setenv", "SHH_BIND", bind or (HOST if name == "shhd" else CLIENT),
             "--setenv", "USER", "test", "--setenv", "SHELL", "/bin/sh",
             "--setenv", "TERM", "xterm-256color", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--ro-bind", passwd, "/etc/passwd",

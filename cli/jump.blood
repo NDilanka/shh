@@ -1,0 +1,54 @@
+namespace remote
+
+priv fn relay_outer_jump(relay: forward.Jump, middle: handshake.Login, local: std.sys.SocketAddr,
+    cancel: i32, accepted: std.sync.Channel<LinkReady>) -> link.Continuation
+    needs { forward.Posix, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix,
+        std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let inbox = std.sync.Channel.new<link.Stream>(1)
+    defer inbox.close_drain { move extra => extra.close() }
+    let ready = std.sync.Channel.new<LinkReady>(1)
+    defer ready.release()
+    let bridge: Option<link.Stream> = try {
+        let (stream, io) = link.pair()?
+        errdefer stream.close()
+        io.set_nonblocking(true) catch { e => { io.close(); fail e } }
+        match move inbox.try_send(move io) {
+            .Ok(_) => move stream,
+            .Err(.Full(extra)) | .Err(.Closed(extra)) => {
+                extra.close()
+                fail std.sys.io(.Invalid, "jump bridge busy")
+            },
+        }
+    }
+    let .Some(stream) = move bridge else {
+        let _ = accepted.try_send(.Failed)
+        return .Unknown
+    }
+    scope {
+        let wire = fork {
+            let result: Option<Option<u64>> = try connect(inbox, middle, local, ready)
+            result
+        }
+        let (kind, params) = relay.opener()
+        let sign_in = ready.recv() ?? LinkReady.Failed
+        let opened = if sign_in is .Busy { LinkReady.Busy }
+            else if sign_in is .Ready && (try stream.open(kind, params)).is_ok() {
+                match (try stream.reply()) {
+                    .Ok(.Accept) => LinkReady.Ready,
+                    .Ok(.Refuse { code: 503, .. }) => {
+                        let tail = std.bytes.Bytes.new()
+                        if (try stream.finish()).is_ok() && (try stream.read(mut tail, 1)) is .Ok(0) {
+                            LinkReady.Busy
+                        } else { LinkReady.Failed }
+                    },
+                    _ => LinkReady.Failed,
+                }
+            } else { LinkReady.Failed }
+        let _ = accepted.send(opened)
+        let result = if opened is .Ready { forward.run_jump(relay, mut stream, cancel) { _port => () } }
+            else { link.Continuation.Unknown }
+        stream.close()
+        let _ = wire.join_ok()
+        result
+    }
+}
