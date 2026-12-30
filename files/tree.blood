@@ -84,7 +84,7 @@ priv fn receive_entry(mut s: link.Stream, tag: u8, parent: std.os.DirFd, name: [
     Grant.check()?
     leaf(name)?
     if tag == REGULAR {
-        receive_file(mut s, parent, name, e)?
+        receive_file(mut s, parent, name, e, depth == 0)?
         return
     }
     if tag == LINK {
