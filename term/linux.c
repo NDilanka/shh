@@ -63,6 +63,23 @@ static int same_user(int fd) {
     return -1;
 }
 
+int32_t shh_term_peer_pid(int32_t fd) {
+    struct ucred who;
+    socklen_t len = sizeof who;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len) ||
+        len != sizeof who || who.uid != geteuid()) return -1;
+    return who.pid;
+}
+
+int32_t shh_term_pin_process(int32_t pid) {
+    return pid > 0 ? pidfd_open(pid, 0) : -1;
+}
+
+int32_t shh_term_peer_live(int32_t fd, int32_t pin) {
+    struct pollfd fds[] = {{.fd = fd, .events = POLLIN | POLLRDHUP}, {.fd = pin, .events = POLLIN}};
+    return poll(fds, 2, 0);
+}
+
 int32_t shh_term_session(uint32_t pid) {
     pid_t sid = getsid((pid_t)pid);
     return sid < 0 && errno == ESRCH ? 0 : sid;
