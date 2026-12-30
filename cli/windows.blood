@@ -3,7 +3,8 @@ namespace remote.windows
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
         forward.Posix, handshake.OpenSSL, quic.Native, std.tasks.PoolTasks, remote.WindowsResult,
-        winstore.Native, winstore.WindowsStore, winstream.WinSock, winstream.Local, term.Sys, term.Tty, files.Native } {
+        winstore.Native, winstore.WindowsStore, winstream.WinSock, winstream.Local, term.Sys, term.Tty,
+        files.Native, winfiles.Native, std.sys.FsSys } {
         remote.client(std.os.args())
     }
 }

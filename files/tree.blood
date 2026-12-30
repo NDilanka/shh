@@ -73,6 +73,10 @@ priv fn send_tree(mut s: link.Stream, dir: std.os.DirFd, name: [u8], source: [u8
     let limits = Limits {}
     charge(mut limits, entry.size, 0)?
     send_entry(mut s, dir, entry, st, mut limits, 0, source)?
+    confirm_sent(mut s)?
+}
+
+priv fn confirm_sent(mut s: link.Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
     s.finish()?
     expect(mut s, DONE)?
     expect_end(mut s)?
@@ -166,6 +170,10 @@ priv fn receive_tree(mut s: link.Stream, parent: std.os.DirFd, name: [u8], write
         receive_root(mut s, tag, parent, name, e, mut limits, writers, upload)?
     }
     expect_end(mut s)?
+    confirm_received(mut s)?
+}
+
+priv fn confirm_received(mut s: link.Stream) needs { std.sys.Net } fails { std.sys.IoError } {
     s.send([DONE])?
     s.finish()?
 }

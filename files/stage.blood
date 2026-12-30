@@ -93,12 +93,18 @@ priv fn finish(dir: std.os.DirFd, name: [u8], part: [u8], file: std.os.Fd, entry
 priv fn store(file: std.os.Fd, at: u64, data: [u8], expected: [u8])
     needs { std.os.Libc, Native } fails { Error, std.os.Errno }
 {
-    if !std.bytes.eq(digest(data)?, expected) { fail .Mismatch }
+    provide { OpenSslBlocks } { store_block(file, at, data, expected)? }
+}
+
+priv fn store_block(file: std.os.Fd, at: u64, data: [u8], expected: [u8])
+    needs { std.os.Libc, BlockHash } fails { Error, std.os.Errno }
+{
+    if !std.bytes.eq(BlockHash.sum(data)?, expected) { fail .Mismatch }
     let wrote: u64 = 0
     while wrote < data.len() {
         let count = file.pwrite(data[wrote..data.len()], at + wrote)?
         if count == 0 { fail .Mismatch }
         wrote += count
     }
-    if !std.bytes.eq(digest(read_block(file, at, data.len())?)?, expected) { fail .Mismatch }
+    if !block_matches(file, at, data.len(), expected)? { fail .Mismatch }
 }

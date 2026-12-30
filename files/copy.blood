@@ -12,6 +12,7 @@ pub fn message(error: Error) -> str {
         .Mismatch => "file verification failed",
         .Unsafe => "unsafe file name, link or file type",
         .LocalInUse => "Another copy to this file is still running on this machine. This attempt changed nothing.",
+        .LocalPartial { path } => "This unfinished file cannot be safely resumed: '${path}'. Nothing was replaced.",
         .Busy => "another copy is using the destination",
         .InUse => "Another copy to this file is still open. This attempt changed nothing.",
         .NotAdmitted => "Busy. Nothing started.",
@@ -34,12 +35,16 @@ priv fn colon(path: [u8]) -> u64 {
     if at < path.len() && path[at] == ':' { at } else { path.len() }
 }
 
-priv fn plan(direction: u8, local: [u8], remote: [u8], at: u64) -> Plan fails { Error } {
+priv fn plan(direction: u8, local: [u8], remote: [u8], at: u64, windows: bool) -> Plan fails { Error } {
     if at == 0 || at > 255 || at == remote.len() { fail .Invalid }
     let alias = std.text.from_utf8_slice(remote[0..at]) catch { std.Malformed => fail Error.Invalid }
     let path = if at + 1 == remote.len() { bytes(b".") } else { bytes(remote[at + 1..]) }
     validate_path(path, false)?
-    validate_path(local, true)?
+    if windows {
+        if local.len() == 0 || local.len() > 4096 { fail .Invalid }
+    } else {
+        validate_path(local, true)?
+    }
     Plan { alias, direction, local: bytes(local), remote: path }
 }
 
@@ -48,8 +53,8 @@ pub fn parse(source: [u8], target: [u8]) -> Plan fails { Error } {
     let from = colon(source)
     let to = colon(target)
     if from < source.len() && to < target.len() { fail .Invalid }
-    if from < source.len() { return plan(DOWNLOAD, target, source, from)? }
-    plan(UPLOAD, source, target, to)?
+    if from < source.len() { return plan(DOWNLOAD, target, source, from, false)? }
+    plan(UPLOAD, source, target, to, false)?
 }
 
 priv layer Local(): Grant {
@@ -68,7 +73,7 @@ priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: 
     if sending {
         send_tree(mut s, parent, name, source) catch {
             Error.Changed => {
-                s.send([CHANGED]) ?? ()
+                signal_copy_changed(mut s)
                 fail Error.Changed
             },
             _ => ?
@@ -76,12 +81,17 @@ priv fn transfer(mut s: link.Stream, sending: bool, parent: std.os.DirFd, name: 
     } else {
         receive_tree(mut s, parent, name, writers, upload) catch {
             Error.Changed => {
-                s.send([CHANGED]) ?? ()
+                signal_copy_changed(mut s)
                 fail Error.Changed
             },
             _ => ?
         }
     }
+}
+
+/// Notify a live peer of a source or destination change, if the stream is still writable.
+pub fn signal_copy_changed(mut s: link.Stream) needs { std.sys.Net } {
+    s.send([CHANGED]) ?? ()
 }
 
 pub fn params(p: Plan) -> Vec<u8> {

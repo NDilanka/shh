@@ -31,6 +31,8 @@ Workspace {
         "win/store/probe",
         "win/stream",
         "win/terminal",
+        "win/files/platform",
+        "win/files/client",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] },

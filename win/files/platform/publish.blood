@@ -1,0 +1,114 @@
+namespace winfiles
+
+@derive(Copy, Eq)
+pub enum Publication { Installed, Unknown }
+
+priv const FILETIME_UNIX_EPOCH: u64 = 116444736000000000
+
+priv fn valid_time(t: std.os.Timespec) -> bool {
+    t.sec >= 0 && t.sec <= 253402300799 && t.nsec >= 0 && t.nsec < 1000000000
+}
+
+pub fn validate_metadata(metadata: LocalMetadata) fails { Error } {
+    if metadata.size > FILE_LIMIT { fail .Unsupported }
+    if metadata.mode != 0o600 || !valid_time(metadata.times.access) || !valid_time(metadata.times.modified) {
+        fail .Metadata
+    }
+}
+
+priv fn file_time(t: std.os.Timespec) -> [u32; 2] {
+    let ticks = FILETIME_UNIX_EPOCH + t.sec.to_u64() * 10000000 + t.nsec.to_u64() / 100
+    [(ticks & 0xffffffff).to_u32(), (ticks >> 32).to_u32()]
+}
+
+priv fn set_times(file: std.os.Fd, times: std.os.FileTimes) needs { Native } fails { Error } {
+    let ok = std.os.with_win32_handle(file.borrow()) { h =>
+        let access = file_time(times.access)
+        let modified = file_time(times.modified)
+        Native.set_time(h, 0, access, modified)
+    } ?? 0
+    if ok == 0 { fail .Denied }
+}
+
+priv fn unchanged(expected: Option<Stamp>, actual: Option<Stamp>) -> bool {
+    match (expected, actual) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a.id == b.id && same_stat(a.info, b.info),
+        _ => false,
+    }
+}
+
+priv fn recheck(path: LocalPath, stage: LocalStage) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    if path.identity != stage.parent || file_id(parent_handle(path))? != stage.parent { fail .Changed }
+    if !path.leaf.is_empty() && path.leaf != stage.leaf { fail .Changed }
+    let dir = checked_dir(parent_handle(path), path.parent)?
+    defer dir.close_quiet()
+    if !unchanged(stage.old, snapshot(dir, path.parent, stage.leaf, stat_child(dir, stage.leaf)?)?) { fail .Changed }
+    let partials = child_path(path.parent, PRIVATE)
+    directory_check(stage.folder, partials)?
+    if Native.owner(stage.folder) == 0 { fail .Unsafe }
+    let partial = checked_dir(stage.folder, partials)?
+    defer partial.close_quiet()
+    inspect(stage.file, child_path(partials, stage.leaf), true)?
+    let held = stamp(stage.file)?
+    if held.id != stage.id || std.sys.stat_nlink(held.info) != 1
+        || !same_stat(held.info, partial.fstatat_bytes(stage.leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+}
+
+priv fn in_use(stage: LocalStage) -> Error {
+    if stage.resume.is_some() { .InUse } else { .InUseNoResume }
+}
+
+priv fn denied_rename(rc: u32, stage: LocalStage) -> Option<Error> {
+    match rc {
+        0xc0000043 | 0xc0000243 => .Some(in_use(stage)),
+        0xc0000035 => .Some(.Changed),
+        0xc0000022 | 0xc0000121 => .Some(.Denied),
+        _ => .None,
+    }
+}
+
+/// Call only after the payload and source COMMIT have been verified.
+/// All handles and the writer lock remain owned by the caller.
+pub fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata)
+    -> Publication needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    validate_metadata(metadata)?
+    if metadata.size != stage.size { fail .Changed }
+    recheck(path, stage)?
+    if std.sys.stat_size(stage.file.fstat()?).to_u64() != stage.size { fail .Changed }
+    if stage.resume is .Some(proof) {
+        if !ea(stage.file, TOKEN, proof.token, false)? || !ea(stage.file, BINDING, proof.binding, false)? { fail .Changed }
+    }
+    // Acquire the source DELETE access before removing resume evidence.
+    let handle = std.os.with_win32_handle(stage.file.borrow()) { h =>
+        let next = Native.reopen(h, 0x110080, SHARE_ALL, OPEN_REPARSE)
+        if next == INVALID {
+            if Native.error() == 32 { fail in_use(stage) }
+            fail Error.Denied
+        }
+        next
+    } ?? fail Error.Unsafe
+    defer { let _ = Native.close(handle) }
+    if file_id(handle)? != stage.id { fail .Changed }
+    set_times(stage.file, metadata.times)?
+    if stage.resume.is_some() {
+        let _ = ea(stage.file, TOKEN, [], true)?
+        let _ = ea(stage.file, BINDING, [], true)?
+    }
+    std.os.sync(stage.file)?
+
+    let name = std.utf16.utf8_to_utf16(stage.leaf)
+    let frame = Rename { flags: if stage.old.is_some() { 3 } else { 0 },
+        parent: parent_handle(path), length: name.len().to_u32() * 2 }
+    for i in 0..name.len() { frame.leaf[i] = name[i] }
+    let reply = [0u64; 2]
+    let len = 20 + frame.length
+    let rc = Native.rename(handle, mut reply, mut frame, len, 65)
+    if rc == 0 { return .Installed }
+    if denied_rename(rc, stage) is .Some(cause) {
+        // Only a definite rejection permits restoring the marker.
+        if stage.resume is .Some(proof) { mark(stage.file, proof.token, proof.binding)? }
+        fail cause
+    }
+    .Unknown
+}

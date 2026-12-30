@@ -1,0 +1,121 @@
+namespace winfiles
+
+priv const READ: i32 = std.os.O_RDONLY
+
+@derive(Copy)
+pub struct LocalMetadata {
+    pub size: u64
+    pub mode: u32
+    pub times: std.os.FileTimes
+}
+
+priv struct Stamp {
+    priv info: std.sys.CStat
+    priv id: [u64; 3]
+}
+
+priv fn stat_child(dir: std.os.DirFd, leaf: str) -> Option<std.sys.CStat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    .Some(st)
+}
+
+priv fn same_stat(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.win_stat_number(a) == std.sys.win_stat_number(b)
+        && std.sys.stat_size(a) == std.sys.stat_size(b)
+        && std.sys.stat_mtime(a).sec == std.sys.stat_mtime(b).sec
+        && std.sys.stat_mtime(a).nsec == std.sys.stat_mtime(b).nsec
+        && std.sys.stat_ctime(a).sec == std.sys.stat_ctime(b).sec
+        && std.sys.stat_ctime(a).nsec == std.sys.stat_ctime(b).nsec
+}
+
+priv fn stamp(file: std.os.Fd) -> Stamp needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let id = std.os.with_win32_handle(file.borrow()) { h => file_id(h)? } ?? fail Error.Unsafe
+    Stamp { info: file.fstat()?, id }
+}
+
+priv fn snapshot(dir: std.os.DirFd, parent: str, leaf: str, stat: Option<std.sys.CStat>) -> Option<Stamp>
+    needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let .Some(st) = stat else { return .None }
+    let kind = std.sys.stat_mode(st) & 0xf000
+    if kind == 0xa000 { fail .Unsafe }
+    if kind != 0x8000 { fail .Unsupported }
+    if std.sys.stat_nlink(st) != 1 { fail .Unsafe }
+    let file = dir.open_at_bytes(leaf, READ | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move file)
+    inspect(file, child_path(parent, leaf), false)?
+    let seen = stamp(file)?
+    if !same_stat(st, seen.info) || std.sys.stat_nlink(seen.info) != 1 { fail .Changed }
+    .Some(move seen)
+}
+
+priv fn encode_stamp(mut data: std.bytes.Bytes, s: Stamp) {
+    for word in s.id { data.push_u64_le(word) }
+    data.push_u64_le(std.sys.stat_size(s.info).to_u64())
+    for time in [std.sys.stat_mtime(s.info), std.sys.stat_ctime(s.info)] {
+        data.push_u64_le(time.sec.to_u64())
+        data.push_u64_le(time.nsec.to_u64())
+    }
+}
+
+pub linear struct LocalSource {
+    pub file: std.os.Fd
+    pub leaf: str
+    pub metadata: LocalMetadata
+    pub version: [u8; 32]
+    priv exclude: u64
+    priv before: Stamp
+    priv parent: [u64; 3]
+}
+
+pub fn open_source(path: LocalPath) -> LocalSource needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    if path.leaf.is_empty() { fail .Unsupported }
+    let dir = checked_dir(parent_handle(path), path.parent)?
+    defer dir.close_quiet()
+    let file = dir.open_at_bytes(path.leaf, READ | std.os.o_nofollow(), 0)?
+    errdefer std.os.close_quiet(move file)
+    inspect(file, child_path(path.parent, path.leaf), false)?
+    let excluded = std.os.with_win32_handle(file.borrow()) { h =>
+        Native.reopen(h, GENERIC_READ, 1, OPEN_REPARSE)
+    } ?? INVALID
+    if excluded == INVALID { fail .Denied }
+    errdefer { let _ = Native.close(excluded) }
+    let observed = stamp(file)?
+    let st = observed.info
+    if std.sys.stat_size(st) < 0 || std.sys.stat_size(st).to_u64() > FILE_LIMIT { fail .Unsupported }
+    if std.sys.stat_mode(st) & 0o200 == 0 { fail .Metadata }
+    let .Some(named) = snapshot(dir, path.parent, path.leaf, stat_child(dir, path.leaf)?)? else { fail .Changed }
+    if named.id != observed.id || !same_stat(named.info, observed.info) { fail .Changed }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"shh-windows-source-v1")
+    encode_stamp(mut data, observed)
+    let version = sha256(data)?
+    // Export the agreed private mode, not a translation of the source DACL.
+    let metadata = LocalMetadata { size: std.sys.stat_size(st).to_u64(), mode: 0o600,
+        times: std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) } }
+    validate_metadata(metadata)?
+    LocalSource { file: move file, leaf: path.leaf.clone(), metadata, version,
+        exclude: excluded, before: move observed, parent: path.identity }
+}
+
+pub fn verify_source(path: LocalPath, source: LocalSource) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    if path.identity != source.parent || source.leaf != path.leaf { fail .Changed }
+    let dir = checked_dir(parent_handle(path), path.parent)?
+    defer dir.close_quiet()
+    let named = snapshot(dir, path.parent, path.leaf, stat_child(dir, path.leaf)?) catch { _ => fail Error.Changed }
+    let .Some(current) = named else { fail .Changed }
+    let after = stamp(source.file)?
+    if current.id != source.before.id || after.id != source.before.id
+        || !same_stat(current.info, source.before.info) || !same_stat(after.info, source.before.info) { fail .Changed }
+}
+
+pub fn close_source(move source: LocalSource) needs { Native, std.os.Libc } {
+    let LocalSource { file, exclude, .. } = move source
+    std.os.close_quiet(move file)
+    let _ = Native.close(exclude)
+}

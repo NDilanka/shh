@@ -1,0 +1,164 @@
+namespace winfileclient
+
+// Regular-file offer from a disposable peer, followed immediately by FIN.
+priv fn truncated_offer(mut peer: link.Stream, mode: u32, modified: u64, version: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    head.push_bytes([1, 4, 0, 3, 0, 0, 0, 0, 0, 0, 0])
+    head.push_u32_le(mode)
+    head.resize(27, 0)
+    head.push_u64_le(modified)
+    head.push_u32_le(0)
+    head.push_bytes(b"item")
+    head.push_bytes(version)
+    peer.send(head)?
+    peer.finish()?
+}
+
+priv fn refuses_alias(path: str, cwd: str) -> bool
+    needs { winfiles.Native, std.os.Libc } fails { winfiles.Error, std.os.Errno } {
+    let found = winfiles.resolve(path, .Send, cwd) catch {
+        winfiles.Error.CaseAlias => return true,
+        _ => ?,
+    }
+    winfiles.close_path(move found)
+    false
+}
+
+priv fn require_parent_released(parent: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moved = "$parent-released"
+    std.sys.Fs.rename(parent, moved)?
+    std.sys.Fs.rename(moved, parent)?
+}
+
+priv fn refuses_held_upload(source: str, plan: files.Plan, cwd: str) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.FsSys, winfiles.Native }
+    fails { files.Error, std.sys.IoError, std.os.Errno } {
+    let occupied = std.os.open_bytes(source, std.os.O_RDWR, 0)?
+    defer std.os.close_quiet(move occupied)
+    let (blocked, unusable) = link.pair()?
+    defer blocked.close()
+    unusable.reset()
+    try {
+        let _ = transfer(plan, b"host-A", cwd, mut blocked)?
+        false
+    } catch { files.Error.Denied => true, _ => ? }
+}
+
+priv fn resize_partial(path: str, size: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.open_bytes(path, std.os.O_RDWR, 0)?
+    defer std.os.close_quiet(move file)
+    std.os.flock(file, .ExclusiveNonBlocking)?
+    std.os.ftruncate(mut file, size)?
+}
+
+@target(os: "windows")
+test "Windows copy refusal keeps the destination untouched and releases native guards" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.FsSys,
+        std.sys.Net.Live, std.sys.Unix.Live, winstream.WinSock, winstream.Local, winfiles.Native } {
+        let root = std.r#test.TempDir.with_prefix("shh-copy-guards")?
+        defer root.close_quiet()
+        let cwd = std.sys.cwd()?
+        let supplied = root.path()
+        // The temporary-directory helper resolves the path without recovering NTFS's stored case.
+        let parent = std.os.physical_path(supplied)?
+        let source = "$parent\\source.bin"
+        let target = "$parent\\target.bin"
+        let fd = std.os.open_bytes(source, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        let written = fd.pwrite(b"abc", 0) ?? 0
+        std.os.close_quiet(move fd)
+        assert written == 3
+
+        if supplied != parent {
+            assert refuses_alias("$supplied\\source.bin", cwd)?
+            assert refuses_alias("source.bin", supplied)?
+        }
+        assert refuses_alias("$parent\\source.BIN", cwd)?
+        require_parent_released(parent)?
+
+        let send = files.parse_windows(source, b"lab:dir/item")?
+        assert refuses_held_upload(source, send, cwd)?
+        require_parent_released(parent)?
+
+        let (upload, ended) = link.pair()?
+        defer upload.close()
+        ended.reset()
+        assert transfer(send, b"host-A", cwd, mut upload)? is .Unknown
+        let writer = std.os.open_bytes(source, std.os.O_RDWR, 0)?
+        std.os.close_quiet(move writer)
+        require_parent_released(parent)?
+
+        let version = b"01234567890123456789012345678901"
+        let replace = files.parse_windows(b"lab:dir/item", source)?
+        let receive = files.parse_windows(b"lab:dir/item", target)?
+        let partials = "$parent\\.shh-partials"
+        for (mode, modified) in [(0o644u32, 0u64), (0o600u32, 253402300800u64)] {
+            let (refused, invalid) = link.pair()?
+            defer refused.close()
+            defer invalid.close()
+            truncated_offer(mut invalid, mode, modified, version)?
+            let denied = try {
+                let _ = transfer(replace, b"host-A", cwd, mut refused)?
+                false
+            } catch { files.Error.Denied => true, _ => ? }
+            assert denied
+            let previous = std.os.open_bytes(source, std.os.O_RDWR, 0)?
+            let bytes = [0u8; 3]
+            let count = previous.pread(mut bytes, 0) ?? 0
+            std.os.close_quiet(move previous)
+            assert count == 3 && std.bytes.eq(bytes, b"abc")
+            let absent = try {
+                let dir = std.os.open_bytes(partials, std.os.O_RDONLY, 0)?
+                std.os.close_quiet(move dir)
+                false
+            } catch { std.os.Errno { code } => code == std.os.ENOENT }
+            assert absent
+            require_parent_released(parent)?
+        }
+
+        let (read, short) = link.pair()?
+        defer read.close()
+        defer short.close()
+        truncated_offer(mut short, 0o600, 0, version)?
+        assert transfer(receive, b"host-A", cwd, mut read)? is .Unknown
+        require_parent_released(parent)?
+
+        let (mismatch, different) = link.pair()?
+        defer mismatch.close()
+        defer different.close()
+        truncated_offer(mut different, 0o600, 0, [7u8; 32])?
+        let other_provenance = try {
+            let _ = transfer(receive, b"host-A", cwd, mut mismatch)?
+            false
+        } catch {
+            files.Error.LocalPartial { path } => path == "$partials\\target.bin",
+            _ => ?,
+        }
+        assert other_provenance
+        require_parent_released(parent)?
+
+        let part_file = "$partials\\target.bin"
+        resize_partial(part_file, 4)?
+        let (oversized, unchanged) = link.pair()?
+        defer oversized.close()
+        defer unchanged.close()
+        truncated_offer(mut unchanged, 0o600, 0, version)?
+        let refused_length = try {
+            let _ = transfer(receive, b"host-A", cwd, mut oversized)?
+            false
+        } catch { files.Error.Changed => true, _ => ? }
+        assert refused_length
+        require_parent_released(parent)?
+        resize_partial(part_file, 0)?
+
+        let path = winfiles.resolve(target, .Receive, cwd)?
+        defer winfiles.close_path(move path)
+        let binding = std.enc.hex_decode_vec("a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391")?
+        let stage = winfiles.acquire(path, b"item", 3, version, binding)?
+        assert stage.prefix == 0
+        winfiles.close_stage(move stage)
+        std.sys.Fs.rename(partials, "$parent\\moved-partials")?
+        let fresh = std.os.open_bytes(target, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        std.os.close_quiet(move fresh)
+    }
+}

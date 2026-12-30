@@ -1,0 +1,14 @@
+Package {
+    name: "winfiles"
+    ffi: Ffi {
+        symbols: ["CreateFileW", "CloseHandle", "GetLastError", "ReOpenFile", "SetFileTime", "GetDriveTypeW",
+            "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "NtSetInformationFile",
+            "NtSetEaFile", "NtQueryEaFile", "shh_copy_child", "shh_copy_owner", "shh_copy_ntfs", "BCryptHash",
+            "BCryptOpenAlgorithmProvider", "BCryptCloseAlgorithmProvider"]
+        windows: Link {
+            c_sources: ["acl.c"]
+            c_flags: ["-std=c11", "-O2"]
+            libs: ["ntdll", "advapi32", "bcrypt"]
+        }
+    }
+}

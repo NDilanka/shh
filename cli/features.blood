@@ -43,9 +43,22 @@ priv fn show_sessions(mut stream: link.Stream, detached: bool) -> link.Continuat
     .Done { status: 0 }
 }
 
-priv fn Feature.run(mut f: Feature, mut stream: link.Stream, reply: std.sync.Atomic<bool>) -> link.Continuation
+priv fn windows_copy(p: files.Plan, pin: [u8], mut stream: link.Stream) -> link.Continuation
+    needs { std.sys.Stdio, std.sys.FsSys, std.sys.Net, std.os.Libc, winfiles.Native } {
+    let cwd = std.sys.cwd() ?? return .Done { status: error("Cannot open the local working directory.") }
+    winfileclient.transfer(p, pin, cwd, mut stream) catch {
+        files.Error.Disconnected | std.os.Errno { .. } => .Unknown,
+        files.Error.Unsafe => .Done { status: error("Windows copy refused an unsupported or unsafe file, directory or partial. Nothing was replaced.") },
+        files.Error.Invalid => .Done { status: error("Windows copy refused invalid file data or an invalid local path. Local paths must match their stored spelling on NTFS.") },
+        files.Error.LocalInUse => .Done { status: error("The local file or partial is in use. Nothing was replaced.") },
+        files.Error.Denied => .Done { status: error("Windows refused the file, folder or file metadata.") },
+        e => .Done { status: error(files.message(e)) },
+    }
+}
+
+priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream, reply: std.sync.Atomic<bool>) -> link.Continuation
     needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, std.tasks.Tasks } {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys, std.tasks.Tasks } {
     let active = std.mem.replace(mut f, .Sessions(false))
     match move active {
         .Sessions(detached) => {
@@ -60,8 +73,12 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream, reply: std.sync.Ato
             move result
         },
         .File(p) => {
-            // Exclude the Linux-only file FFI from the Windows executable.
-            if std.os.target() is .Windows { return .Unknown }
+            if std.os.target() is .Windows {
+                let result = windows_copy(p, pin, mut stream)
+                let old = std.mem.replace(mut f, .File(move p))
+                old.close()
+                return move result
+            }
             let result: Option<link.Continuation> = try { files.run(mut p, mut stream) catch {
                 files.Error.Changed => {
                     .Done { status: error(files.message(.Changed)) }
@@ -116,7 +133,7 @@ priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, lo
 priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>, deadline: Option<u64>)
     -> link.Continuation needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
         std.sys.Unix, std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native }
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys }
     fails { std.sys.IoError } {
     let ready = std.sync.Channel.new<LinkReady>(1)
     defer ready.release()
@@ -147,7 +164,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
             .Unknown
         } else if (try stream.open(kind, params)).is_ok() {
             match (try stream.reply()) {
-                .Ok(.Accept) => f.run(mut stream, reply),
+                .Ok(.Accept) => f.run(login.der, mut stream, reply),
                 .Ok(.Refuse { code: 503, .. }) => {
                     let tail = std.bytes.Bytes.new()
                     if (try stream.finish()).is_ok() && (try stream.read(mut tail, 1)) is .Ok(0) {
@@ -182,7 +199,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
 priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys } {
     defer f.close()
     let (kind, params) = f.opener()
     let initial_limit = Option.Some(deadline)
@@ -207,15 +224,15 @@ priv fn session(move f: Feature, login: handshake.Login, local: std.sys.SocketAd
     }
 }
 
-priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
+priv fn feature(move cmd: Command, login: handshake.Login, local: std.sys.SocketAddr, deadline: u64) -> u8
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL, std.sys.Unix,
         std.tasks.Tasks, term.Sys, term.Tty, forward.Posix, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
-        terminal.HostSys, std.os.ExitCleanup, winconsole.Native } {
-    let f: Feature = match cmd.action {
+        terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfiles.Native, std.sys.FsSys } {
+    let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
+    let f: Feature = match move cmd.action {
         .List => .Sessions(false),
         .Terminal | .Attach(_) => {
             let _ = session(.Sessions(true), login, local, deadline)
-            let id = if cmd.action is .Attach(id) { id.clone() } else { "" }
             let mode: term.Mode = if id.is_empty() { .Create } else { .Attach }
             let client = term.Client.start(mode, id) ?? return error("cannot open a terminal. Use an interactive console.")
             .Terminal(move client)
@@ -225,6 +242,7 @@ priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr,
             if plan.alias != cmd.host { return error("ambiguous copy target. Nothing sent.") }
             .File(move plan)
         }
+        .WindowsCopy(plan) => .File(move plan),
         .Forward(value) => {
             let route = forward.route("-L", value) ?? return error("invalid route. Use PORT:127.0.0.1:PORT.")
             let ports = forward.Ports.start(route) ?? return error("cannot bind listener. Check the local port.")

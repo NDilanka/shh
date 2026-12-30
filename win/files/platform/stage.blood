@@ -1,0 +1,159 @@
+namespace winfiles
+
+priv const FILE_LIMIT: u64 = 1099511627776
+priv const TOKEN: str = "SHH.PARTIAL"
+priv const BINDING: str = "SHH.BINDING"
+
+priv fn ea(file: std.os.Fd, key: str, expected: [u8], write: bool) -> bool needs { Native } fails { Error } {
+    let h = std.os.with_win32_handle(file.borrow()) { fd => Native.reopen(fd, 0x100018, SHARE_ALL, OPEN_REPARSE) } ?? INVALID
+    if h == INVALID { fail .Denied }
+    defer { let _ = Native.close(h) }
+    let reply = [0u64; 2]
+    let key_n = key.len()
+    if write {
+        let data = [0u8; 64]
+        data[5] = key_n.to_u8()
+        data[6] = expected.len().to_u8()
+        for i in 0..key_n { data[8 + i] = key.byte(i) }
+        let offset = 9 + key_n
+        for i in 0..expected.len() { data[offset + i] = expected[i] }
+        if Native.set_ea(h, mut reply, data, (offset + expected.len()).to_u32()) != 0 { fail .Denied }
+        return true
+    }
+    let query = [0u8; 24]
+    query[4] = key_n.to_u8()
+    for i in 0..key_n { query[5 + i] = key.byte(i) }
+    let answer = [0u8; 64]
+    let status = Native.get_ea(h, mut reply, mut answer, 64, 1, query, (key_n + 6).to_u32(), 0, 1)
+    if status == 0xc0000052 || status == 0xc0000051 { return false }
+    if status != 0 { fail .Denied }
+    let offset = 9 + key_n
+    reply[1] == offset + expected.len() && answer[5] == key_n.to_u8()
+        && answer[6] == expected.len().to_u8() && answer[7] == 0
+        && answer[8..8 + key_n].eq(key) && answer[offset..offset + expected.len()].eq(expected)
+}
+
+priv fn preflight_leaf(path: LocalPath, remote_leaf: [u8]) -> (str, Option<Stamp>)
+    needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let name = destination(path, remote_leaf)?
+    let dir = checked_dir(parent_handle(path), path.parent)?
+    defer dir.close_quiet()
+    (name.clone(), snapshot(dir, path.parent, name, stat_child(dir, name)?)?)
+}
+
+/// Run before requesting payload or opening a stage.
+pub fn preflight(path: LocalPath, remote_leaf: [u8]) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let _ = preflight_leaf(path, remote_leaf)?
+}
+
+priv fn bound(path: LocalPath, name: str, stage: [u64; 3], old: Option<Stamp>, size: u64, token: [u8],
+    grant: [u8]) -> [u8; 32] needs { Native } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"shh-windows-partial-v1")
+    for word in path.identity { b.push_u64_le(word) }
+    for word in stage { b.push_u64_le(word) }
+    b.push_u16_le(name.len().to_u16())
+    b.push_str(name)
+    b.push_u64_le(size)
+    b.push_bytes(token)
+    b.push_bytes(grant)
+    if old is .Some(st) { b.push_byte(1); encode_stamp(mut b, st) } else { b.push_byte(0) }
+    sha256(b)?
+}
+
+@derive(Copy)
+priv struct ResumeEvidence {
+    priv token: [u8; 32]
+    priv binding: [u8; 32]
+}
+
+pub linear struct LocalStage {
+    pub file: std.os.Fd
+    pub prefix: u64
+    pub size: u64
+    priv folder: u64
+    priv parent: [u64; 3]
+    priv leaf: str
+    priv id: [u64; 3]
+    priv old: Option<Stamp>
+    priv resume: Option<ResumeEvidence>
+}
+
+priv fn open_private(parent: u64, leaf: str, dir: bool, create_only_at: Option<str>) -> (bool, u64)
+    needs { Native } fails { Error } {
+    let (rc, h) = named(parent, leaf, dir, true)
+    if rc == 0 { return (true, h) }
+    if create_only_at is .Some(path) {
+        if rc == 0xc0000035 || rc == 0xc00000ba || rc == 0xc0000043 { fail .LocalPartial { path: path.clone() } }
+        fail .Denied
+    }
+    if rc != 0xc0000035 { fail .Denied }
+    let (rc, h) = named(parent, leaf, dir, false)
+    if rc != 0 { fail .Unsafe }
+    (false, h)
+}
+
+priv fn mark(file: std.os.Fd, token: [u8], binding: [u8]) needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let _ = ea(file, TOKEN, token, true)?
+    let _ = ea(file, BINDING, binding, true)?
+    std.os.sync(file)?
+}
+
+/// A 32-byte binding identifies authenticated provenance. An empty binding only
+/// creates a new stage, with no resume evidence and no open of an existing name.
+pub fn acquire(path: LocalPath, remote_leaf: [u8], size: u64, source_version: [u8], binding: [u8])
+    -> LocalStage needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    if size > FILE_LIMIT || source_version.len() != 32 || (!binding.is_empty() && binding.len() != 32) {
+        fail .Unsupported
+    }
+    let (leaf, old) = preflight_leaf(path, remote_leaf)?
+    let (_, folder) = open_private(parent_handle(path), PRIVATE, true, .None)?
+    errdefer { let _ = Native.close(folder) }
+    let partials = child_path(path.parent, PRIVATE)
+    directory_check(folder, partials)?
+    if Native.owner(folder) == 0 { fail .Unsafe }
+    let dir = checked_dir(folder, partials)?
+    defer dir.close_quiet()
+    let partial = child_path(partials, leaf)
+    let create_only: Option<str> = if binding.is_empty() { .Some(partial.clone()) } else { .None }
+    let (created, pin) = open_private(folder, leaf, false, create_only)?
+    defer { let _ = Native.close(pin) }
+    kind(pin, 0)?
+    exact_name(pin, partial)?
+    if Native.owner(pin) == 0 { fail .Unsafe }
+    let file = dir.open_at_bytes(leaf, std.os.O_RDWR | std.os.o_nofollow(), 0)?
+    errdefer std.os.close_quiet(move file)
+    std.os.flock(file, .ExclusiveNonBlocking) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail Error.Busy }
+            fail Error.Denied
+        },
+    }
+    let seen = stamp(file)?
+    inspect(file, partial, true)?
+    let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_stat(seen.info, st) || seen.id != file_id(pin)? || std.sys.stat_nlink(st) != 1 { fail .Unsafe }
+    let length = std.sys.stat_size(st)
+    if length < 0 || (created && length != 0) { fail .Changed }
+    let resume: Option<ResumeEvidence> = if binding.is_empty() {
+        .None
+    } else {
+        let digest = bound(path, leaf, seen.id, old, size, source_version, binding)?
+        if created { mark(file, source_version, digest)? }
+        else if !ea(file, TOKEN, source_version, false)? || !ea(file, BINDING, digest, false)? {
+            fail .LocalPartial { path: move partial }
+        }
+        let token = [0u8; 32]
+        for i in 0..32 { token[i] = source_version[i] }
+        .Some(ResumeEvidence { token, binding: digest })
+    }
+    if length.to_u64() > size { fail .Changed }
+    LocalStage { file: move file, prefix: length.to_u64(), size, folder, parent: path.identity,
+        leaf: move leaf, id: seen.id, old: move old, resume }
+}
+
+pub fn close_stage(move stage: LocalStage) needs { Native, std.os.Libc } {
+    let LocalStage { file, folder, .. } = move stage
+    std.os.close_quiet(move file)
+    let _ = Native.close(folder)
+}

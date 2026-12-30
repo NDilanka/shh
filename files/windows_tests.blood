@@ -1,0 +1,270 @@
+namespace files
+
+test "Windows operands classify drives before remote aliases without changing Linux bytes" {
+    for drive in [b"C:\\inside\\file", b"d:/inside/file"] {
+        let upload = parse_windows(drive, b"peer:dir/item")?
+        assert upload.alias == "peer" && upload.direction == UPLOAD && std.bytes.eq(upload.local, drive)
+        assert std.bytes.eq(params(upload), b"\x02\x01dir/item")
+        let download = parse_windows(b"peer:dir/item", drive)?
+        assert download.direction == DOWNLOAD && std.bytes.eq(download.local, drive)
+    }
+    assert std.bytes.eq(params(parse_windows(b"here", b"peer:")?), b"\x02\x01.")
+    for bad in [bytes(b"C:"), bytes(b"C:relative"), bytes(b"\\\\server\\share"), bytes(b"//server/share"),
+                 bytes(b"\\\\.\\pipe\\p"), bytes(b"\\\\?\\C:\\p"), bytes(b"\\rooted"), bytes(b"relative\\file:stream"),
+                 bytes(b"C:\\file:stream"), bytes(b"other:path"), bytes(b"")] {
+        assert (try parse_windows(bad, b"peer:dir")).is_err()
+        assert (try parse_windows(b"peer:dir", bad)).is_err()
+    }
+    assert (try parse_windows(b"here", b"peer:../away")).is_err()
+    let unchanged = parse([46, 47, 255, 58, 92], b"C:remote")?
+    assert unchanged.alias == "C" && std.bytes.eq(unchanged.local, [46, 47, 255, 58, 92])
+}
+
+test "Windows download binding distinguishes the pinned host and exact remote operand" {
+    let actual = download_binding(b"host-A", b"dir/item")?
+    assert std.enc.hex_str(actual) == "a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391"
+    assert !std.bytes.eq(actual, download_binding(b"host-B", b"dir/item")?)
+    assert !std.bytes.eq(actual, download_binding(b"host-A", b"dir//item")?)
+    assert download_binding(b"", b"dir/item")?.len() == 0
+    let first = parse_windows(b"first:dir/item", b"one")?
+    let second = parse_windows(b"second:dir/item", b"one")?
+    assert std.bytes.eq(actual, download_binding(b"host-A", first.remote)?)
+    assert std.bytes.eq(actual, download_binding(b"host-A", second.remote)?)
+}
+
+priv fn protocol_fixture(p: Plan, mut file: std.os.Fd, mode: u64, progress: std.sync.Atomic<u64>, mut s: link.Stream)
+    -> link.Continuation needs { std.os.Libc, std.sys.Net } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if mode >= 8 {
+        assert std.bytes.eq(p.local_operand(), b"C:\\source") && p.local_direction() is .Send
+        defer progress.store(5, .Release)
+        let t = std.os.Timespec { sec: 0, nsec: 0 }
+        let meta = LocalMetadata { size: 3, mode: 0o600, times: std.os.FileTimes { access: t, modified: t } }
+        progress.store(2, .Release)
+        windows_send_payload(p, file, b"item", meta, [13u8; 32], mut s)?
+        progress.store(3, .Release)
+        if mode == 9 { fail .Changed }
+        return windows_commit_upload(mut s)?
+    }
+    assert std.bytes.eq(p.local_operand(), b"C:\\destination") && p.local_direction() is .Receive
+    let pin = if mode == 0 { buffer(0) } else { bytes(b"host-A") }
+    let offer = windows_read_offer(p, pin, mut s)?
+    assert offer.metadata.size == 3 && std.bytes.eq(offer.leaf_name, b"item")
+    assert std.bytes.eq(offer.source_version, b"01234567890123456789012345678901")
+    if offer.metadata.mode != 0o600 { fail .Denied }
+    progress.store(1, .Release)
+    if mode == 0 { assert offer.binding.len() == 0 }
+    else { assert std.enc.hex_str(offer.binding) == "a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391" }
+    if mode == 6 { fail Error.LocalPartial { path: "C:\\.shh-partials\\destination" } }
+    defer progress.store(progress.load(.Acquire) + 2, .Release)
+    progress.store(2, .Release)
+    windows_receive_payload(offer, mut file, if mode is 1 | 2 { 3 } else { 0 }, 3, mut s)?
+    assert std.bytes.eq(read_block(file, 0, 3)?, b"abc")
+    progress.store(3, .Release)
+    windows_confirm_download(if mode == 4 { .Unknown } else { .Installed }, mut s)
+}
+
+priv linear struct FixtureJob {
+    priv stream: link.Stream,
+    priv file: std.os.Fd,
+}
+
+priv fn discard_fixture_job(move job: FixtureJob) needs { std.sys.Net, std.os.Libc } {
+    let FixtureJob { stream, file } = move job
+    stream.close()
+    std.os.close_quiet(move file)
+}
+
+priv fn local_copy_worker(queue: std.sync.Channel<FixtureJob>, mode: u64, progress: std.sync.Atomic<u64>)
+    -> u64 needs { std.sys.Net, std.os.Libc } fails { Error }
+{
+    let job = queue.recv() catch { _ => fail Error.Disconnected }
+    let FixtureJob { stream: s, file } = move job
+    defer s.close()
+    defer std.os.close_quiet(move file)
+    let p = if mode >= 8 { parse_windows(b"C:\\source", b"alias:dir/item")? }
+        else { parse_windows(b"alias:dir/item", b"C:\\destination")? }
+    let result = protocol_fixture(p, mut file, mode, progress, mut s) catch {
+        std.os.Errno { .. } => fail Error.Unsafe,
+        std.sys.IoError { .. } | Error.Disconnected => return 4,
+        Error.Invalid => return 3,
+        Error.Changed => { signal_copy_changed(mut s); return 9 },
+        Error.Denied => return 5,
+        Error.LocalPartial { path } => {
+            assert message(.LocalPartial { path: path.clone() }) == "This unfinished file cannot be safely resumed: 'C:\\.shh-partials\\destination'. Nothing was replaced."
+            return 6
+        },
+        Error.Mismatch => return 7,
+        _ => ?,
+    }
+    if mode == 10 && result is .Unknown { 10 }
+    else if result is .Done { status: 0 } { 0 }
+    else { 4 }
+}
+
+@derive(Copy)
+priv enum FixtureFin { Sent, PeerClosedAfterTrailer }
+
+priv fn finish_fixture_peer(mut s: link.Stream, malformed: bool) -> FixtureFin needs { std.sys.Net } fails { std.sys.IoError } {
+    try { s.finish()?; .Sent } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } if malformed => .PeerClosedAfterTrailer,
+        e => fail e,
+    }
+}
+
+priv fn offer_download(mut s: link.Stream, mode: u64, progress: std.sync.Atomic<u64>)
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
+{
+    let head = std.bytes.Bytes.new()
+    head.push_bytes([1, 4, 0, 3, 0, 0, 0, 0, 0, 0, 0])
+    head.push_u32_le(if mode == 5 { 0o644 } else { 0o600 })
+    head.resize(39, 0)
+    head.push_bytes(b"item01234567890123456789012345678901")
+    if mode is 5 | 6 { s.send(head)?; return }
+    let _ = head.push_hex_decoded("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") ?? 0
+    s.send(head)?
+    assert byte(mut s)? == if mode == 1 { 0 } else { 1 }
+    if mode == 7 { s.send(b"xyz")?; return }
+    if mode != 1 { s.send(b"abc")? }
+    assert byte(mut s)? == 6
+    assert progress.load(.Acquire) == 2
+    if mode == 3 { s.send([5, 0])? } else { s.send([5])? }
+    // The malformed frame can be rejected before the separate FIN write.
+    let fin = finish_fixture_peer(mut s, mode == 3)?
+    assert fin is .Sent || (mode == 3 && fin is .PeerClosedAfterTrailer)
+    if mode < 3 {
+        assert byte(mut s)? == 6
+        expect_end(mut s)?
+    }
+}
+
+priv fn accept_upload(mut s: link.Stream, mode: u64, progress: std.sync.Atomic<u64>)
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
+{
+    let head = take(mut s, 107)?
+    assert std.bytes.eq(head.view_of()[0..15], [1, 4, 0, 3, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0])
+    assert std.bytes.eq(head.view_of()[39..43], b"item")
+    assert std.bytes.eq(head.view_of()[43..75], [13u8; 32])
+    assert std.enc.hex_str(head.view_of()[75..107]) == "50a53ec7fd95c85428462f4dedadb10be9dc94f6055d8055e3b6e87825b40ada"
+    s.send([8])?
+    assert std.enc.hex_str(take(mut s, 32)?) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    s.send([1])?
+    assert std.bytes.eq(take(mut s, 3)?, b"abc")
+    assert progress.load(.Acquire) == 2
+    s.send([6])?
+    assert byte(mut s)? == if mode == 9 { 7 } else { 5 }
+    if mode != 9 {
+        expect_end(mut s)?
+        if mode == 8 { s.send([6])? } else { s.send([6, 0])? }
+        let fin = finish_fixture_peer(mut s, mode == 10)?
+        assert fin is .Sent || (mode == 10 && fin is .PeerClosedAfterTrailer)
+    }
+}
+
+priv fn windows_fixture_file(mode: u64) -> std.os.Fd needs { Native, std.os.Libc } fails { std.os.Errno } {
+    let name = fixture_path()?
+    let file = std.os.open_bytes(name, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+    if mode >= 8 {
+        defer std.os.close_quiet(move file)
+        let reader = std.os.open_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch {
+            e => { std.os.unlink_bytes(name) ?? (); fail e },
+        }
+        errdefer std.os.close_quiet(move reader)
+        std.os.unlink_bytes(name)?
+        assert file.pwrite(b"abc", 0)? == 3
+        return move reader
+    }
+    errdefer std.os.close_quiet(move file)
+    // Native assertions abort without running defers. Keep the fixture only by descriptor.
+    std.os.unlink_bytes(name)?
+    if mode is 1 | 2 { assert file.pwrite(if mode == 2 { b"xyz" } else { b"abc" }, 0)? == 3 }
+    move file
+}
+
+test "Windows download distinguishes pre-header Changed from unsupported offer tags" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live } {
+        let plan = parse_windows(b"alias:dir/item", b"C:\\destination")?
+        for tag in [CHANGED, DIRECTORY, LINK] {
+            let (s, peer) = link.pair()?
+            defer s.close()
+            defer peer.close()
+            peer.send([tag])?
+            peer.finish()?
+            let refused = try {
+                let _ = windows_read_offer(plan, b"host-A", mut s)?
+                false
+            } catch {
+                Error.Changed => tag == CHANGED,
+                Error.Unsafe => tag != CHANGED,
+                _ => ?,
+            }
+            assert refused
+        }
+    }
+}
+
+test "Windows payload validation refuses invalid metadata and lengths without taking the descriptor" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live } {
+        let file = windows_fixture_file(1)?
+        defer std.os.close_quiet(move file)
+        let (s, peer) = link.pair()?
+        defer s.close()
+        peer.close()
+        let send = parse_windows(b"C:\\source", b"alias:dir/item")?
+        let zero = std.os.Timespec { sec: 0, nsec: 0 }
+        let meta = LocalMetadata { size: 3, mode: 0o600, times: std.os.FileTimes { access: zero, modified: zero } }
+        for i in 0u64..3u64 {
+            let m = meta
+            if i == 1 { m.size = 2 }
+            if i == 2 { m.times.modified.nsec = 1000000000 }
+            let refused = try {
+                windows_send_payload(send, file, if i == 0 { b".." } else { b"ok" }, m, [0u8; 32], mut s)?
+                false
+            } catch {
+                Error.Unsafe => i == 0,
+                Error.Changed => i == 1,
+                Error.Invalid => i == 2,
+                _ => ?,
+            }
+            assert refused && std.bytes.eq(read_block(file, 0, 3)?, b"abc")
+        }
+        for prefix in [2u64, 4] {
+            let offer = DownloadOffer { leaf_name: bytes(b"item"), metadata: meta, source_version: buffer(32), binding: buffer(32) }
+            let refused = try { windows_receive_payload(offer, mut file, prefix, 3, mut s)?; false } catch {
+                Error.Changed => prefix == 2,
+                Error.Mismatch => prefix == 4,
+                _ => ?,
+            }
+            assert refused && std.bytes.eq(read_block(file, 0, 3)?, b"abc")
+        }
+    }
+}
+
+test "Windows download edge preflights, rehashes reused data, and publishes only after commit and FIN" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live, std.tasks.PoolTasks } {
+        for mode in 0u64..11u64 {
+            let progress = std.sync.Atomic.new(0u64)
+            let file = windows_fixture_file(mode)?
+            errdefer std.os.close_quiet(move file)
+            let (s, peer) = link.pair()?
+            let queue = std.sync.Channel.new<FixtureJob>(1)
+            defer queue.close_drain { move extra => discard_fixture_job(move extra) }
+            match move queue.try_send(FixtureJob { stream: move peer, file: move file }) {
+                .Ok(_) => (),
+                .Err(.Full(extra)) | .Err(.Closed(extra)) => { discard_fixture_job(move extra); assert false },
+            }
+            scope {
+                let worker = fork { local_copy_worker(queue, mode, progress) ?? 255 }
+                let sent: Option<()> = try {
+                    if mode >= 8 { accept_upload(mut s, mode, progress)? }
+                    else { offer_download(mut s, mode, progress)? }
+                }
+                s.close()
+                let result = worker.join_ok()
+                assert sent.is_some()
+                assert result == if mode < 3 || mode == 8 { 0 } else { mode }
+                assert progress.load(.Acquire) == if mode == 5 { 0 } else if mode == 6 { 1 } else if mode is 3 | 7 { 4 } else { 5 }
+            }
+        }
+    }
+}

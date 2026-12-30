@@ -1,0 +1,166 @@
+namespace files
+
+@derive(Copy)
+pub enum LocalDirection { Send, Receive }
+
+@derive(Copy)
+pub struct LocalMetadata {
+    pub size: u64,
+    pub mode: u32,
+    pub times: std.os.FileTimes,
+}
+
+priv fn check_source(file: std.os.Fd, leaf_name: [u8], metadata: LocalMetadata) needs { std.os.Libc } fails { Error } {
+    leaf(leaf_name)?
+    let limits = Limits {}
+    charge(mut limits, metadata.size, 0)?
+    if metadata.mode > 0o777 || !wire_time(metadata.times.access) || !wire_time(metadata.times.modified) { fail .Invalid }
+    check_descriptor_length(file, metadata.size)?
+}
+
+priv fn check_stage(file: std.os.Fd, prefix: u64, size: u64) needs { std.os.Libc } fails { Error } {
+    let limits = Limits {}
+    charge(mut limits, size, 0)?
+    if prefix > size { fail .Mismatch }
+    // Blocks beyond the prefix can skip writes for zeros, so the prefix must be the full length.
+    check_descriptor_length(file, prefix)?
+}
+
+priv fn wire_time(t: std.os.Timespec) -> bool { t.nsec >= 0 && t.nsec < 1000000000 }
+
+priv fn check_descriptor_length(file: std.os.Fd, expected: u64) needs { std.os.Libc } fails { Error } {
+    let st = file.fstat() catch { std.os.Errno { .. } => fail Error.Unsafe }
+    if kind(st)? != REGULAR { fail .Unsafe }
+    let length = std.sys.stat_size(st)
+    if length < 0 || length.to_u64() != expected { fail .Changed }
+}
+
+@derive(Copy)
+pub enum Publication { Installed, Unknown }
+
+pub struct DownloadOffer {
+    pub leaf_name: std.bytes.Bytes,
+    pub metadata: LocalMetadata,
+    pub source_version: std.bytes.Bytes,
+    pub binding: std.bytes.Bytes,
+}
+
+priv fn windows_slash(b: u8) -> bool { b == '/' || b == '\\' }
+
+priv fn ascii_letter(c: u8) -> bool { c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+priv fn drive_absolute(path: [u8]) -> bool {
+    path.len() >= 3 && ascii_letter(path[0]) && path[1] == ':' && windows_slash(path[2])
+}
+
+priv fn windows_colon(path: [u8]) -> u64 fails { Error } {
+    if path.len() == 0 || windows_slash(path[0]) { fail .Invalid }
+    if drive_absolute(path) {
+        if std.bytes.find_byte(path, 2, path.len(), ':') < path.len() { fail .Invalid }
+        return path.len()
+    }
+    let at = std.bytes.find_byte(path, 0, path.len(), ':')
+    if at == path.len() { return at }
+    if at == 0 || (at == 1 && ascii_letter(path[0])) { fail .Invalid }
+    for c in path[0..at] { if windows_slash(c) { fail .Invalid } }
+    at
+}
+
+/// Windows CLI alias selection and the file entry point must use this same plan.
+pub fn parse_windows(source: [u8], target: [u8]) -> Plan fails { Error } {
+    let from = windows_colon(source)?
+    let to = windows_colon(target)?
+    if from < source.len() && to < target.len() { fail .Invalid }
+    if from < source.len() { return plan(DOWNLOAD, target, source, from, true)? }
+    plan(UPLOAD, source, target, to, true)?
+}
+
+pub fn Plan.local_operand(p: Plan) -> std.bytes.Bytes { p.local.clone() }
+
+pub fn Plan.local_direction(p: Plan) -> LocalDirection {
+    if p.direction == UPLOAD { .Send } else { .Receive }
+}
+
+priv layer PortableBlocks: BlockHash {
+    fn sum(data: [u8]) -> std.bytes.Bytes fails { Error } {
+        let out = buffer(32)
+        std.crypto.sha256_into(data, mut out.slice_mut(0, 32))
+        out
+    }
+}
+
+priv fn download_binding(pin: [u8], remote: [u8]) -> std.bytes.Bytes fails { Error } {
+    if pin.len() == 0 { return buffer(0) }
+    if pin.len() > 8192 { fail .Limit }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"shh-windows-download-v1\x00")
+    data.push_u16_le(pin.len().to_u16())
+    data.push_bytes(pin)
+    data.push_u16_le(remote.len().to_u16())
+    data.push_bytes(remote)
+    bytes(std.crypto.sha256(data))
+}
+
+/// Send a Windows regular file on an accepted stream, stopping at the peer's `DONE`.
+/// The caller owns the source and must then recheck its pinned handle and name before committing.
+pub fn windows_send_payload(p: Plan, file: std.os.Fd, leaf_name: [u8], metadata: LocalMetadata,
+    source_version: [u8; 32], mut s: link.Stream)
+    needs { std.sys.Net, std.os.Libc } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if p.direction != UPLOAD { fail .Invalid }
+    check_source(file, leaf_name, metadata)?
+    let e = Entry { name: bytes(leaf_name), size: metadata.size, mode: metadata.mode, times: metadata.times }
+    provide { Local, PortableBlocks } {
+        send_until_done(mut s, file, e, source_version, p.local)?
+    }
+}
+
+/// Call only after `windows_send_payload` and a successful source recheck.
+pub fn windows_commit_upload(mut s: link.Stream) -> link.Continuation needs { std.sys.Net } fails { Error } {
+    s.send([COMMIT]) ?? return .Unknown
+    confirm_sent(mut s) catch {
+        std.sys.IoError { .. } | Error.Disconnected | Error.Invalid => return .Unknown,
+        _ => ?,
+    }
+    .Done { status: 0 }
+}
+
+/// Read a regular-file offer. The provider must validate its metadata before acquiring a stage.
+/// `host_pin` is the certificate DER from the login that authenticated this stream, or empty
+/// for a clean-only download. It must not come from the file stream or the host alias.
+pub fn windows_read_offer(p: Plan, host_pin: [u8], mut s: link.Stream) -> DownloadOffer
+    needs { std.sys.Net } fails { Error, std.sys.IoError }
+{
+    if p.direction != DOWNLOAD { fail .Invalid }
+    let binding = download_binding(host_pin, p.remote)?
+    let tag = byte(mut s)?
+    if tag == CHANGED { fail .Changed }
+    if tag != REGULAR { fail .Unsafe }
+    let limits = Limits {}
+    let e = header(mut s, mut limits, 0)?
+    let meta = LocalMetadata { size: e.size, mode: e.mode, times: e.times }
+    let token = take(mut s, 32)?
+    DownloadOffer { leaf_name: e.name.clone(), metadata: meta, source_version: move token, binding: move binding }
+}
+
+/// Borrow the provider's locked stage. Publish only after this succeeds: it verifies blocks
+/// and waits for source `COMMIT` and FIN before setting the final staged length.
+pub fn windows_receive_payload(offer: DownloadOffer, mut file: std.os.Fd, prefix: u64, size: u64, mut s: link.Stream)
+    needs { std.sys.Net, std.os.Libc } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    if size != offer.metadata.size || (offer.binding.len() == 0 && prefix != 0) { fail .Mismatch }
+    check_stage(file, prefix, size)?
+    provide { Local, PortableBlocks } {
+        receive_blocks(mut s, file, size, prefix, file, 0)?
+    }
+    receive_commit(mut s)?
+    expect_end(mut s)?
+    std.os.ftruncate(mut file, size)?
+}
+
+/// Report an installed name only after the provider's one publication attempt.
+pub fn windows_confirm_download(publication: Publication, mut s: link.Stream) -> link.Continuation needs { std.sys.Net } {
+    if publication is .Unknown { return .Unknown }
+    confirm_received(mut s) ?? return .Unknown
+    .Done { status: 0 }
+}

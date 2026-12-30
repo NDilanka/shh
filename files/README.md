@@ -158,6 +158,61 @@ its `cp --check` test dispatcher independently of the paired CLI build.
   the same verification, flush and rename order. The wire framing is
   unchanged.
 
+## Windows client integration
+
+The file package provides `parse_windows` and protocol helpers, not a local
+Windows filesystem provider or a CLI. The paired Windows client supplies
+that provider. Its `shh cp FROM TO` copies one regular file between local,
+case-insensitive NTFS and a Linux host, with exactly one `NAME:relative-path`
+operand. Windows `cp --check` and folder transfer are not supported. The
+client uses `parse_windows` for alias selection and passes that same plan to
+`params` and the helpers.
+Drive-absolute `C:\work\file` and `C:/work/file` are local. Drive-relative
+paths and one-letter drive-shaped aliases such as `C:`, as well as UNC,
+device and verbatim paths, are refused. The local provider owns validation
+of actual Windows names and filesystem objects.
+
+Uploads from Windows advertise mode `0600`; files marked read-only on
+Windows are refused as upload sources. Downloads to Windows require mode
+`0600`. A Linux `0644` file is refused before a Windows partial is opened,
+even when the local destination already exists. The provider does not
+translate NTFS DACLs to or from Unix permissions. When writing to NTFS, it
+rounds access and modification times down to a 100-nanosecond tick.
+
+After accepting the `file` opener, use ordinary provider functions with
+Libc and the platform's native service. Use `plan.local_operand()` and
+`plan.local_direction()` to resolve and pin the local path. Keep each
+descriptor and its guards owned by the provider through success or failure;
+the protocol helpers only borrow them.
+
+- **Upload:** `windows_send_payload` sends the file and waits for `DONE`.
+  Recheck the pinned source with the provider before calling
+  `windows_commit_upload`, which sends `COMMIT` and FIN and verifies the
+  final reply and FIN. On a known change, call `signal_copy_changed`.
+- **Download:** `windows_read_offer(plan, login.der, mut stream)` reads the
+  regular-file header and derives its binding from the certificate DER
+  used to authenticate the stream and the exact requested path, not the
+  alias, network address, or a peer-supplied file field. Validate the offered
+  metadata before acquiring the stage. An empty binding is clean-only;
+  otherwise, require the bound partial and matching source version. Call
+  `windows_receive_payload` on the locked stage. It checks every reused
+  block and requires source `COMMIT` and FIN before setting the final length.
+  Then publish once with the provider and pass its result to
+  `windows_confirm_download`. An uncertain replacement never gets a
+  successful confirmation.
+
+The host still checks the current grant. The provider owns Windows name,
+path, lock and stage validation, and reports `LocalPartial { path }`
+with the exact leftover when it cannot adopt one. Do not remove the partial
+or retry a replacement automatically. I/O failure or disconnection on an
+accepted stream can leave the result unknown. A successful Windows file
+flush does not prove persistence of the renamed directory entry after
+power loss.
+
+The Windows receiver does not take over an active local writer or reuse a
+previous destination as a block basis. An eligible interrupted upload to
+Linux can use the explicit restart described below.
+
 ## Restarting a single regular upload
 
 The daemon lends one `let writers = files.Writers.new()` to all handlers

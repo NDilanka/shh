@@ -1,0 +1,120 @@
+namespace winfileprobe
+
+@repr(C)
+@derive(Copy)
+priv struct Rename {
+    priv flags: u32
+    priv padding: u32 = 0
+    priv parent: u64
+    priv length: u32
+    priv leaf: [u16; 6] = [0; 6]
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Security {
+    priv length: u32
+    priv pad: u32
+    priv descriptor: u64
+    priv inherit: i32
+    priv padding: u32
+}
+
+priv extern service Native {
+    @target(os: "windows")
+    fn reopen(handle: u64, access: u32, sharing: u32, flags: u32) -> u64 = "ReOpenFile"
+    @target(os: "windows")
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows")
+    fn attributes(handle: u64, kind: u32, @ptr mut out: [u64], len: u32) -> i32 = "GetFileInformationByHandleEx"
+    @target(os: "windows")
+    fn directory(@ptr path: [u16], access: u32, sharing: u32, security: Option<Security>,
+        disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    @target(os: "windows")
+    fn error() -> u32 = "GetLastError"
+    @target(os: "windows")
+    fn rename(handle: u64, @ptr mut reply: [u64], mut frame: Rename, len: u32, kind: u32) -> u32 = "NtSetInformationFile"
+    @target(os: "windows")
+    fn set_ea(handle: u64, @ptr mut reply: [u64], @ptr data: [u8], len: u32) -> u32 = "NtSetEaFile"
+    @target(os: "windows")
+    fn get_ea(handle: u64, @ptr mut reply: [u64], @ptr mut out: [u8], len: u32,
+        single: u8, @ptr key: [u8], key_len: u32, index: u64, restart: u8) -> u32 = "NtQueryEaFile"
+}
+
+priv fn safe_handle(fd: std.os.BorrowedFd) -> bool needs { Native } {
+    std.os.with_win32_handle(fd) { handle =>
+        let attrs = [0u64; 1]
+        Native.attributes(handle, 9, mut attrs, 8) != 0 && attrs[0] & 0x400 == 0
+    } ?? false
+}
+
+priv fn pin_parent(fd: std.os.BorrowedFd, path: str) -> u64 needs { Native, std.sys.Stdio } {
+    std.os.with_win32_handle(fd) { handle =>
+        let before = [0u64; 3]
+        let after = [0u64; 3]
+        let attrs = [0u64; 1]
+        let pin = std.u64.MAX
+        if Native.attributes(handle, 18, mut before, 24) != 0 && before[1] != 0 {
+            // Opening by ID does not hold the name against a parent rename.
+            let wide = std.sys.to_win32_wide_path(path)
+            pin = Native.directory(wide, 0x80000000, 3, .None, 3, 0x02200000, 0)
+            if pin == std.u64.MAX {
+                let code = Native.error()
+                std.sys.Stdio.eprintln("directory pin Win32 error $code")
+            } else if Native.attributes(pin, 18, mut after, 24) == 0 || before != after
+                || Native.attributes(pin, 9, mut attrs, 8) == 0 || attrs[0] & 0x410 != 0x10 {
+                let _ = Native.close(pin)
+                pin = std.u64.MAX
+            }
+        }
+        pin
+    } ?? std.u64.MAX
+}
+
+// Use a synchronous handle to the same file object. Never reopen by pathname.
+priv fn marker(file: std.os.Fd, action: str) -> u8 needs { Native } {
+    let fd = std.os.with_win32_handle(file.borrow()) { h => Native.reopen(h, 0x100018, 7, 0x00200000) } ?? std.u64.MAX
+    if fd == std.u64.MAX { return 50 }
+    defer { let _ = Native.close(fd) }
+    let reply = [0u64; 2]
+    let key = b"SHH.PARTIAL"
+    if action == "set" || action == "clear" {
+        let data = [0u8; 52]
+        data[5] = 11
+        for i in 0..11 { data[i + 8] = key[i] }
+        if action == "set" {
+            data[6] = 32
+            for i in 0..32 { data[20 + i] = (i + 1).to_u8() }
+        }
+        return if Native.set_ea(fd, mut reply, data, if action == "set" { 52 } else { 20 }) == 0 { 0 } else { 51 }
+    }
+    let selector = [0u8; 17]
+    selector[4] = 11
+    for i in 0..11 { selector[5 + i] = key[i] }
+    let out = [0u8; 64]
+    let status = Native.get_ea(fd, mut reply, mut out, 64, 1, selector, 17, 0, 1)
+    if status == 0xc0000052 || status == 0xc0000051 { return 53 }
+    if status != 0 || reply[1] < 20 { return 52 }
+    if out[5] != 11 || !out[8..19].eq(key) { return 54 }
+    if out[6] == 0 && out[7] == 0 { return 53 }
+    if out[6] != 32 || out[7] != 0 || reply[1] != 52 { return 55 }
+    for i in 0..32 { if out[20 + i] != (i + 1).to_u8() { return 56 } }
+    0
+}
+
+priv fn publish(parent: std.os.DirFd, file: std.os.Fd, replace: bool) -> u8 needs { Native, std.sys.Stdio } {
+    let fd = std.os.with_win32_handle(file.borrow()) { h => Native.reopen(h, 0x110080, 7, 0x00200000) } ?? std.u64.MAX
+    if fd == std.u64.MAX { return 60 }
+    defer { let _ = Native.close(fd) }
+    let result = std.os.with_win32_handle(parent.borrow()) { dir =>
+        let name = std.utf16.utf8_to_utf16("target")
+        let frame = Rename { flags: if replace { 3 } else { 0 }, parent: dir, length: name.len().to_u32() * 2 }
+        for i in 0..name.len() { frame.leaf[i] = name[i] }
+        let reply = [0u64; 2]
+        let n = 20 + frame.length
+        Native.rename(fd, mut reply, mut frame, n, 65)
+    } ?? return 61
+    if result == 0 { return 0 }
+    std.sys.Stdio.eprintln("rename returned NT status $result")
+    62
+}

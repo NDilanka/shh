@@ -2,7 +2,13 @@
 
 **Experimental, not reviewed for security. Do not use on real machines.** These are developer checks on Windows x64, not a downloadable `shh.exe`.
 
-The [paired client workflow](../.github/workflows/windows-paired.yml) builds `remote.windows.main` as a native Windows executable. It supports pairing, command and status requests, and terminal create, list and attach. It keeps records in protected Local AppData, not `HOME`, and needs a real local console for interactive terminals. Copy, copy comparison, forwarding and `--tool` stop locally with no request sent. There is no Windows daemon in this preview.
+The [paired client workflow](../.github/workflows/windows-paired.yml) builds `remote.windows.main` as a native Windows executable. It supports pairing, command and status requests, terminal create, list and attach, and `shh cp FROM TO` with exactly one `NAME:relative-path` operand. Copy comparison, forwarding, SSH import and `--tool` stop locally with no request sent. The client keeps records in protected Local AppData, not `HOME`, and needs a real local console for interactive terminals. There is no Windows daemon in this preview.
+
+Windows copy supports one regular file on local, case-insensitive NTFS. It refuses folder transfers, links and names Windows cannot store. A path with a drive letter must be absolute. Relative paths inherit the spelling of the working directory. If that spelling differs from the name stored on NTFS, supply an absolute path using the stored spelling.
+
+Uploads advertise private Unix mode `0600` and refuse Windows files marked read-only. Downloads require that the Linux file already have mode `0600`; common `0644` files are refused without replacing an existing Windows destination. SHH does not translate NTFS DACLs to or from Unix permissions. Access and modification times written to NTFS are rounded down to a 100-nanosecond tick.
+
+On Windows, a download stages the file under its destination leaf name inside a private `.shh-partials` directory beside the destination. This differs from Linux's `.shh-part-<hash>` naming. A partial that cannot be safely resumed is not removed or reused automatically.
 
 The paired test partner binds only to loopback. It signs in the client and checks binary command I/O and terminal protocol frames, but does not execute programs or run a shell. The console checks cover synthetic input, a resize and restoration. Neither check proves a Windows-to-Linux session, a physical Windows Terminal session or recovery after sleep.
 

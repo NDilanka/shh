@@ -1,0 +1,73 @@
+namespace winfileclient
+
+priv fn local_error(move e: winfiles.Error) -> files.Error {
+    match move e {
+        .Name | .CaseAlias => .Invalid,
+        .Unsupported | .Unsafe => .Unsafe,
+        .Metadata | .Denied => .Denied,
+        .Changed => .Changed,
+        .Busy | .InUse | .InUseNoResume => .LocalInUse,
+        .Unknown => .Disconnected,
+        .LocalPartial { path } => .LocalPartial { path: move path },
+    }
+}
+
+priv fn upload(plan: files.Plan, path: winfiles.LocalPath, mut stream: link.Stream)
+    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc }
+    fails { files.Error, std.sys.IoError, std.os.Errno } {
+    let source = winfiles.open_source(path) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
+    }
+    defer winfiles.close_source(move source)
+    let meta = source.metadata
+    files.windows_send_payload(plan, source.file, source.leaf,
+        files.LocalMetadata { size: meta.size, mode: meta.mode, times: meta.times },
+        source.version, mut stream)?
+    winfiles.verify_source(path, source) catch {
+        std.os.Errno { .. } => fail files.Error.Changed,
+        e => fail local_error(move e),
+    }
+    files.windows_commit_upload(mut stream)?
+}
+
+priv fn download(plan: files.Plan, path: winfiles.LocalPath, pin: [u8], mut stream: link.Stream)
+    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc }
+    fails { files.Error, std.sys.IoError, std.os.Errno } {
+    let offer = files.windows_read_offer(plan, pin, mut stream)?
+    let m = offer.metadata
+    let metadata = winfiles.LocalMetadata { size: m.size, mode: m.mode, times: m.times }
+    winfiles.validate_metadata(metadata) catch { e => fail local_error(move e) }
+    let stage = winfiles.acquire(path, offer.leaf_name, m.size, offer.source_version, offer.binding) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
+    }
+    defer winfiles.close_stage(move stage)
+    files.windows_receive_payload(offer, mut stage.file, stage.prefix, stage.size, mut stream)?
+    let result = winfiles.publish(path, stage, metadata) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
+    }
+    let publication = if result is .Installed { files.Publication.Installed } else { files.Publication.Unknown }
+    files.windows_confirm_download(publication, mut stream)
+}
+
+/// Run on an accepted stream, with the DER pin from that stream's authenticated login.
+pub fn transfer(plan: files.Plan, pin: [u8], cwd: str, mut stream: link.Stream) -> link.Continuation
+    needs { winfiles.Native, std.sys.Net, std.os.Libc } fails { files.Error, std.os.Errno } {
+    if !(std.os.target() is .Windows) { fail .Unsafe }
+    let direction: winfiles.LocalDirection = if plan.local_direction() is .Send { .Send } else { .Receive }
+    let path = winfiles.resolve(plan.local_operand(), direction, cwd) catch {
+        std.os.Errno { .. } => fail files.Error.Denied,
+        e => fail local_error(move e),
+    }
+    defer winfiles.close_path(move path)
+    try {
+        if direction is .Send { upload(plan, path, mut stream)? }
+        else { download(plan, path, pin, mut stream)? }
+    } catch {
+        files.Error.Changed => { files.signal_copy_changed(mut stream); fail files.Error.Changed },
+        std.sys.IoError { .. } | files.Error.Disconnected => .Unknown,
+        _ => ?,
+    }
+}

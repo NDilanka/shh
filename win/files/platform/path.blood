@@ -1,0 +1,168 @@
+namespace winfiles
+
+@derive(Eq)
+pub enum Error {
+    Name, CaseAlias, Unsupported, Metadata, Unsafe, Busy, Changed, Denied, InUse, InUseNoResume, Unknown,
+    LocalPartial { path: str },
+}
+
+pub fn message(e: Error) -> str {
+    match e {
+        .Name => "Name cannot be stored on Windows.",
+        .CaseAlias => "The path uses a different spelling or an alias of an existing Windows name.",
+        .Unsupported => "Windows copy requires a regular file on a local, case-insensitive NTFS drive.",
+        .Metadata => "Windows copy cannot preserve these file permissions or timestamps.",
+        .Unsafe => "Unsafe path, link, or partial-file permissions.",
+        .Busy => "Another copy to this file is still running on this machine. This attempt changed nothing.",
+        .Changed => "Source or destination changed. Check both files.",
+        .Denied => "Windows refused access to the file or folder.",
+        .InUse => "The file is in use. Nothing was replaced. Run the same command again to reuse what was copied.",
+        .InUseNoResume => "The file is in use. Nothing was replaced. This partial cannot be resumed.",
+        .LocalPartial { .. } => "The existing partial cannot be resumed.",
+        .Unknown => "Copy not confirmed. The destination may already be complete.",
+    }
+}
+
+priv const PRIVATE: str = ".shh-partials"
+
+pub fn validate_leaf(input: [u8]) -> str fails { Error } {
+    if input.len() > 255 || (try std.os.validate_single_leaf_bytes_in(true, input)).is_err() { fail .Name }
+    let name = std.text.from_utf8_slice(input) catch { _ => fail Error.Name }
+    if name.ends_with(" ") || name.ends_with(".") { fail .Name }
+    for ch in name.chars() {
+        if ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*' { fail .Name }
+    }
+    let end = name.find(".") ?? name.len()
+    let stem = std.text.ascii_upper_str(name[..end].trim())
+    if stem is "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$" | "CLOCK$" { fail .Name }
+    if stem.starts_with("COM") || stem.starts_with("LPT") {
+        if stem[3..] is "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" { fail .Name }
+    }
+    if std.text.ascii_lower_str(name) == PRIVATE { fail .Name }
+    name
+}
+
+priv fn drive(path: str) -> bool {
+    if path.len() < 3 || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
+    let c = path.byte(0)
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn normalize_drive(path: str) -> str {
+    let letter = path[..1].clone()
+    let absolute = std.text.ascii_upper_str(letter)
+    absolute.push(path[1..])
+    move absolute
+}
+
+priv fn absolute(local: str, cwd: str) -> str fails { Error } {
+    let path = local.replace("/", "\\")
+    if path.is_empty() || path.starts_with("\\") { fail .Name }
+    if drive(path) { return normalize_drive(path) }
+    if path.contains(":") { fail .Name }
+    let base = cwd.replace("/", "\\")
+    if !drive(base) { fail .Unsupported }
+    let root = normalize_drive(base)
+    if path == "." || path == ".\\" { return move root }
+    let rel = if path.starts_with(".\\") { path[2..].clone() } else { move path }
+    if root.ends_with("\\") { "$root$rel" } else { "$root\\$rel" }
+}
+
+@derive(Copy, Eq)
+pub enum LocalDirection { Send, Receive }
+
+pub linear struct LocalPath {
+    priv guard: Vec<u64>
+    priv parent: str
+    priv leaf: str
+    priv identity: [u64; 3]
+}
+
+priv fn close_guards(handles: Vec<u64>) needs { Native } {
+    let at = handles.len()
+    while at > 0 {
+        at -= 1
+        let _ = Native.close(handles[at])
+    }
+}
+
+/// Follow a validated local path from its drive root, never through an unpinned ancestor.
+pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
+    needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let text = std.text.from_utf8_slice(local) catch { _ => fail Error.Name }
+    let full = absolute(text, cwd)?
+    if full.len() > 32760 { fail .Name }
+    let root = full[..3].clone()
+    let directory_only = full.ends_with("\\")
+    let tail = if directory_only && full.len() > 3 { full[3..full.len() - 1].clone() } else { full[3..].clone() }
+    let parts: Vec<str> = []
+    if !tail.is_empty() {
+        for part in tail.split("\\") { parts.push(validate_leaf(part)?) }
+    } else if full.len() != 3 { fail .Name }
+    if Native.drive_type(std.sys.to_win32_wide_path(root)) != 3 { fail .Unsupported }
+    let base = pin_root(root)?
+    let handles: Vec<u64> = [base]
+    errdefer close_guards(handles)
+    if Native.ntfs(base) == 0 { fail .Unsupported }
+    if parts.is_empty() {
+        if direction == .Send { fail .Unsupported }
+        let id = file_id(base)?
+        return LocalPath { guard: move handles, parent: move root, leaf: "", identity: id }
+    }
+    let path = root
+    for i in 0..parts.len() - 1 {
+        if !path.ends_with("\\") { path.push("\\") }
+        path.push(parts[i])
+        handles.push(pin_child(handles[handles.len() - 1], parts[i], path)?)
+    }
+    let leaf = parts[parts.len() - 1].clone()
+    let h = handles[handles.len() - 1]
+    let dir = checked_dir(h, path)?
+    defer dir.close_quiet()
+    let current = stat_child(dir, leaf)?
+    if current is .Some(st) && std.sys.stat_mode(st) & 0xf000 == 0x4000 {
+        if direction == .Send { fail .Unsupported }
+        path = child_path(path, leaf)
+        handles.push(pin_child(h, leaf, path)?)
+        leaf = ""
+    } else {
+        if directory_only { fail .Unsupported }
+        let _ = snapshot(dir, path, leaf, current)?
+        if direction == .Send && current.is_none() { fail .Denied }
+    }
+    let id = file_id(handles[handles.len() - 1])?
+    LocalPath { guard: move handles, parent: move path, leaf: move leaf, identity: id }
+}
+
+pub fn close_path(move path: LocalPath) needs { Native } {
+    let LocalPath { guard, .. } = move path
+    close_guards(guard)
+}
+
+priv fn child_path(parent: str, leaf: str) -> str {
+    if parent.ends_with("\\") { "$parent$leaf" } else { "$parent\\$leaf" }
+}
+
+priv fn parent_handle(target: LocalPath) -> u64 { target.guard[target.guard.len() - 1] }
+
+priv fn checked_dir(handle: u64, path: str) -> std.os.DirFd needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow(path)?
+    errdefer dir.close_quiet()
+    let found = std.os.with_win32_handle(dir.borrow()) { h => file_id(h)? } ?? fail Error.Unsafe
+    if found != file_id(handle)? { fail .Changed }
+    move dir
+}
+
+priv fn inspect(file: std.os.Fd, path: str, private: bool) needs { Native } fails { Error } {
+    let ok = std.os.with_win32_handle(file.borrow()) { h =>
+        kind(h, 0)?
+        exact_name(h, path)?
+        !private || Native.owner(h) != 0
+    } ?? false
+    if !ok { fail .Unsafe }
+}
+
+priv fn destination(path: LocalPath, remote_leaf: [u8]) -> str fails { Error } {
+    let remote = validate_leaf(remote_leaf)?
+    if path.leaf.is_empty() { move remote } else { path.leaf.clone() }
+}
