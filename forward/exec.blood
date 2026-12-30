@@ -204,14 +204,33 @@ priv fn relay(mut stream: link.Stream, input: i32, output: i32, error: i32) -> E
     let inbound = Frame.new()
     let outbound = Frame.new()
     let eof = input < 0
+    let writing: u64 = 0
+    let result: Option<Exit> = .None
+    let slots: u64 = if std.os.target() is .Linux { 4 } else { 1 }
+    let pipe_out = if std.os.target() is .Linux { Posix.output_pipe(output) } else { -1 }
+    let pipe_err = if std.os.target() is .Linux { Posix.output_pipe(error) } else { -1 }
+    defer { close_fd(mut pipe_out); close_fd(mut pipe_err) }
+    let writer: u64 = 0
+    let notify: i32 = -1
+    defer { if std.os.target() is .Linux && writer != 0 { Posix.output_close(writer, writing != 0) } }
     if eof { outbound.header(STDIN, 0) }
     loop {
-        let target = if inbound.pending() && inbound.data.view_of()[0] == STDOUT { output } else { error }
+        if writing == 0 && result is .Some(done) { return done }
+        let out = inbound.pending() && inbound.data.view_of()[0] == STDOUT
+        let target = if out { output } else { error }
+        let pipe = if out { pipe_out } else { pipe_err }
         let events = [
-            watch(fd, !inbound.pending(), outbound.pending() || stream.pending()),
+            watch(fd, !inbound.pending() && writing < slots && result.is_none(), outbound.pending() || stream.pending()),
             watch(input, !eof && !outbound.pending(), false),
-            watch(target, false, inbound.pending()),
+            if std.os.target() is .Linux && writing != 0 { watch(notify, true, false) }
+            else { watch(if std.os.target() is .Linux { pipe } else { target }, false, inbound.pending()) },
         ]
+        let stalled = writing != 0 || (std.os.target() is .Linux && inbound.pending())
+        if stalled {
+            // A reset must still wake the relay while its output sink is full.
+            events[0].fd = fd
+            events[0].events |= 8192
+        }
         if std.os.target() is .Windows {
             let mask = events[0].events.to_i32()
                 | (events[1].events.to_i32() << 1) | (events[2].events.to_i32() << 1)
@@ -225,15 +244,24 @@ priv fn relay(mut stream: link.Stream, input: i32, output: i32, error: i32) -> E
         } else {
             wait(mut events, -1)?
         }
-        if events[0].readable() && !inbound.pending() && inbound.receive(mut stream)? {
+        if stalled && events[0].ready & 8248 != 0 { fail .Unknown }
+        if std.os.target() is .Linux && writing != 0 {
+            if events[2].readable() {
+                let completed = Posix.output_take(writer)
+                if completed < 0 || completed.to_u64() > writing { fail .Io }
+                writing -= completed.to_u64()
+            }
+        }
+        if events[0].readable() && !inbound.pending() && writing < slots && result.is_none() && inbound.receive(mut stream)? {
             let tag = inbound.data.view_of()[0]
             if tag == FAILED && !inbound.pending() { fail .Spawn }
             if tag == STATUS || tag == SIGNAL {
                 if inbound.size != HEADER + 1 { fail .Protocol }
                 let code = inbound.data.view_of()[HEADER]
-                if tag == STATUS { return .Code(code) }
-                if code == 0 || code > 64 { fail .Protocol }
-                return .Signal(code)
+                if tag == SIGNAL && (code == 0 || code > 64) { fail .Protocol }
+                result = .Some(if tag == STATUS { Exit.Code(code) } else { .Signal(code) })
+                inbound.clear()
+                continue
             }
             if (tag != STDOUT && tag != STDERR) || !inbound.pending() { fail .Protocol }
         }
@@ -243,6 +271,23 @@ priv fn relay(mut stream: link.Stream, input: i32, output: i32, error: i32) -> E
             eof = true
             outbound.header(STDIN, 0)
         }
-        if events[2].writable() && !inbound.drain(target)? { fail .Io }
+        if std.os.target() is .Linux {
+            if inbound.pending() {
+                let to_error = inbound.data.view_of()[0] == STDERR
+                let sink = if to_error { pipe_err } else { pipe_out }
+                if sink >= 0 {
+                    if writing == 0 && !inbound.drain(sink)? { fail .Io }
+                } else {
+                    if writer == 0 {
+                        writer = Posix.output_open(output, error)
+                        if writer == 0 { fail .Io }
+                        notify = Posix.output_ready_fd(writer)
+                    }
+                    if !Posix.output_submit(writer, to_error, inbound.data.view_of()[inbound.offset..inbound.size]) { fail .Io }
+                    writing += 1
+                    inbound.clear()
+                }
+            }
+        } else if events[2].writable() && !inbound.drain(target)? { fail .Io }
     }
 }
