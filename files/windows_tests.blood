@@ -36,7 +36,7 @@ priv layer ProbeLocal(name: str, mode: u64, progress: std.sync.Atomic<u64>): Loc
     fn resolve(local: [u8], direction: LocalDirection) -> LocalPath fails { Error } {
         if mode >= 8 { assert std.bytes.eq(local, b"C:\\source") && direction is .Send }
         else { assert std.bytes.eq(local, b"C:\\destination") && direction is .Receive }
-        LocalPath { cookie: 1 }
+        local_path(1)
     }
     fn open_source(path: LocalPath) -> LocalSource fails { Error } {
         assert mode >= 8 && path.cookie == 1
@@ -44,7 +44,7 @@ priv layer ProbeLocal(name: str, mode: u64, progress: std.sync.Atomic<u64>): Loc
         let t = std.os.Timespec { sec: 0, nsec: 0 }
         let meta = LocalMetadata { size: 3, mode: 0o600, times: std.os.FileTimes { access: t, modified: t } }
         progress.store(2, .Release)
-        LocalSource { file: move file, leaf: bytes(b"item"), metadata: meta, version: [13u8; 32], cookie: 2 }
+        local_source(move file, bytes(b"item"), meta, [13u8; 32], 2)?
     }
     fn verify_source(path: LocalPath, source: LocalSource) fails { Error } {
         assert path.cookie == 1 && source.cookie == 2 && progress.load(.Acquire) == 2
@@ -64,7 +64,7 @@ priv layer ProbeLocal(name: str, mode: u64, progress: std.sync.Atomic<u64>): Loc
         if mode == 6 { fail Error.LocalPartial { path: "C:\\.shh-partials\\destination" } }
         let file = std.os.open_bytes(name, std.os.O_RDWR | std.os.O_CLOEXEC, 0) catch { _ => fail Error.Unsafe }
         progress.store(2, .Release)
-        LocalStage { file: move file, cookie: 2, size, prefix: if mode is 1 | 2 { 3 } else { 0 } }
+        local_stage(move file, if mode is 1 | 2 { 3 } else { 0 }, size, 2)?
     }
     fn publish(path: LocalPath, stage: LocalStage, metadata: LocalMetadata) -> Publication fails { Error } {
         assert path.cookie == 1 && stage.cookie == 2 && metadata.size == 3
@@ -75,18 +75,18 @@ priv layer ProbeLocal(name: str, mode: u64, progress: std.sync.Atomic<u64>): Loc
         if mode == 4 { .Unknown } else { .Installed }
     }
     fn close_path(move path: LocalPath) {
-        let LocalPath { cookie } = move path
+        let cookie = path.into_cookie()
         assert cookie == 1 && progress.load(.Acquire) != 2 && progress.load(.Acquire) != 3
     }
     fn close_source(move source: LocalSource) {
-        let LocalSource { file, .. } = move source
+        let (file, _) = source.into_parts()
         std.os.close_quiet(move file)
         assert progress.load(.Acquire) == 3
         progress.store(5, .Release)
     }
     fn close_stage(move stage: LocalStage) {
         assert stage.cookie == 2
-        let LocalStage { file, .. } = move stage
+        let (file, _) = stage.into_parts()
         std.os.close_quiet(move file)
         progress.store(progress.load(.Acquire) + 2, .Release)
     }

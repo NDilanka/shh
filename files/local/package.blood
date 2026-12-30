@@ -1,6 +1,7 @@
 Package {
     name: "files.local"
     caps: [.Net, .Env, .Stdio]
+    test_caps: [.Fs]
     deps: [
         Dep { name: "files", caps: [.Net], allow_ffi: true },
         Dep { name: "link", caps: [.Net] }

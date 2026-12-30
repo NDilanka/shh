@@ -30,6 +30,66 @@ pub linear struct LocalStage {
     pub cookie: u64,
 }
 
+/// Wrap an existing provider cookie. The provider must pin and validate the path and its ancestors.
+pub fn local_path(cookie: u64) -> LocalPath {
+    LocalPath { cookie }
+}
+
+/// Take ownership of `file` and close it on error. The provider still owns its cookie and
+/// must validate Windows name rules, hold write/delete exclusion, and verify the source version.
+pub fn local_source(move file: std.os.Fd, move leaf_name: std.bytes.Bytes, metadata: LocalMetadata,
+    version: [u8; 32], cookie: u64) -> LocalSource needs { std.os.Libc } fails { Error }
+{
+    errdefer std.os.close_quiet(move file)
+    leaf(leaf_name)?
+    let limits = Limits {}
+    charge(mut limits, metadata.size, 0)?
+    if metadata.mode > 0o777 || !wire_time(metadata.times.access) || !wire_time(metadata.times.modified) { fail .Invalid }
+    check_descriptor_length(file, metadata.size)?
+    LocalSource { file: move file, leaf: move leaf_name, metadata, version, cookie }
+}
+
+/// Take ownership of `file` and close it on error. Only the provider can validate the stage's
+/// private ownership, lock, resume evidence, destination snapshot and the associated cookie.
+pub fn local_stage(move file: std.os.Fd, prefix: u64, size: u64, cookie: u64)
+    -> LocalStage needs { std.os.Libc } fails { Error }
+{
+    errdefer std.os.close_quiet(move file)
+    let limits = Limits {}
+    charge(mut limits, size, 0)?
+    if prefix > size { fail .Mismatch }
+    // Blocks beyond the prefix can skip writes for zeros, so the prefix must be the full length.
+    check_descriptor_length(file, prefix)?
+    LocalStage { file: move file, prefix, size, cookie }
+}
+
+priv fn wire_time(t: std.os.Timespec) -> bool { t.nsec >= 0 && t.nsec < 1000000000 }
+
+priv fn check_descriptor_length(file: std.os.Fd, expected: u64) needs { std.os.Libc } fails { Error } {
+    let st = file.fstat() catch { std.os.Errno { .. } => fail Error.Unsafe }
+    if kind(st)? != REGULAR { fail .Unsafe }
+    let length = std.sys.stat_size(st)
+    if length < 0 || length.to_u64() != expected { fail .Changed }
+}
+
+/// Consume the wrapper so the provider can release its pinned path guards.
+pub fn LocalPath.into_cookie(move path: LocalPath) -> u64 {
+    let LocalPath { cookie } = move path
+    cookie
+}
+
+/// Consume the wrapper and transfer the descriptor and cookie to the provider for closing.
+pub fn LocalSource.into_parts(move source: LocalSource) -> (std.os.Fd, u64) {
+    let LocalSource { file, cookie, .. } = move source
+    (move file, cookie)
+}
+
+/// Consume the wrapper and transfer the descriptor and cookie to the provider for closing.
+pub fn LocalStage.into_parts(move stage: LocalStage) -> (std.os.Fd, u64) {
+    let LocalStage { file, cookie, .. } = move stage
+    (move file, cookie)
+}
+
 @derive(Copy)
 pub enum Publication { Installed, Unknown }
 
