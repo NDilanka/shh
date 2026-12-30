@@ -54,6 +54,14 @@ priv fn socket_poll(fd: std.os.BorrowedFd, events: u32, ms: i32) -> i32 needs { 
     Sys.poll([fd.raw_fd()], events, ms)
 }
 
+priv fn finish_poll(fd: std.os.BorrowedFd, events: u32, output: i32) -> i32 needs { Sys, winconsole.Native } {
+    if std.os.target() is .Windows { return socket_poll(fd, events, 10000) }
+    let gone = POLL_HANGUP << 1
+    let ready = Sys.poll([fd.raw_fd(), output], events | gone, 10000)
+    if ready < 0 || ready & gone.to_i32() != 0 { return -1 }
+    ready & 3
+}
+
 priv fn console_poll(mut c: LocalConsole, fd: std.os.BorrowedFd, events: u32) -> i32
     needs { Sys, winconsole.Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if std.os.target() is .Windows {
@@ -64,9 +72,10 @@ priv fn console_poll(mut c: LocalConsole, fd: std.os.BorrowedFd, events: u32) ->
         return c.windows[0].poll(fd, events, 80)
     }
     let resize = if c.track_resize { Sys.resize_fd() } else { -1 }
-    let ready = Sys.poll([fd.raw_fd(), c.tty, resize], events | (if resize >= 0 { 16u32 } else { 0u32 }),
+    let gone = POLL_HANGUP << 1
+    let ready = Sys.poll([fd.raw_fd(), c.tty, resize], events | gone | (if resize >= 0 { 16u32 } else { 0u32 }),
         if c.track_resize && resize < 0 { 80 } else { -1 })
-    if ready < 0 { return ready }
+    if ready < 0 || ready & gone.to_i32() != 0 { return -1 }
     if ready & 16 != 0 { drain_wake(resize) }
     ready & 15
 }
@@ -79,6 +88,13 @@ priv fn console_read(mut c: LocalConsole, mut data: std.bytes.Bytes) -> i32 need
     receive(c.tty, mut data)
 }
 
+priv fn stdout_output(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let n = std.num.min(out.len(), 4096)
+    if (try std.sys.Stdio.write_out_no_sigpipe(out.view_of()[0..n])).is_err() { return false }
+    out.consume(n)
+    true
+}
+
 priv fn console_write(mut c: LocalConsole, mut data: std.bytes.Bytes) -> bool
     needs { Sys, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if std.os.target() is .Windows {
@@ -88,5 +104,6 @@ priv fn console_write(mut c: LocalConsole, mut data: std.bytes.Bytes) -> bool
         data.clear()
         return true
     }
+    if c.tty == 1 { return stdout_output(mut data) }
     flush(c.tty, mut data)
 }

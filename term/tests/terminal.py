@@ -136,6 +136,49 @@ def restoration(exe, local):
     print("ok: tty restored after viewer Ctrl-C, SIGTERM, writer Ctrl-C then detach, connection loss")
 
 
+def disconnected_display(exe, local):
+    with worker(local) as folder:
+        cmd = ["python3", "-c",
+               "import os,signal,sys; signal.signal(signal.SIGHUP, signal.SIG_IGN); os.execv(sys.argv[1], sys.argv[1:])",
+               exe, "attach", folder]
+        t = Terminal(cmd)
+        try:
+            t.until(b"test>")
+            t.send(b"state=retained; echo $$ > original; seq 1 8000; echo 'data''-ready'\r")
+            t.until(b"data-ready\r\n")
+            with sp.Popen([exe, "history", folder], stdout=sp.PIPE, stderr=sp.PIPE, pipesize=4096) as history:
+                try:
+                    assert fcntl.fcntl(history.stdout, fcntl.F_GETPIPE_SZ) == 4096
+                    deadline = time.monotonic() + 3
+                    while struct.unpack("i", fcntl.ioctl(history.stdout, termios.FIONREAD, b"\0" * 4))[0] == 0:
+                        assert history.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.01)
+                    history.stdout.close()
+                    assert history.wait(timeout=3) == 255
+                finally:
+                    if history.poll() is None:
+                        history.kill()
+                        history.wait(timeout=3)
+            os.close(t.master)
+            t.master = -1
+            assert t.proc.wait(timeout=3) == 255
+        finally:
+            if t.proc.poll() is None:
+                t.proc.kill()
+                t.proc.wait(timeout=3)
+            if t.master >= 0:
+                os.close(t.master)
+            os.close(t.slave)
+
+        with contextlib.closing(Terminal([exe, "attach", folder])) as recovered:
+            recovered.until(b"test>")
+            recovered.send(b'echo "$$ $state" > reattached; echo "client""-back"\r')
+            recovered.until(b"client-back\r\n")
+            assert (folder / "reattached").read_text() == (folder / "original").read_text().strip() + " retained\n"
+            finish(recovered)
+    print("ok: after history reader and local tty loss, the same shell and its state remained")
+
+
 def typing(t, folder):
     # No key echo: every match must come from the remote reader.
     (folder / "keys.py").write_text(
@@ -457,6 +500,7 @@ if __name__ == "__main__":
     binary = args.encrypted.resolve(strict=True) if args.encrypted else local
     apps(binary, local)
     restoration(binary, local)
+    disconnected_display(binary, local)
     lifecycle(binary, local)
     editor(binary, local)
     counter(binary, local)

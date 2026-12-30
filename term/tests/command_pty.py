@@ -11,6 +11,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess as sp
 import tempfile
 import termios
@@ -111,7 +112,7 @@ def listener(recv_window=None):
 
 
 @contextlib.contextmanager
-def command(script, interactive=False, input_tty=False, cancel=-1, trace=None, recv_window=None):
+def command(script, interactive=False, input_tty=False, cancel=-1, trace=None, recv_window=None, pipesize=-1):
     with listener(recv_window) as left, listener() as right:
         call = [exe, "command-host", str(left.getsockname()[1]), script]
         if cancel >= 0:
@@ -132,7 +133,7 @@ def command(script, interactive=False, input_tty=False, cancel=-1, trace=None, r
                     master, slave = pty.openpty()
                     before = termios.tcgetattr(slave)
                 client = sp.Popen(call, stdin=slave if input_tty else sp.PIPE,
-                                  stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0)
+                                  stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0, pipesize=pipesize)
             a, _ = left.accept()
             b, _ = right.accept()
             a.settimeout(3)
@@ -365,6 +366,47 @@ def exit_after_eof(home):
     print("ok: the leader exited after its PTY reached EOF")
 
 
+def output_reader(home, mode):
+    lease = home / "output-reader-lock"
+    script = "exec 8>output-reader-lock; flock -x 8; "
+    script += "echo ready; exec sleep 60" if mode == "head" else "exec yes 'output blocked'"
+    cancel_read, cancel_write = os.pipe2(os.O_CLOEXEC)
+    try:
+        with command(script, cancel=cancel_read if mode == "cancel" else -1, pipesize=4096) \
+                as (host, child, _, _):
+            if mode == "head":
+                head = sp.Popen(["head", "-1"], stdin=child.stdout, stdout=sp.PIPE)
+                child.stdout.close()
+                assert head.communicate(timeout=3)[0] == b"ready\r\n"
+                assert head.returncode == 0
+            else:
+                def queued():
+                    return struct.unpack("i", fcntl.ioctl(child.stdout, termios.FIONREAD, b"\0" * 4))[0]
+
+                assert fcntl.fcntl(child.stdout, fcntl.F_GETPIPE_SZ) == 4096
+                wait(lambda: queued() > 0)
+                stalled = queued()
+                assert lease_held(lease) and child.poll() is None
+                time.sleep(0.1)
+                assert queued() == stalled
+                assert lease_held(lease) and child.poll() is None, "full pipe is not closed"
+                if mode == "cancel":
+                    os.write(cancel_write, b"\x01")
+                else:
+                    child.stdout.close()
+            assert host.wait(timeout=3) == 255 and host.stderr.read() == b"stopped\nunknown\n"
+            assert not lease_held(lease)
+            if mode == "cancel":
+                child.communicate(timeout=3)
+            assert child.wait(timeout=3) == 255
+            if mode != "cancel":
+                assert child.stderr.read() == b"unknown\n"
+    finally:
+        os.close(cancel_read)
+        os.close(cancel_write)
+    print(f"ok: {mode}, client returned Unknown and remote job stopped")
+
+
 def trace_idle(home, expectation):
     prefix = home / "trace"
     with command("echo ready; read -r token; exit 17", trace=prefix) as (host, child, _, _):
@@ -402,6 +444,7 @@ if __name__ == "__main__":
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--blackout", type=int, default=30)
     parser.add_argument("--idle-trace", choices=("baseline", "readiness"))
+    parser.add_argument("--output-reader", choices=("full", "head", "cancel"))
     args = parser.parse_args()
     if os.getpid() != 1 or os.getuid() == 0:
         raise RuntimeError("requires private user, mount and PID namespaces as an ordinary user")
@@ -413,6 +456,8 @@ if __name__ == "__main__":
         bind(passwd, "/etc/passwd")
         if args.idle_trace:
             trace_idle(home, args.idle_trace)
+        elif args.output_reader:
+            output_reader(home, args.output_reader)
         else:
             outcomes()
             prompt(home)
@@ -422,3 +467,5 @@ if __name__ == "__main__":
             lost_final(home)
             blocked_output(home)
             exit_after_eof(home)
+            for mode in ("full", "head", "cancel"):
+                output_reader(home, mode)

@@ -50,11 +50,12 @@ priv fn command_poll(mut c: CommandClient, fd: std.os.BorrowedFd, mask: u32) -> 
     needs { Sys, winconsole.Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if std.os.target() is .Windows || !c.redirected { return console_poll(mut c.console, fd, mask) }
     let resize = if c.console.track_resize { Sys.resize_fd() } else { -1 }
-    let raw = Sys.poll([fd.raw_fd(), if mask & 4 != 0 { c.input } else { -1 },
-        if mask & 8 != 0 { 1 } else { -1 }, resize],
-        (mask & 7) | ((mask & 8) << 2) | (if resize >= 0 { 64u32 } else { 0u32 }),
+    // Keep watching for loss of the reader even when there is no output.
+    let gone = POLL_HANGUP << 2
+    let raw = Sys.poll([fd.raw_fd(), if mask & 4 != 0 { c.input } else { -1 }, 1, resize],
+        (mask & 7) | ((mask & 8) << 2) | gone | (if resize >= 0 { 64u32 } else { 0u32 }),
         if c.console.track_resize && resize < 0 { 80 } else { -1 })
-    if raw < 0 { return raw }
+    if raw < 0 || raw & gone.to_i32() != 0 { return -1 }
     if raw & 64 != 0 { drain_wake(resize) }
     (raw & 7) | ((raw & 32) >> 2)
 }
@@ -62,10 +63,7 @@ priv fn command_poll(mut c: CommandClient, fd: std.os.BorrowedFd, mask: u32) -> 
 priv fn command_output(mut c: CommandClient, mut out: std.bytes.Bytes) -> bool
     needs { Sys, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if std.os.target() is .Windows || !c.redirected { return console_write(mut c.console, mut out) }
-    let n = std.num.min(out.len(), 4096)
-    if (try std.sys.Stdio.write_out_no_sigpipe(out.view_of()[0..n])).is_err() { return false }
-    out.consume(n)
-    true
+    stdout_output(mut out)
 }
 
 priv fn command_drive(mut c: CommandClient, mut stream: link.Stream) -> CommandOutcome
@@ -133,6 +131,7 @@ pub fn run_command(mut c: CommandClient, mut stream: link.Stream) -> CommandOutc
     needs { Sys, std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native } {
     let result = command_drive(mut c, mut stream) ?? .Unknown
     if result == .Unknown { return result }
-    let done = try finish(mut stream, true) { fd, events => socket_poll(fd, events, 10000) }
+    let output = if c.redirected { 1 } else { c.console.tty }
+    let done = try finish(mut stream, true) { fd, events => finish_poll(fd, events, output) }
     if done.is_ok() { result } else { .Unknown }
 }
