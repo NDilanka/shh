@@ -1,6 +1,5 @@
 namespace files
 
-@derive(Copy)
 pub enum Error {
     Invalid,
     Limit,
@@ -16,6 +15,7 @@ pub enum Error {
     Version,
     Hash,
     Denied,
+    LocalPartial { path: str },
 }
 
 // SHA256 always receives caller-owned storage, never OpenSSL's static output buffer.

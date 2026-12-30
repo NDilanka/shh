@@ -141,6 +141,42 @@ its `cp --check` test dispatcher independently of the paired CLI build.
   256. The sender checks path identity, size and nanosecond mtime/ctime
   before the commit record. A directory scan is not a filesystem snapshot.
 
+## Windows client integration
+
+The CLI still refuses Windows `cp` and `cp --check`. The file package offers
+`parse_windows` and `run_windows` for a future paired regular-file copy on
+local, case-insensitive NTFS. The Windows CLI must use `parse_windows` for
+alias selection and pass that same plan to `params` and `run_windows`.
+Drive-absolute `C:\work\file` and `C:/work/file` are local. Drive-relative
+paths and one-letter drive-shaped aliases such as `C:`, as well as UNC,
+device and verbatim paths, are refused. The local provider owns validation
+of actual Windows names and filesystem objects.
+
+After an authenticated stream has accepted the `file` opener, call
+`run_windows(plan, login.der, mut stream)` with the pinned certificate DER
+from the login used to authenticate this stream. `run_windows` never takes
+the pin from the file stream. With a pin it binds the download stage to
+that host and the exact remote operand from `params`; the alias and
+network address are not part of the binding. The provider also checks the
+source version and local destination, and the file layer verifies every
+reused block. The binding is not specific to a grant generation: the host
+must still authorize the current operation before any stage may be adopted.
+Pass an empty pin only for clean-only copies; the provider then refuses any
+existing stage. It reports `LocalPartial { path }` with the exact partial
+path when it cannot adopt a leftover. Do not retry or remove the leftover
+automatically.
+
+The per-attempt `LocalFile` layer owns each pinned path, source and stage
+through its local cookie. It validates metadata before acquiring a stage.
+The files layer verifies the payload and requires source `COMMIT` and FIN
+before calling `publish`. The provider must retain all guards through one
+replace and distinguish a known pre-replace refusal from `.Unknown`. The
+file layer never retries replacement. A successful file flush on Windows
+does not prove persistence of the new directory entry after power loss.
+There is no Windows tree copy, destination takeover or prior-target block
+reuse through this interface. Native Windows-to-Linux and Linux-to-Windows
+paired tests are required before enabling the CLI.
+
 ## Restarting a single regular upload
 
 The daemon lends one `let writers = files.Writers.new()` to all handlers
