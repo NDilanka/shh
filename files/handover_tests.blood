@@ -14,7 +14,7 @@ priv fn fixture_path() -> str needs { Native } fails { std.os.Errno } {
 }
 
 priv fn serve_test(queue: std.sync.Channel<link.Stream>, w: Writers, id: u64, mode: CopyAdmission) -> bool
-    needs { std.sys.Net, std.os.Libc, Native, Handover, Grant }
+    needs { std.sys.Net, std.os.Libc, Native, Handover, Grant, std.tasks.Tasks }
     fails { std.sys.IoError, std.sync.ChannelClosed, std.os.Errno, Error }
 {
     let s = queue.recv()?

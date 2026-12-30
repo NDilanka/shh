@@ -6,7 +6,7 @@ priv layer Fixture(): Grant {
 }
 
 test "wrong direction and unsafe roots are refused before accepting" {
-    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture } {
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture, std.tasks.PoolTasks } {
         let p = link.Principal { device: "test", generation: 1, rights: ["file.read"] }
         for params in [bytes(b"\x02\x01work"), bytes(b"\x02\x02../out"), bytes(b"\x02\x02/abs"), bytes(b"\x01\x02path"),
                        bytes(b"\x01\x03file"), bytes(b"\x01\x04file"), bytes(b"\x02\x05bad")] {
@@ -72,7 +72,7 @@ test "reject size overflow, too many files and excessive nesting" {
 }
 
 test "verification requires read authority in both directions" {
-    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture } {
+    provide { Native, std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, Fixture, std.tasks.PoolTasks } {
         let p = link.Principal { device: "test", generation: 1, rights: ["file.write"] }
         for params in [b"\x02\x03file", b"\x02\x04file"] {
             let (client, host) = link.pair()?

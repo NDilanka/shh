@@ -1,0 +1,173 @@
+namespace files
+
+priv layer HoldPublisher(receiver: u64, entered: std.sync.WaitFlag, release: std.sync.WaitFlag, deny: bool): Grant {
+    fn root(_principal: link.Principal, _writing: bool) -> str fails { Error } { "." }
+    fn check() fails { Error } {
+        if std.perf.thread_id() != receiver {
+            std.sync.WaitFlag.notify_all(entered)
+            if !std.sync.WaitFlag.wait_timeout(release, 5_000_000_000) || deny { fail .Denied }
+        }
+    }
+}
+
+priv fn batch_offer(mut client: link.Stream, name: [u8], data: [u8]) needs { std.sys.Net, Native }
+    fails { Error, std.sys.IoError }
+{
+    let head = std.bytes.Bytes.new()
+    head.push_byte(BATCH)
+    head.push_u16_le(1)
+    encode(mut head, Entry { name: bytes(name), size: data.len(), mode: 0o600, times: std.os.FileTimes {
+        access: std.os.Timespec { sec: 0, nsec: 0 }, modified: std.os.Timespec { sec: 0, nsec: 0 },
+    } })
+    head.push_bytes(digest(data)?)
+    client.send(head)?
+    assert byte(mut client)? == 1
+}
+
+priv fn batch_receiver(queue: std.sync.Channel<link.Stream>, dir: std.os.DirFd, w: Writers, entered: std.sync.WaitFlag,
+    release: std.sync.WaitFlag, deny: bool) -> u8 needs { std.sys.Net, std.os.Libc, Native, std.tasks.Tasks }
+{
+    let .Ok(s) = move queue.try_recv() else { return 0 }
+    defer s.close()
+    provide { HoldPublisher(std.perf.thread_id(), entered, release, deny) } {
+        if (byte(mut s) ?? 0) != BATCH { return 0 }
+        let limits = Limits {}
+        let outcome: Option<u8> = try {
+            receive_batches(mut s, dir, mut limits, 1, w, "test-device") catch {
+                Error.Denied => 7,
+                Error.Mismatch => 8,
+                _ => ?,
+            }
+        }
+        outcome ?? 0
+    }
+}
+
+priv fn batch_test_file(dir: std.os.DirFd, name: [u8], value: [u8]) -> bool
+    needs { std.os.Libc, Native } fails { Error, std.os.Errno }
+{
+    let file = open_regular(dir, name, info(dir, name)?)?
+    defer std.os.close_quiet(move file)
+    std.bytes.eq(read_block(file, 0, value.len())?, value)
+}
+
+priv fn batch_sender(mut client: link.Stream, dir: std.os.DirFd, entered: std.sync.WaitFlag,
+    release: std.sync.WaitFlag, mode: u8)
+    needs { std.sys.Net, std.os.Libc, Native } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    batch_offer(mut client, b"first", b"x")?
+    client.send(b"x")?
+    expect(mut client, DONE)?
+    client.send([COMMIT])?
+    assert std.sync.WaitFlag.wait_timeout(entered, 5_000_000_000)
+    batch_offer(mut client, b"second", b"y")?
+    client.send(if mode == 2 { b"!" } else { b"y" })?
+    assert existing(dir, b"first")?.is_none()
+    assert existing(dir, b"second")?.is_none()
+    std.sync.WaitFlag.notify_all(release)
+    if mode == 0 {
+        expect(mut client, DONE)?
+        assert batch_test_file(dir, b"first", b"x")?
+        assert existing(dir, b"second")?.is_none()
+        client.send([COMMIT, COMMIT])?
+    } else {
+        let extra = std.bytes.Bytes.new()
+        let _ = client.read(mut extra, 1) catch {
+            std.sys.IoError { kind: .UnexpectedEof, .. } => return,
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+priv fn batch_overlap_test(mode: u8)
+    needs { std.sys.Net, std.sys.Unix, std.os.Libc, Native, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let base = std.os.DirFd.open_dir_nofollow(".")?
+    defer base.close_quiet()
+    let name = fixture_path()?
+    base.mkdir_at_bytes(name, 0o700)?
+    defer { base.unlink_at_bytes(name, std.os.AT_REMOVEDIR) ?? () }
+    let dir = base.open_dir_at_nofollow_bytes(name)?
+    defer dir.close_quiet()
+    defer { dir.unlink_at_bytes(b"first", 0) ?? (); dir.unlink_at_bytes(b"second", 0) ?? () }
+    let entered = std.sync.WaitFlag.new()
+    let release = std.sync.WaitFlag.new()
+    defer entered.close()
+    defer release.close()
+    let w = Writers.new()
+    defer w.close()
+    let (client, host) = link.pair()?
+    defer client.close()
+    let queue = std.sync.Channel.new<link.Stream>(1)
+    defer queue.close_drain { move extra => extra.close() }
+    match move queue.try_send(move host) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); fail Error.Busy },
+    }
+    scope {
+        let worker = fork { batch_receiver(queue, dir, w, entered, release, mode == 1) }
+        let sent: Option<()> = try batch_sender(mut client, dir, entered, release, mode)
+        std.sync.WaitFlag.notify_all(release)
+        client.finish() ?? ()
+        let received = worker.join_ok()
+        assert sent.is_some()
+        assert received == if mode == 0 { COMMIT } else if mode == 1 { 7 } else { 8 }
+    }
+    assert claim_folder_worker(w, "test-device")
+    drop_folder_worker(w, "test-device")
+    if mode == 1 { assert existing(dir, b"first")?.is_none() }
+    else { assert batch_test_file(dir, b"first", b"x")? }
+    if mode == 0 { assert batch_test_file(dir, b"second", b"y")? }
+    else { assert existing(dir, b"second")?.is_none() }
+}
+
+test "a second batch can travel before the previous batch is published, but cannot commit early" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live, std.tasks.PoolTasks } {
+        batch_overlap_test(0)?
+    }
+}
+
+test "a publishing failure refuses the next batch without saving either file" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live, std.tasks.PoolTasks } {
+        batch_overlap_test(1)?
+    }
+}
+
+test "a corrupt lookahead does not cancel the previous committed batch" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live, std.tasks.PoolTasks } {
+        batch_overlap_test(2)?
+    }
+}
+
+priv fn planned(name: [u8], size: u64) -> Batch {
+    let entry = Entry { name: bytes(name), size, mode: 0o600, times: std.os.FileTimes {
+        access: std.os.Timespec { sec: 0, nsec: 0 }, modified: std.os.Timespec { sec: 0, nsec: 0 },
+    } }
+    Batch { entries: [Incoming { entry, sum: buffer(32), old: .None, data: buffer(0), wanted: false }], declared: size }
+}
+
+test "batch lookahead preserves the single-window payload bound and serializes possible aliases" {
+    let names = batch_names(planned(b"Before", 1))
+    assert can_overlap(names, GROUP * SMALL - 1, planned(b"after", 1))
+    assert !can_overlap(names, GROUP * SMALL, planned(b"after", 1))
+    assert !can_overlap(names, 0, planned(b"before", 1))
+    assert !can_overlap(names, 0, planned(b".SHH-PART-staging", 1))
+    assert !can_overlap(names, 0, planned(b"binary-\xff", 1))
+    assert !can_overlap(batch_names(planned(b"binary-\xff", 1)), 0, planned(b"after", 1))
+}
+
+test "a device can hold at most one helper and cannot block another from claiming the second" {
+    let writers = Writers.new()
+    defer writers.close()
+    assert claim_folder_worker(writers, "device-a")
+    assert !claim_folder_worker(writers, "device-a")
+    assert claim_folder_worker(writers, "device-b")
+    assert !claim_folder_worker(writers, "device-c")
+    drop_folder_worker(writers, "device-b")
+    assert !claim_folder_worker(writers, "device-a")
+    assert claim_folder_worker(writers, "device-c")
+    drop_folder_worker(writers, "device-a")
+    drop_folder_worker(writers, "device-c")
+}

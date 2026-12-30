@@ -111,7 +111,7 @@ priv fn dispatch(channel: std.sync.Channel<Dispatch>, peer: u64, attempt: u64, o
     claims: std.sync.Channel<ClaimQuery>, reply: std.sync.Channel<ClaimReply>, slot: u64,
     stream_id: u64, conflict_only: bool, wake: i32) -> Option<Listener>
     needs { std.sys.Net, std.sys.Process, std.os.Libc, std.os.EpollSys, forward.Posix, files.Native, term.Sys, std.sys.Fs,
-        std.sys.Random, std.sys.Clock } {
+        std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let job = channel.recv() ?? return .None
     let Dispatch { stream, decision } = move job
     // PoolTasks may fall back to running inline if a carrier cannot start.

@@ -30,7 +30,8 @@ priv layer Files(root_path: str, who: link.Principal): files.Grant needs { std.o
 
 priv fn handle(mut stream: link.Stream, request: link.Request, root: str, shell: str, limit: i32, children: std.sync.Channel<u32>, writers: files.Writers,
     attempt: files.Attempt, conflict_only: bool)
-    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random, files.Handover }
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random,
+        files.Handover, std.tasks.Tasks }
     fails { std.sys.IoError, forward.Error, handshake.Error, std.os.Errno, files.Error } {
     let principal = request.principal
     let _ = handshake.current(root, principal)?
@@ -381,7 +382,7 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                     } else { Decision.Deny { code: 503, message: "busy" } }
                 }
             }
-            if std.tasks.Tasks.carrier_limit() <= running.len() + 2 {
+            if std.tasks.Tasks.carrier_limit() <= running.len() + 2 + files.FOLDER_WORKERS {
                 stream.set_nonblocking(false) ?? ()
                 stream.refuse(503, "host busy; this attempt did not start") ?? ()
                 stream.close()
