@@ -10,6 +10,9 @@ pub shareable extern service Sys {
     priv fn account(mut buf: [u8], field: i32) -> i32 = "shh_term_account";
     priv fn unix(path: [u8], server: i32) -> i32 = "shh_term_unix";
     priv fn accept(listener: i32) -> i32 = "shh_term_accept";
+    priv fn peer_pid(fd: i32) -> i32 = "shh_term_peer_pid";
+    priv fn pin_process(pid: i32) -> i32 = "shh_term_pin_process";
+    priv fn peer_live(fd: i32, pin: i32) -> i32 = "shh_term_peer_live";
     priv fn nonblock(fd: i32) -> i32 = "shh_term_nonblock";
     priv fn close(fd: i32) -> i32 = "shh_term_close";
     priv fn end(fd: i32) -> i32 = "shh_term_end";

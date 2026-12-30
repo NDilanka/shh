@@ -327,6 +327,7 @@ priv fn run_registered(worker: link.Worker, shell: str, options: pty.SpawnOption
     if Sys.adopt() != 0 { return 255 }
     let wake = Sys.watch_children()
     if wake < 0 { return 255 }
+    if (try publish_control(worker, text)).is_err() { return 255 }
     let clock = std.time.Timer.start()
     let listener = Sys.unix(worker.socket, 1)
     if listener < 0 { return 255 }
