@@ -1,0 +1,209 @@
+namespace shh_install
+
+priv struct UnreadableClientPairing { priv file: str }
+
+priv struct RemoveVersions {
+    priv paths: Vec<str> = []
+    priv intents: Vec<str> = []
+}
+
+priv fn program_name(name: str) -> bool {
+    for allowed in BINARIES { if allowed == name { return true } }
+    false
+}
+
+priv fn inspect_versions(dir: std.os.BorrowedDirFd, uid: u32) -> RemoveVersions
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let plan = RemoveVersions {}
+    for entry in dir.list_dir()? {
+        let name = entry.name
+        if name.starts_with(".owner-") && hexadecimal(name[7..], 32) {
+            if read_link(dir, name, uid)? != .Some(".stage-${name[7..]}") { fail .ForeignInstall }
+            plan.intents.push(name.clone())
+            continue
+        }
+        let staged = name.starts_with(".stage-") && hexadecimal(name[7..], 32)
+        if staged {
+            if read_link(dir, ".owner-${name[7..]}", uid)? != .Some(name.clone()) { fail .ForeignInstall }
+        } else if !hexadecimal(name, 64) { fail .ForeignInstall }
+        let .Some(version) = dir_at(dir, name, uid, false, true)? else { fail .Unsafe }
+        defer std.os.DirFd.close_quiet(move version)
+        let v = version.borrow_dir()
+        let entries = v.list_dir()?
+        if !staged && entries.len() != 4 { fail .ForeignInstall }
+        for item in entries {
+            if !program_name(item.name) && item.name != MANIFEST { fail .ForeignInstall }
+            let fd = secure_file(v, item.name, uid, if item.name == MANIFEST { 0o600 } else { 0o500 })?
+            std.os.close_quiet(move fd)
+        }
+        if !staged {
+            let manifest = small_text(v, MANIFEST, uid, 0o600, 512) catch { _ => fail Failure.ForeignInstall }
+            if std.enc.hex_str(std.crypto.sha256(manifest)) != name { fail .ForeignInstall }
+            let _ = checksums(manifest) catch { _ => fail Failure.ForeignInstall }
+        }
+        plan.paths.push(name.clone())
+    }
+    move plan
+}
+
+priv fn remove_versions(dir: std.os.BorrowedDirFd, plan: RemoveVersions) needs { std.os.Libc, std.sys.Random }
+    fails { Failure, std.os.Errno } {
+    for name in plan.paths {
+        let stage = if name.starts_with(".stage-") { name.clone() } else {
+            // A retry can recognize a partially deleted stage, but not a partial version.
+            let stage = stage_owner(dir, nonce()?)?
+            dir.rename_at_bytes(name, dir, stage)?
+            sync_dir(dir)?
+            move stage
+        }
+        let version = dir.open_dir_at_nofollow(stage)?
+        defer std.os.DirFd.close_quiet(move version)
+        for entry in version.list_dir()? {
+            if !program_name(entry.name) && entry.name != MANIFEST { fail .Collision }
+            version.unlink_at(entry.name, 0)?
+        }
+        dir.unlink_at(stage, std.os.AT_REMOVEDIR)?
+        sync_dir(dir)?
+        dir.unlink_at(".owner-${stage[7..]}", 0)?
+    }
+    for intent in plan.intents {
+        if (stat_at(dir, intent)?).is_some() { dir.unlink_at(intent, 0)? }
+    }
+    sync_dir(dir)?
+}
+
+priv fn alias_file(name: str) -> bool {
+    name.starts_with("alias-") && name.ends_with(".cbor") && name.len() > 11 &&
+        pairing.valid_alias(name[6..name.len() - 5])
+}
+
+priv fn checked_client_records(base: std.os.BorrowedDirFd, uid: u32) -> Vec<str>
+    needs { std.os.Libc } fails { Failure, std.os.Errno, UnreadableClientPairing } {
+    let .Some(dir) = dir_at(base, ".shh", uid, false, true)? else { return [] }
+    defer std.os.DirFd.close_quiet(move dir)
+    let pinned = dir.borrow_dir()
+    let names: Vec<str> = []
+    for item in pinned.list_dir()? {
+        if !alias_file(item.name) { fail .Unsafe }
+        let alias = item.name[6..item.name.len() - 5]
+        let data = small_bytes(pinned, item.name, uid, 0o600, pairing.MAX_CLIENT_BYTES) catch {
+            _ => fail UnreadableClientPairing { file: item.name.clone() },
+        }
+        let _ = pairing.decode_client(alias, data.view_of()) catch {
+            _ => fail UnreadableClientPairing { file: item.name.clone() },
+        }
+        names.push(item.name.clone())
+    }
+    move names
+}
+
+priv fn forget_client(base: std.os.BorrowedDirFd, uid: u32, names: Vec<str>)
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let state = dir_at(base, ".shh", uid, false, true)?
+    match move state {
+        .None => if !names.is_empty() { fail .Unsafe },
+        .Some(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            let pinned = dir.borrow_dir()
+            let found = pinned.list_dir()?
+            if found.len() != names.len() { fail .Unsafe }
+            for item in found { if !names.contains(item.name) { fail .Unsafe } }
+            for name in names { pinned.unlink_at(name, 0)? }
+            sync_dir(pinned)?
+        },
+    }
+}
+
+priv fn check_legacy_host(state: std.os.BorrowedDirFd, uid: u32) needs { std.os.Libc } fails { Failure } {
+    // Newer daemons can use the same path for a different registry format.
+    let data = small_text(state, "host.json", uid, 0o600, 4_194_304) catch { _ => fail Failure.HostRegistry }
+    let doc = std.json.Doc.parse(data) catch { _ => fail Failure.HostRegistry }
+    let root = doc.root()
+    if !root.is_object() || root.len() != 5 { fail .HostRegistry }
+    let machine = root.get("machine") ?? fail Failure.HostRegistry
+    let host = root.get("host") ?? fail Failure.HostRegistry
+    let port = root.get("port") ?? fail Failure.HostRegistry
+    let devices = root.get("devices") ?? fail Failure.HostRegistry
+    let offers = root.get("offers") ?? fail Failure.HostRegistry
+    if !machine.is_object() || machine.len() != 2 || !host.is_str() ||
+        (port.as_u64() ?? 65536) > 65535 || !devices.is_array() || !offers.is_array() { fail .HostRegistry }
+    let seed = machine.get("seed") ?? fail Failure.HostRegistry
+    let der = machine.get("der") ?? fail Failure.HostRegistry
+    if !seed.is_array() || !der.is_array() { fail .HostRegistry }
+}
+
+priv fn forget_pairings(base: std.os.BorrowedDirFd, home: str, uid: u32, clients: Vec<str>)
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let .Some(state) = dir_at(base, ".shhd", uid, false, true)? else { fail .Unsafe }
+    defer std.os.DirFd.close_quiet(move state)
+    let present = false
+    for row in state.list_dir()? {
+        if row.name == "host.json" {
+            present = true
+        } else if !(row.name is "shhd.lock" | "identity.lock" | "registry.lock" | "commands" | "sessions" | "terminal-ids") {
+            fail .Unsafe
+        }
+    }
+    let host_identity: Option<std.os.Fd> = if present { .Some(private_lock("$home/.shhd/identity.lock", uid)?) }
+        else { .None }
+    defer { match move host_identity { .Some(fd) => std.os.close_quiet(move fd), .None => () } }
+    if (stat_at(base, ".shhd.epoch")?).is_some() { fail .HostEpoch }
+    if present { check_legacy_host(state.borrow_dir(), uid)? }
+    forget_client(base, uid, clients)?
+    if present {
+        state.unlink_at("host.json", 0)?
+        sync_dir(state.borrow_dir())?
+    }
+}
+
+priv fn remove_install(home: str, uid: u32, forget: bool)
+    needs { std.os.Libc, std.sys.Random } fails { Failure, std.os.Errno, UnreadableClientPairing } {
+    let base = open_home(home, uid)?
+    defer std.os.DirFd.close_quiet(move base)
+    let b = base.borrow_dir()
+    let .Some(root) = store(b, uid, false)? else { fail .Missing }
+    defer std.os.DirFd.close_quiet(move root)
+    let lock = private_lock("$home/.shh-install.lock", uid)?
+    defer std.os.close_quiet(move lock)
+    let prior = known_shim(b, home, uid)?
+    let clients: Vec<str> = if forget { checked_client_records(b, uid)? } else { [] }
+    let host = offline_host(b, home, uid)?
+    defer std.os.close_quiet(move host)
+    let .Some(dir) = dir_at(root.borrow_dir(), "versions", uid, false, true)? else { fail .Missing }
+    defer std.os.DirFd.close_quiet(move dir)
+    let versions = inspect_versions(dir.borrow_dir(), uid)?
+    let active = current(root.borrow_dir(), uid)?
+    if active is .Some(id) && !versions.paths.contains(id) { fail .ForeignInstall }
+    let stale: Vec<str> = []
+    let intents: Vec<str> = []
+    for row in root.list_dir()? {
+        let name = row.name
+        if name is "current" | "format" | "versions" { continue }
+        let .Some(target) = read_link(root.borrow_dir(), name, uid)? else { fail .ForeignInstall }
+        let .Some(id) = parse_target(target) catch { _ => fail Failure.ForeignInstall } else { fail .ForeignInstall }
+        if !versions.paths.contains(id) { fail .ForeignInstall }
+        if name.starts_with(".switch-owner-") && hexadecimal(name[14..], 32) {
+            intents.push(name.clone())
+        } else if name.starts_with(".current-") && hexadecimal(name[9..], 32) {
+            if read_link(root.borrow_dir(), ".switch-owner-${name[9..]}", uid)? != .Some(target.clone()) {
+                fail .ForeignInstall
+            }
+            stale.push(name.clone())
+        } else { fail .ForeignInstall }
+    }
+    if forget { forget_pairings(b, home, uid, clients)? }
+    if prior.is_some() {
+        let .Some(bin) = bin_dir(b, uid, false)? else { fail .Unknown }
+        defer std.os.DirFd.close_quiet(move bin)
+        bin.unlink_at("shh", 0)?
+        sync_dir(bin.borrow_dir())?
+    }
+    if active.is_some() {
+        root.unlink_at("current", 0)?
+    }
+    for link in stale { root.unlink_at(link, 0)? }
+    sync_dir(root.borrow_dir())?
+    for link in intents { root.unlink_at(link, 0)? }
+    sync_dir(root.borrow_dir())?
+    remove_versions(dir.borrow_dir(), versions)?
+}

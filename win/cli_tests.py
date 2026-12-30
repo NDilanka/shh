@@ -12,8 +12,8 @@ import tempfile
 client = Path(sys.argv[1]).resolve(strict=True)
 
 
-def invoke(*args, expected=255):
-    p = subprocess.run([client, *args], input=b"", capture_output=True, timeout=5)
+def invoke(*args, expected=255, env=None):
+    p = subprocess.run([client, *args], input=b"", capture_output=True, timeout=5, env=env)
     assert p.returncode == expected, (args[0], p.returncode)
     return p
 
@@ -28,9 +28,16 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
         assert b"lab is not paired" in invoke("cp", "lab:file", path).stderr
     for path in ("C:relative", "X:", r"\\server\share", "also:remote"):
         assert b"Nothing sent." in invoke("cp", path, "lab:file").stderr
-    for args in [("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab")]:
+    for args in [("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab"),
+                 ("--tool", "lab", "true")]:
         disabled = invoke(*args)
         assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
+    no_home = dict(os.environ, SHH_BIND="not an address")
+    no_home.pop("HOME", None)
+    for args in [("import",), ("import", "lab"), ("pair", "lab", "--confirm-address", "127.0.0.1")]:
+        disabled = invoke(*args, env=no_home)
+        assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
+    assert b"not paired" in invoke("import", "--", "true").stderr
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr
     assert b"descriptor" in invoke("--result-fd", "2147483647", "lab", "true").stderr
     invalid = invoke("--request", "a" * 32, "--result-fd", "999", "lab", "--", "echo", "test")
@@ -63,4 +70,4 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     job = json.loads(receipt)
     assert re.fullmatch("[0-9a-f]{32}", job["id"]) and job["state"] == "connection"
     assert json.loads(invoke("status", "lab", job["id"]).stdout) == job
-    print("Native help, copy paths, disabled comparison and forwarding, refusals and result descriptor passed")
+    print("Native help, copy paths, disabled modes, refusals and result descriptor passed")

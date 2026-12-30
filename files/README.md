@@ -33,6 +33,13 @@ It kills both endpoints at seeded offsets, damages the partial, invokes the
 same copy, then compares every byte. It also checks changed sources,
 concurrent writes, permission failures and attempts to redirect a copy.
 
+To check that a second enrolled device can copy a file and run a command
+while the daemon publishes a large folder from the first device, build
+`remote.main` as `shh` and `remote.service.main` as `shhd` in the same
+directory, then run `python3 -B files/test_folder_fairness.py --build
+/path/to/build --scratch /path/to/scratch`. This Linux fixture uses the
+paired CLI test dependencies documented in [cli/README.md](../cli/README.md).
+
 ## Check an uncertain regular-file copy
 
 `shh cp --check SOURCE DEST` compares current **contents** once. It never
@@ -140,6 +147,16 @@ its `cp --check` test dispatcher independently of the paired CLI build.
   Files up to 64 KiB within directories are batched in groups of at most
   256. The sender checks path identity, size and nanosecond mtime/ctime
   before the commit record. A directory scan is not a filesystem snapshot.
+  The receiver can take the next batch while publishing the previous
+  committed batch in the same directory. It joins that publication before
+  sending the next `DONE` or moving on to a directory entry of another kind.
+  The two batches together hold at most one original batch of payload
+  (16 MiB). Potential leaf aliases, staging names and non-ASCII names take
+  the serial path. The daemon allows two additional publication workers,
+  at most one per authenticated device. A copy that cannot claim a worker
+  publishes serially without waiting for another device. Each file keeps
+  the same verification, flush and rename order. The wire framing is
+  unchanged.
 
 ## Windows client integration
 
@@ -193,6 +210,8 @@ and to the network loop. Call `writers.close()` after they exit. Supply
 `files.Attempt { connection, stream, handler }` from the transport; the
 handler ID must be nonzero and never reused in this daemon. The loop
 adapter, not file code, owns authentication, freshness and cancellation.
+Wire `std.tasks.Tasks` for `files.run` and the file handlers, and reserve
+`files.FOLDER_WORKERS` additional carriers in daemon admission accounting.
 
 - Version 2 changes both endpoints. Refuse an older opener with 426, before
   any writes. A newer client refused by an old host may see 403 instead:

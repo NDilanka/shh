@@ -61,15 +61,30 @@ priv struct Slot {
 /// Shared for the daemon lifetime. No descriptor operation or wait under this lock.
 pub struct Writers {
     priv slots: std.sync.Mutex<Vec<Slot>>,
+    priv folder_workers: std.sync.Mutex<Set<str>>,
 }
 
 pub fn Writers.new() -> Writers {
-    Writers { slots: std.sync.Mutex.new<Vec<Slot>>([]) }
+    Writers { slots: std.sync.Mutex.new<Vec<Slot>>([]), folder_workers: std.sync.Mutex.new<Set<str>>(Set.new()) }
 }
 
 pub fn Writers.close(move w: Writers) {
-    let Writers { slots } = move w
+    let Writers { slots, folder_workers } = move w
     let _ = slots.into_inner()
+    let _ = folder_workers.into_inner()
+}
+
+/// Reserve this many optional directory publication carriers at the daemon.
+pub const FOLDER_WORKERS: u64 = 2
+
+priv fn claim_folder_worker(w: Writers, device: str) -> bool {
+    w.folder_workers.with { mut active =>
+        if active.len() >= FOLDER_WORKERS || active.contains(device) { false } else { active.insert(device.clone()) }
+    }
+}
+
+priv fn drop_folder_worker(w: Writers, device: str) {
+    w.folder_workers.with { mut active => let _ = active.remove(device) }
 }
 
 priv fn identical(a: Attempt, b: Attempt) -> bool {

@@ -11,10 +11,11 @@ priv fn truncated_offer(mut peer: link.Stream, mode: u32) needs { std.sys.Net } 
     peer.finish()?
 }
 
-priv fn refuses_alias(path: str, cwd: str) -> bool needs { winfiles.Native, std.os.Libc } {
+priv fn refuses_alias(path: str, cwd: str) -> bool
+    needs { winfiles.Native, std.os.Libc } fails { winfiles.Error, std.os.Errno } {
     let found = winfiles.resolve(path, .Send, cwd) catch {
         winfiles.Error.CaseAlias => return true,
-        _ => return false,
+        _ => ?,
     }
     winfiles.close_path(move found)
     false
@@ -38,10 +39,10 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         assert written == 3
 
         if supplied != parent {
-            assert refuses_alias("$supplied\\source.bin", cwd)
-            assert refuses_alias("source.bin", supplied)
+            assert refuses_alias("$supplied\\source.bin", cwd)?
+            assert refuses_alias("source.bin", supplied)?
         }
-        assert refuses_alias("$parent\\source.BIN", cwd)
+        assert refuses_alias("$parent\\source.BIN", cwd)?
 
         let send = files.parse_windows(source, b"lab:dir/item")?
         let (upload, ended) = link.pair()?

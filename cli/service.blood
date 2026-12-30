@@ -3,7 +3,14 @@ namespace remote.service
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.EpollSys, handshake.OpenSSL, quic.Native, forward.Posix, term.Sys,
         files.Native, std.tasks.PoolTasks, remote.Mask, remote.Reaper } {
+        let args = if std.os.target() is .Linux {
+            let .Some(words) = remote.linux_arguments() else {
+                std.sys.Stdio.eprintln("shhd: invalid UTF-8 in arguments. Nothing changed.")
+                return 255
+            }
+            move words
+        } else { std.os.args() }
         let _ = remote.Mask.umask(0o077)
-        remote.daemon(std.os.args())
+        remote.daemon(args)
     }
 }

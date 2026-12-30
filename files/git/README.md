@@ -8,20 +8,21 @@ check the remote ref before deciding whether to push again.
 
 ## Use the command directly
 
-With the paired `shh` command on PATH, Git's scp-style syntax uses one shell
-command. The variant `simple` avoids probing SSH-specific options.
+Use a paired `shh` with explicit `--tool` support. Git's scp-style syntax
+passes one shell command. Git can probe locally and request protocol v2;
+set `GIT_SSH_VARIANT=simple` only when intentionally avoiding that probe.
 
 ```sh
-GIT_SSH_VARIANT=simple GIT_SSH_COMMAND=shh git clone box:project.git
-GIT_SSH_VARIANT=simple git -C project -c core.sshCommand=shh fetch origin
-GIT_SSH_VARIANT=simple git -C project -c core.sshCommand=shh push origin HEAD
-rsync -ais -e shh ./data/ box:backup/
+GIT_SSH_COMMAND="shh --tool" git clone box:project.git
+git -C project -c core.sshCommand="shh --tool" fetch origin
+git -C project -c core.sshCommand="shh --tool" push origin HEAD
+rsync -ais -e "shh --tool" ./data/ box:backup/
 ```
 
-Do not quote Git's shell command a second time. For rsync use the SSH-style
-shell path, not `shh box -- ...`: rsync passes multiple remote words. The
-command dispatcher joins them with one space. `-s` protects the remote paths
-by sending them over the rsync protocol.
+Do not quote Git's shell command a second time. Give rsync `shh --tool` as
+one `-e` argument. The dispatcher joins rsync's remote words once with
+spaces. `-s` protects the remote paths by sending them over the rsync
+protocol. Plain `rsync -e shh` is not the tool interface.
 
 ## Use `shh://`
 
@@ -81,14 +82,34 @@ directory; rsync excludes this name from the source. It copies regular files,
 permissions, modification times, directories and symlinks, without deleting
 unrelated entries. Checking contents costs extra reads. These are rsync
 features, not a new delta algorithm: an expert using the same options on
-another transport can get the same behavior. Use `rsync -e shh` directly for
-other layouts and options.
+another transport can get the same behavior. Use `rsync -e "shh --tool"`
+directly for other layouts and options.
+
+## Linux ZIP staging
+
+Build the helper once from the same revision as the packaged client. In
+the fresh release staging directory, stage all three as executable regular
+files so extraction doesn't depend on symlink support. No system install:
+
+```sh
+blood build files.git.main -o build/git-remote-shh
+install -m 0755 build/git-remote-shh build/git-shh-push
+install -m 0755 build/git-remote-shh build/shh-sync
+sha256sum build/git-remote-shh build/git-shh-push build/shh-sync
+```
+
+Include those paths in `SHA256SUMS` with the other payload files. Verify
+the hashes and executable modes again after a fresh extraction. Require
+paired `--tool` support before shipping `shh-sync`. Do not bundle the
+fixture, SSH credentials, Git or rsync; users need Git or rsync installed
+on the relevant endpoints. `git-remote-shh` and `git shh-push` still use
+literal `shh alias -- program path`, not `--tool`.
 
 ## Reproduce the local checks
 
 From the checkout root with Blood 0.0.26, Python 3, Git and rsync installed.
 The `forward` fixture supplies the ordinary command stream. The driver creates
-its own temporary home and a test-only dispatcher for the `box` alias. It
+its own temporary home and a test-only dispatcher for the `fixture` alias. It
 copies a public commit from the checkout into a private bare repository,
 pushes a large random blob under a tag, then checks the remote blob, the
 checkout, all mirror refs and the resulting files after three rsync runs.
@@ -106,11 +127,10 @@ blood check files/git/
 blood lint files/git/
 blood build files.git.main -o ./git-remote-shh
 blood build forward.local.main -o ./exec-local
-python3 files/test_tools.py --exec-local ./exec-local --helper ./git-remote-shh --mib 128
+python3 files/encrypted/loopback.py python3 files/test_tools.py --exec-local ./exec-local --helper ./git-remote-shh --mib 128
 ```
 
-For the encrypted test, the paired alias must refer to the **same local
-machine and user**, with access to the throwaway test directory by absolute
-path. Run the same driver with `--shh /absolute/path/to/shh --alias box`
-instead of `--exec-local ./exec-local`. Use only test credentials configured
-independently of the driver's temporary HOME.
+To exercise the same paths over QUIC, build `forward.encrypted.main` instead
+of `forward.local.main` and pass that binary to `--exec-local`. The driver
+still uses a test-only alias and synthetic repositories, not paired CLI
+proof.

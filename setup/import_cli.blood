@@ -1,0 +1,88 @@
+namespace shh_setup
+
+priv fn import_fail(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("shh: $message")
+    255
+}
+
+priv fn show_hint(row: Candidate, status: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = row.hint
+    let user = if h.ssh_user.is_empty() { "(SSH default)" } else { h.ssh_user.clone() }
+    std.sys.Stdio.write_out("${h.name}: $status. SSH address: ${h.address}. SSH user: $user. SSH port: ${h.ssh_port}.\n")?
+    if !row.ignored.is_empty() {
+        let ignored = std.text.join(row.ignored, ", ")
+        std.sys.Stdio.write_out("  Ignored: $ignored.\n")?
+    }
+}
+
+pub fn import_settings(home: str, name: str) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Random } {
+    if std.os.target() != .Linux { return import_fail("SSH import is available on Linux only. Nothing changed.") }
+    let config = ssh_config(home) catch {
+        ImportError.TooLarge => return import_fail("SSH settings file is too large. Nothing changed."),
+        ImportError.UnsafePath | ImportError.Unreadable | ImportError.BadHint | ImportError.Exists |
+            ImportError.Unknown | std.os.Errno { .. } =>
+            return import_fail("cannot read ~/.ssh/config safely. Check ownership and permissions. Use a regular file with no symbolic links. Nothing changed."),
+    }
+    let .Some(text) = config else { return import_fail("no ~/.ssh/config found. Nothing changed.") }
+    let rows = candidates(text) catch {
+        ParseError.Size => return import_fail("SSH settings exceed the size or count limits. Nothing changed."),
+        ParseError.HostRule(line) | ParseError.Syntax(line) =>
+            return import_fail("cannot read SSH settings at line $line. Nothing changed."),
+    }
+    if name.is_empty() {
+        if rows.is_empty() {
+            std.sys.Stdio.write_out("No literal Host names found. SHH does not read included files. Nothing changed.\n") ?? return 255
+            return 0
+        }
+        for row in rows {
+            if !row.unsupported.is_empty() {
+                std.sys.Stdio.write_out("${row.hint.name}: not available. ${row.unsupported}\n") ?? return 255
+            } else {
+                show_hint(row, "available to import") ?? return 255
+            }
+        }
+        std.sys.Stdio.write_out("Nothing changed. Choose one with shh import NAME. Importing does not pair it.\n") ?? return 255
+        return 0
+    }
+    for row in rows {
+        if row.hint.name != name { continue }
+        if !row.unsupported.is_empty() { return import_fail("$name was not imported. ${row.unsupported} Nothing changed.") }
+        save_hint(home, row.hint) catch {
+            ImportError.Exists => return import_fail("$name already has an import hint. Nothing changed."),
+            ImportError.Unknown => return import_fail("could not confirm whether the hint for $name was saved. No pairing or SSH settings changed."),
+            ImportError.UnsafePath | ImportError.Unreadable | ImportError.TooLarge | ImportError.BadHint |
+                std.os.Errno { .. } =>
+                return import_fail("could not save the hint for $name. Check ownership and permissions of ~/.shh-imports. No pairing or SSH settings changed."),
+        }
+        show_hint(row, "saved a hint, not a pairing") ?? return import_fail("saved the hint, but could not display it. SSH settings did not change.")
+        std.sys.Stdio.write_out("SSH settings did not change. The invitation supplies the SHH port. SHH uses the account running SHH on the host. Pair with shh pair $name.\n") ?? return 255
+        return 0
+    }
+    import_fail("no literal Host named $name. Nothing changed. Run shh import to see available names.")
+}
+
+pub fn pairing_hint(hint: HostHint, address: str, confirmation: str) -> bool needs { std.sys.Stdio } {
+    let expected = try std.sys.SocketAddr.parse_ip(hint.address, 0)
+    if expected is .Ok(ip) {
+        let matches = match try std.sys.SocketAddr.parse_ip(address, 0) {
+            .Ok(actual) => actual == ip,
+            .Err(_) => false,
+        }
+        if !matches {
+            std.sys.Stdio.eprintln("shh: SSH saved ${hint.address}, but the invitation says $address. Nothing sent. Get an invitation for the saved IP address.")
+            return false
+        }
+        if !confirmation.is_empty() && confirmation != address {
+            std.sys.Stdio.eprintln("shh: the invitation uses $address, not the address you confirmed. Nothing sent. Check the invitation and pair without --confirm-address.")
+            return false
+        }
+    } else if confirmation != address {
+        std.sys.Stdio.eprintln("shh: SSH saved the name ${hint.address}. The invitation says $address. Nothing sent. Check both on the host. If they are the same machine, use shh pair ${hint.name} --confirm-address $address.")
+        return false
+    }
+    if !hint.ssh_user.is_empty() {
+        std.sys.Stdio.eprintln("shh: SSH used ${hint.ssh_user}. SHH uses the account running SHH on the host and could not check that account. Confirm it on the host.")
+    }
+    true
+}

@@ -30,7 +30,8 @@ priv layer Files(root_path: str, who: link.Principal): files.Grant needs { std.o
 
 priv fn handle(mut stream: link.Stream, request: link.Request, root: str, shell: str, limit: i32, children: std.sync.Channel<u32>, writers: files.Writers,
     attempt: files.Attempt, conflict_only: bool)
-    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random, files.Handover }
+    needs { std.sys.Net, std.sys.Process, std.os.Libc, forward.Posix, files.Native, term.Sys, std.sys.Fs, std.sys.Random,
+        files.Handover, std.tasks.Tasks }
     fails { std.sys.IoError, forward.Error, handshake.Error, std.os.Errno, files.Error } {
     let principal = request.principal
     let _ = handshake.current(root, principal)?
@@ -65,11 +66,11 @@ priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, now: u64,
 
 // A stalled worker must not block QUIC progress for other devices.
 priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>, wake: i32)
-    needs { std.os.Libc, std.os.EpollSys, std.sys.Fs, term.Sys } {
+    needs { std.os.Libc, std.os.EpollSys, std.sys.Fs, term.Sys, forward.Posix } {
     loop {
         let removal = requests.recv() ?? return
-        let result: Option<Vec<str>> = try { stop_terminals(root, removal) catch {
-            handshake.Error.Busy => [],
+        let result: Option<PendingRemoval> = try { finish_removal(root, removal) catch {
+            handshake.Error.Busy => PendingRemoval {},
             _ => ?,
         } }
         let generation = if result.is_some() { removal.generation } else { 0 }
@@ -381,7 +382,7 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
                     } else { Decision.Deny { code: 503, message: "busy" } }
                 }
             }
-            if std.tasks.Tasks.carrier_limit() <= running.len() + 2 {
+            if std.tasks.Tasks.carrier_limit() <= running.len() + 2 + files.FOLDER_WORKERS {
                 stream.set_nonblocking(false) ?? ()
                 stream.refuse(503, "host busy; this attempt did not start") ?? ()
                 stream.close()
@@ -446,15 +447,18 @@ priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
     for d in devices {
         if !d.pending { continue }
         let removal = link.Revocation { device: d.id.clone(), generation: d.generation }
-        let ids = stop_terminals(root, removal) catch {
+        let pending = finish_removal(root, removal) catch {
             handshake.Error.Busy => {
                 std.sys.Stdio.eprintln("shhd: access revoked; cleanup confirmation pending. A process may still be running.")
-                []
+                PendingRemoval {}
             },
             _ => ?,
         }
-        for id in ids {
+        for id in pending.terminals {
             std.sys.Stdio.eprintln("shhd: access revoked; terminal $id cleanup pending. A process may still be running.")
+        }
+        if pending.commands {
+            std.sys.Stdio.eprintln("shhd: access revoked; command cleanup pending. A process may still be running.")
         }
     }
     let config = quic.ServerConfig {

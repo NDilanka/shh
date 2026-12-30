@@ -2,7 +2,7 @@ namespace handshake
 
 priv fn reserve_alias(root: str, alias: str, record: [u8]) needs { std.os.Libc } fails { Error, std.os.Errno } {
     check_alias(alias)?
-    if record.is_empty() || record.len() > 16384 { fail .Refused }
+    if record.is_empty() || record.len() > pairing.MAX_CLIENT_BYTES { fail .Refused }
     directory(root, true)?
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
     let fd = std.os.open("$root/alias-$alias.cbor", flags, 0o600) catch { _ => fail Error.Refused }
@@ -16,7 +16,7 @@ priv fn reserve_alias(root: str, alias: str, record: [u8]) needs { std.os.Libc }
 priv fn read_alias(root: str, alias: str) -> Vec<u8> needs { std.os.Libc } fails { Error, std.os.Errno } {
     check_alias(alias)?
     directory(root, false)?
-    let .Some(data) = read_bytes("$root/alias-$alias.cbor", 16384)? else { fail .Refused }
+    let .Some(data) = read_bytes("$root/alias-$alias.cbor", pairing.MAX_CLIENT_BYTES)? else { fail .Refused }
     data.into_vec()
 }
 

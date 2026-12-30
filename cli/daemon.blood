@@ -107,6 +107,9 @@ Experiment only. Private test networks only.
                 for id in ids {
                     std.sys.Stdio.write_out("  terminal $id cleanup pending; a process may still be running\n") ?? return 255
                 }
+                if pending_commands(root, removal) {
+                    std.sys.Stdio.write_out("  command cleanup pending; a process may still be running\n") ?? return 255
+                }
             }
         }
         return 0

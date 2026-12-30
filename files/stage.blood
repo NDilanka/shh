@@ -1,7 +1,8 @@
 namespace files
 
 /// Supplied by the connection, bound to the granted root, direction and generation.
-pub service Grant {
+/// Consecutive directory batches may recheck the same live grant concurrently.
+pub shareable service Grant {
     fn root(principal: link.Principal, writing: bool) -> str fails { Error }
     fn check() fails { Error }
 }

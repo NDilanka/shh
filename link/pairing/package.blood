@@ -1,0 +1,4 @@
+Package {
+    name: "pairing"
+    deps: [Dep { name: "cbor", source: .Blood }]
+}

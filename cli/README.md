@@ -16,6 +16,14 @@ bash cli/check.sh
 
 The last line returns 255: **mybox is not paired. Nothing ran.** Check the name or use `shh pair mybox` with a pairing build. `shh` never treats a typo as a network address, falls back to SSH, or changes any SSH files. Build outputs stay in `build/`. Do not replace an installed `shh`; if the name is taken, use the explicit path.
 
+## Bring one SSH name over (Linux)
+
+Run `shh import` to list names from `~/.ssh/config`. This changes nothing. Run `shh import NAME` to save one hint in `~/.shh-imports`. It cannot replace a hint and does not pair the name. SHH does not read included files, keys, or the system SSH settings. It refuses symbolic links and unsafe or foreign-owned settings. It names ignored settings, such as `IdentityFile` and `ServerAliveInterval`, without opening their files. Host patterns and negations apply in file order. The first matching value wins for an address, user or port. `Match all` is supported; other `Match` rules can make the target uncertain. An active `Include`, `ProxyJump`, `ProxyCommand`, hostname expansion or an unknown setting can make a name unavailable. SHH does not try a different target instead.
+
+Run `shh pair NAME` with an invitation from the intended host. The address must match the imported IP. If the hint is a name rather than an IP, SHH shows both the name and the invitation's IP without looking up the name. Check both on the host. Only if they refer to the same machine, use `shh pair NAME --confirm-address IP`. The invitation supplies the SHH port; the SSH port is only for reference. SHH signs in as the account running SHH on the host. The invitation does not say which account that is, so check the account on the host. After pairing, only the saved pairing decides where to connect. Editing SSH settings cannot change it.
+
+`shh import` names this command. To run a literal command on a paired machine actually named `import`, use `shh import -- PROGRAM [ARG...]`. SSH import is not available in the Windows preview.
+
 ## Pair for a specific job
 
 Start `shhd --listen 127.0.0.1:0` as an ordinary account in a disposable environment. In another trusted console on the host run `shhd invite --allow exec`. Copy the whole invitation privately. On the client run `shh pair mybox` and paste at the hidden prompt. Never paste an invitation into a command line. It expires in five minutes, on first use or on daemon restart. There is no password or host-key question. An existing name cannot be replaced. If pairing was interrupted, check `shhd devices` before requesting another invitation.
@@ -46,11 +54,35 @@ Grant only the rights you need. `exec` and `terminal` are not confined to `--roo
 
 A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
 
+## Git, rsync and Ansible on Linux
+
+Use the explicit `--tool` mode on a paired alias with an `exec` grant. For ordinary Git, set `GIT_SSH_COMMAND='shh --tool'`. For rsync, use `rsync -s -e 'shh --tool' SOURCE mybox:DESTINATION`. [`git-remote-shh`, `git shh-push` and `shh-sync`](../files/git/README.md) are available in `build/` after `cli/check.sh`. They do not read SSH configuration or fall back to SSH.
+
+An accepted `ConnectTimeout` limits sign-in, not the running command. Unsupported routing, authentication, terminal and control options are refused before sending a command. Tool-mode commands are not tracked across invocations. If a reply is missing, check the host before repeating the command. The Windows preview does not offer tool mode.
+
+For Ansible on the private test network, use the built-in SSH connection plugin with an explicit replacement executable. In a private `ansible.cfg`, set:
+
+```ini
+[defaults]
+timeout = 10
+[ssh_connection]
+ssh_executable = /absolute/path/to/test/shh
+ssh_args = --tool -C -o ControlMaster=auto -o ControlPersist=60s
+usetty = False
+pipelining = True
+transfer_method = piped
+retries = 0
+```
+
+Use the paired alias in the inventory. The host needs Python for Python modules. Check the host account on the host: this tool mode cannot confirm an SSH username against the pairing. Keep `piped` to avoid separate SFTP or SCP executables, and do not use this profile for tasks that need a terminal. Compression and shared connections are not available. The private check `cli/tool_checks.py --rsync /path/to/rsync --ansible-site /path/to/site-packages` verifies the configured copy and then checks that repeating it changes nothing.
+
 ## Terminal cleanup
 
 `shh list mybox` reports `exited` when a matching durable stop record lets it retire the registration. `state unknown` means the worker did not answer and cleanup is not proved. A missing socket, a process exit, a reboot or an old worker without a receipt cannot establish that the worker and its jobs are gone. A worker ID is never reused. Keep the whole host state together, including the empty files in `terminal-ids`.
 
 On the host, `shhd remove DEVICE_ID` revokes access first. It returns 255 if cleanup cannot be confirmed. Check `shhd devices` for `cleanup pending` and affected terminal IDs. **A process may still be running.** The daemon retries cleanup, including before binding on restart. A valid but unconfirmed registration stays blocked for the removed device and unrelated devices cannot attach to it. Other authorized devices can still do their own work. Corrupt or unreadable registration data prevents startup.
+
+A plain command can outlive a daemon crash. If the device has a command ledger entry without a settled outcome, removal remains `cleanup pending` across restart. The ledger cannot tell whether that command is still alive, and this check cannot detect untracked work. Do not treat revocation, a missing process, or an unknown command result as proof that the work stopped.
 
 Before switching host versions, run the **candidate** `shhd terminal-workers --json` under the same host account. Accept the inventory only on exit 0 with one complete `{"workers":[...]}` JSON document. Busy or oversized registry snapshots fail without an inventory; interrupted output is not an inventory. The command releases the registry lock before probing workers or writing output. Known live workers report control and record versions, the executable path and its filesystem device/inode, and whether the candidate understands both versions. A worker that cannot be positively identified is `unknown`, not stopped. Do not remove old files while a live worker uses them or an unknown worker might, or assume this snapshot includes terminals created after it was taken. The command sends no terminal input, marks nothing stopped and does not change any registration.
 
@@ -92,6 +124,8 @@ An authenticated identity-store busy reply occurs before a work stream starts. S
 
 The client uses one 15-second sign-in budget, including saved-alias access, TLS and authentication retries. It does not impose a time limit on running work or carry the initial cutoff into recovery. On a sign-in timeout before a work request, it says nothing started; after a missing work reply, the result stays unknown. A pairing timeout is different: enrollment may already have committed, and the alias stays reserved. Check on the host before requesting another invitation.
 
+On Linux, use explicit `--tool` for [Git and rsync](../files/git/README.md). For example, `rsync -ais -e 'shh --tool' ./data/ mybox:backup/`. `-o ConnectTimeout=N` changes only the sign-in budget; zero keeps the default. Tool mode joins the command tail as shell text. For literal arguments and tracked results, use `shh NAME -- PROGRAM ARG...` instead. Neither mode falls back to SSH.
+
 An active download holds a local lock. A second download to that file exits 255 without writing to it. Let the original finish or stop it deliberately before retrying. The guarded upload and download protocol requires compatible versions at both ends.
 
 A device may keep up to 32 loopback listeners and the daemon up to 64. An idle listener does not hold a handler. The host allows at most 256 forwarded connections, and no single device can occupy more than 128. This preview still grants **one forwarding target per device**; it does not grant a range of remote ports.
@@ -105,6 +139,7 @@ python3 cli/end_to_end.py --check-isolation
 python3 cli/end_to_end.py --commands-only
 python3 cli/end_to_end.py
 python3 -B cli/check_registry.py
+python3 -B cli/check_command_cleanup.py
 python3 -B cli/check_capacity.py --jobs 96 --rounds 5
 blood build remote.slow.main -o build/slow
 python3 -B cli/check_net_load.py

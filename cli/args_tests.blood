@@ -27,6 +27,18 @@ test "literal argv, shell string and command receipts are separate" {
     }
 }
 
+test "SSH import takes one explicit name and pairing confirmation takes an address" {
+    assert parse(["import"]) is .Some(Command { host: "", action: .Import })
+    assert parse(["import", "dev-box"]) is .Some(Command { host: "dev-box", action: .Import })
+    assert parse(["import", "one", "two"]).is_none()
+    assert parse(["import", "../elsewhere"]).is_none()
+    assert parse(["import", "--", "true"]) is .Some(Command { host: "import", action: .Exec { .. } })
+    assert parse(["pair", "lab"]) is .Some(Command { host: "lab", action: .Pair("") })
+    assert parse(["pair", "lab", "--confirm-address", "127.0.0.1"]) is
+        .Some(Command { host: "lab", action: .Pair("127.0.0.1") })
+    assert parse(["pair", "lab", "--confirm-address"]).is_none()
+}
+
 test "exactly one copy endpoint is remote" {
     assert parse(["cp", "./a:b", "box:"]) is .Some(Command { host, .. }) && host == "box"
     assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"
