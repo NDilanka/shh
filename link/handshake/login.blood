@@ -94,39 +94,87 @@ pub fn lookup(root: str, alias: str) -> Login needs { ClientStore } fails { Erro
 
 pub fn dial(login: Login, local: std.sys.SocketAddr) -> quic.Client
     needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
+    dial_until(login, local, .None)?
+}
+
+priv fn explicit_deadline(deadline_ns: Option<u64>) -> Option<u64> {
+    if deadline_ns == .Some(0) { .None } else { deadline_ns }
+}
+
+priv fn check_sign_in_deadline(deadline_ns: Option<u64>) needs { std.sys.Clock } fails { Error } {
+    if deadline_ns is .Some(limit) && std.sys.Clock.now() >= limit { fail .TimedOut }
+}
+
+/// When supplied, the absolute monotonic deadline starts before alias lookup.
+pub fn dial_named(root: str, alias: str, local: std.sys.SocketAddr, deadline_ns: Option<u64>) -> quic.Client
+    needs { ClientStore, OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Error, quic.Error, std.sys.IoError } {
+    let limit = explicit_deadline(deadline_ns)
+    check_sign_in_deadline(limit)?
+    let login = lookup(root, alias) catch {
+        e => {
+            check_sign_in_deadline(limit)?
+            fail e
+        },
+    }
+    check_sign_in_deadline(limit)?
+    dial_until(login, local, limit)?
+}
+
+/// An explicit deadline bounds TLS, authentication and Busy retries before any feature stream.
+pub fn dial_until(login: Login, local: std.sys.SocketAddr, deadline_ns: Option<u64>) -> quic.Client
+    needs { OpenSSL, quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, quic.Error, std.sys.IoError } {
+    let limit = explicit_deadline(deadline_ns)
+    check_sign_in_deadline(limit)?
     let remote = private_address(login.host, login.port)?
     if local == std.sys.SocketAddr.unspecified(local.port()) || local == std.sys.SocketAddr.unspecified_v6(local.port()) {
         fail .Refused
     }
-    let deadline = std.sys.Clock.now() + 15_000_000_000
+    let deadline = limit ?? std.u64.saturating_add(std.sys.Clock.now(), 15_000_000_000)
     let cert = pem(false, login.der)?
     for attempt in 0u64..3u64 {
         let now = std.sys.Clock.now()
-        if now >= deadline { fail quic.Error.Timeout }
-        let wait_ms = (deadline - now) / 1_000_000
-        if wait_ms == 0 { fail quic.Error.Timeout }
+        if now >= deadline {
+            if limit.is_some() { fail .TimedOut }
+            fail quic.Error.Timeout
+        }
         let cfg = quic.ClientConfig {
             local, server_name: "shhd.invalid", alpn: ["shh/1"], ca_pem: .Some(cert.clone()),
-            transport: quic.TransportConfig {
-                max_idle_timeout_ms: 180000, keep_alive_ms: 5000,
-                handshake_timeout_ms: std.num.min(wait_ms, 10_000),
+            transport: quic.TransportConfig { max_idle_timeout_ms: 180000, keep_alive_ms: 5000 },
+        }
+        let client = quic.Client.connect_until(remote, cfg, .Some(deadline)) catch {
+            e => {
+                check_sign_in_deadline(limit)?
+                fail e
             },
         }
-        let client = quic.Client.connect(remote, cfg)?
         let accepted: bool = try {
+            check_sign_in_deadline(limit)?
             authenticate_until(mut client, login.der, login.seed, login.invite, deadline)?
+            check_sign_in_deadline(limit)?
             true
         } catch {
             Error.Busy => false,
-            e => { client.destroy(); fail e },
+            e => {
+                client.destroy()
+                check_sign_in_deadline(limit)?
+                fail e
+            },
         }
         if accepted { return move client }
         client.close(0, "busy")
+        check_sign_in_deadline(limit)?
         if attempt == 2 { fail .Busy }
-        let jitter = (random_key()?.byte(0) % 16).to_i64()
-        let delay = if attempt == 0 { 25 + jitter } else { 75 + jitter }
-        if std.sys.Clock.now() + delay.to_u64() * 1_000_000 >= deadline { fail .Busy }
-        std.sys.Clock.sleep(std.time.millis(delay))
+        let jitter = (random_key()?.byte(0) % 16).to_u64()
+        let delay_ns = (if attempt == 0 { 25 + jitter } else { 75 + jitter }) * 1_000_000
+        let before_retry = std.sys.Clock.now()
+        if before_retry >= deadline {
+            if limit.is_some() { fail .TimedOut }
+            fail .Busy
+        }
+        let remaining = deadline - before_retry
+        if limit.is_none() && delay_ns >= remaining { fail .Busy }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(delay_ns, remaining)))
     }
     fail .Busy
 }

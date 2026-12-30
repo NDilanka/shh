@@ -295,7 +295,43 @@ def identity_busy(host, client, stack, device, daemon, listen):
                 "startup contention did not report no service")
 
 
-def exercise(host, client, stack, commands_only, seconds, busy_identity):
+def sign_in_deadline(host, client, stack, daemon, serve, port):
+    stop(daemon)
+    with network(host.pid):
+        held = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+        held.bind((HOST, port))
+    request = secrets.token_hex(16)
+    with tempfile.TemporaryFile() as result:
+        fd = result.fileno()
+        started = time.monotonic()
+        silent = client.start("--request", request, "--result-fd", str(fd), "mybox", "printf once > after-deadline",
+                              stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, pass_fds=(fd,))
+        stack.callback(stop, silent)
+        out, err = silent.communicate(timeout=17)
+        elapsed = time.monotonic() - started
+        result.seek(0)
+        require(silent.returncode == 255 and not out and b"Nothing started. Try again." in err
+                and json.load(result) == {"id": request, "state": "connection"} and elapsed <= 16,
+                "silent sign-in did not produce bounded no-start status")
+        require(select.select([held], [], [], 1)[0], "no attempt reached the silent UDP peer")
+        held.close()
+        require(not (host.home / "after-deadline").exists(), "sign-in timeout launched work")
+        print(f"Silent peer: sign-in returned after {elapsed:.3f}s; no command sent.", flush=True)
+    serve()
+    retry = client.run("--request", request, "mybox", "printf once > after-deadline")
+    require(not retry.stdout and (host.home / "after-deadline").read_bytes() == b"once",
+            "same-ID retry after a silent sign-in did not execute")
+    started = time.monotonic()
+    running = client.start("mybox", "sleep 16; printf completed", stdin=sp.DEVNULL,
+                           stdout=sp.PIPE, stderr=sp.PIPE)
+    stack.callback(stop, running)
+    out, _ = running.communicate(timeout=22)
+    require(running.returncode == 0 and out == b"completed" and time.monotonic() - started >= 16,
+            "a live command was cut off by the sign-in deadline")
+    print("A command that ran past 15 seconds completed normally.", flush=True)
+
+
+def exercise(host, client, stack, commands_only, seconds, busy_identity, deadline):
     share = host.home / "share"
     share.mkdir()
     with network(host.pid):
@@ -334,6 +370,9 @@ def exercise(host, client, stack, commands_only, seconds, busy_identity):
     print("shh pair mybox  |  paired once; second use refused", flush=True)
     if busy_identity:
         identity_busy(host, client, stack, devices[0].decode(), daemon, listen)
+        return
+    if deadline:
+        sign_in_deadline(host, client, stack, daemon, serve, int(listen.split(":")[1]))
         return
 
     if not commands_only:
@@ -494,6 +533,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--commands-only", action="store_true")
     mode.add_argument("--identity-busy", action="store_true")
+    mode.add_argument("--sign-in-deadline", action="store_true")
     parser.add_argument("--seconds", choices=[3, 60], type=int, default=60)
     args = parser.parse_args()
     require(os.getuid() != 0, "run as an ordinary user")
@@ -509,7 +549,7 @@ def main():
         client = Endpoint(Path(base), 1, "shh")
         print("Two private networks, ordinary users, SSH absent", flush=True)
         if not args.check_isolation:
-            exercise(host, client, stack, args.commands_only, args.seconds, args.identity_busy)
+            exercise(host, client, stack, args.commands_only, args.seconds, args.identity_busy, args.sign_in_deadline)
 
 
 if __name__ == "__main__":
