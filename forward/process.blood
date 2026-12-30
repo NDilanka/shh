@@ -1,6 +1,7 @@
 namespace forward
 
 pub shareable extern service Posix {
+    priv fn now() -> u64 = "shh_forward_now"
     priv fn add(pool: u32, delta: i32) -> i32 = "shh_forward_add"
     priv fn digest(data: [u8], mut result: [u8]) -> bool = "shh_forward_digest"
     priv fn count(dir: i32, limit: i32) -> i32 = "shh_forward_count"

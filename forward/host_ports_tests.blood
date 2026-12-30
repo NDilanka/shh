@@ -94,7 +94,26 @@ test "reattach checks current owner, generation, route, ports and version withou
     }
 }
 
-test "stalled readers consuming every extra window leave a working block for another device" {
+priv fn credits(mut sender: link.Stream, mut host: link.Stream, mut state: HostPorts, index: u8) -> u64
+    needs { Posix, std.sys.Net } fails { Error, std.sys.IoError } {
+    let granted: u64 = 0
+    for _i in 0..8 {
+        let _ = state.step(mut host, 5)?
+        let events = [watch(sender.borrow().raw_fd(), true, false)]
+        wait(mut events, 0)?
+        if !events[0].readable() { continue }
+        let header = read_exact(mut sender, 3)?
+        let n = std.bytes.load_u16_be(header.view_of(), 1).to_u64()
+        assert header.view_of()[0] == 13 && n > 0 && n <= 3
+        let frame = read_exact(mut sender, n)?
+        assert frame.view_of()[0] == index
+        if n == 2 { granted += frame.view_of()[1].to_u64() }
+        if n == 3 { assert frame.view_of()[1..].eq(b"\x01\0") }
+    }
+    granted
+}
+
+test "one device with stalled readers cannot monopolize shared credits" {
     provide { std.sys.Host, Posix } {
         let root = std.r#test.TempDir.with_prefix("stalled")?
         defer root.close_quiet()
@@ -111,7 +130,7 @@ test "stalled readers consuming every extra window leave a working block for ano
         defer stopped(move full)
         full.attach(mut b, req, r, [])?
         assert a.reply()? is .Accept
-        for i in 0..128 {
+        for i in 0..216 {
             let id = open_slot(mut a, mut b, mut full, i.to_u8(), 1)?
             assert full.admit(id, p, r, [], 2)
             let _ = full.step(mut b, 3)?
@@ -124,23 +143,29 @@ test "stalled readers consuming every extra window leave a working block for ano
         payload[0] = 12
         payload[1] = 128
         payload[2] = 0
-        for i in 0..128 {
+        let borrowed: u64 = 0
+        for i in 0..216 {
             payload[3] = i.to_u8()
+            assert full.slots[i].window == 1
+            a.send(payload)?
+            let demand: Vec<u8> = [13, 0, 3, i.to_u8(), 0, 0]
+            full.slots[i].bonus.enabled = true
+            a.send(demand)?
+            let granted = credits(mut a, mut b, mut full, i.to_u8())?
             let window = full.slots[i].window
+            borrowed += full.slots[i].bonus.shared
+            assert window == 1 + granted
             for _j in 0..window {
                 a.send(payload)?
-                for _k in 0..3 {
-                    let _ = full.step(mut b, 5)?
-                    let events = [watch(a.borrow().raw_fd(), true, false)]
-                    wait(mut events, 0)?
-                    if events[0].readable() { let _ = read_exact(mut a, 4)? }
-                }
+                assert credits(mut a, mut b, mut full, i.to_u8())? == 0
             }
         }
+        assert borrowed >= 318 && borrowed <= 320
         let (c, d) = link.pair()?
         defer c.close()
         defer d.close()
         p.device = "second"
+        assert device_bucket(p.device) != full.bucket
         c.open(r.kind(), r.params()?)?
         let other = d.request(p)?
         let h = HostPorts.start(other, r, [])?
@@ -155,10 +180,10 @@ test "stalled readers consuming every extra window leave a working block for ano
         assert reply.view_of().eq(b"\x0b\0\x02\0\x01")
         let fds: Vec<i32> = []
         defer { for i in 0..fds.len() { close_fd(mut fds[i]) } }
-        for i in 0..129 {
+        for i in 0..217 {
             let fd = Posix.accept(target.fd)?
             fds.push(fd)
-            if i == 128 {
+            if i == 216 {
                 c.send(b"\x0c\0\x02\0x")?
                 let _ = h.step(mut d, 14)?
                 let _ = h.step(mut d, 15)?
@@ -168,7 +193,70 @@ test "stalled readers consuming every extra window leave a working block for ano
                 for _i in 0..4 { let _ = h.step(mut d, 16)? }
                 let answer = read_exact(mut c, 9)?
                 assert answer.view_of().eq(b"\x0d\0\x01\0\x0c\0\x02\0y")
+                payload[3] = 0
+                h.slots[0].bonus.enabled = true
+                c.send(payload)?
+                c.send(b"\x0d\0\x03\0\0\0")?
+                for _j in 0..4 { let _ = h.step(mut d, 17)? }
+                assert h.slots[0].window == 4 && h.slots[0].bonus.local == 3
+                let free: u64 = 1
+                assert take(h.slots[0], 128)
+                repay(h.slots[0], 128)
+                // A conservatively colliding device still has its base and
+                // per-registration blocks when its bucket is full.
+                let other_slot = h.slots[0].clone()
+                other_slot.bonus.bucket = full.bucket
+                other_slot.bonus.demand = true
+                other_slot.bonus.drained = 4
+                other_slot.bonus.offer = 0
+                other_slot.adjust(18, mut free)
+                assert other_slot.window == 5 && other_slot.bonus.shared == 0
             }
         }
+    }
+}
+
+test "credit grows after demand and drain, stays while spare, and returns on pressure" {
+    provide { Posix } {
+        let rx = Slot.empty()
+        defer rx.return_bonus()
+        rx.phase = .Copying
+        rx.bonus.enabled = true
+        let local: u64 = 4
+        rx.credit_message(b"\0\0")?
+        rx.adjust(1, mut local)
+        assert rx.window == 1
+        rx.bonus.drained = 1
+        rx.blocks.push([7])
+        rx.adjust(2, mut local)
+        assert rx.window == 1
+        rx.blocks.clear()
+        rx.adjust(3, mut local)
+        assert rx.window == 4
+        let frame = Frame.new()
+        assert rx.credit_frame(mut frame, 4)
+        let tx = Slot.empty()
+        tx.phase = .Copying
+        tx.bonus.enabled = true
+        tx.set_peer_window(1)?
+        tx.credit_message(frame.bytes.view_of()[PREFIX..frame.size])?
+        tx.adjust(4, mut local)
+        assert tx.credit == 4 && !tx.credit_frame(mut frame, 1000000003)
+        assert !tx.credit_frame(mut frame, 1000000004) && tx.credit == 4
+        tx.credit_message(b"\x01\0")?
+        assert tx.credit_frame(mut frame, 1000000004)
+        assert tx.credit == 1 && tx.peer_window == 1
+        rx.credit_message(frame.bytes.view_of()[PREFIX..frame.size])?
+        assert rx.window == 1
+        assert (try rx.credit_message(b"\0\x01")).is_err()
+        assert take(rx, 4)
+        rx.bonus.shared = 4
+        rx.window = 5
+        let prior = Posix.add(CLIENT_POOL, 512)
+        defer { let _ = Posix.add(CLIENT_POOL, -512) }
+        assert prior >= 4
+        rx.adjust(1000000005, mut local)
+        assert rx.credit_frame(mut frame, 1000000005)
+        assert frame.bytes.view_of()[PREFIX..frame.size].eq(b"\x01\0")
     }
 }

@@ -1,0 +1,170 @@
+namespace forward
+
+priv const CEILING: u64 = 128
+priv const IDLE_NS: u64 = 1_000_000_000
+priv const BONUS_POOL: u32 = 2
+priv const CLIENT_POOL: u32 = 3
+
+pub struct Credit {
+    priv bucket: u32 = 0
+    priv enabled: bool = false
+    priv floor: u64 = 1
+    priv local: u64 = 0
+    priv shared: u64 = 0
+    priv drained: u64 = 0
+    priv demand: bool = false
+    priv request: bool = false
+    priv offer: u64 = 0
+    priv expiry: u64 = 0
+    priv review_at: u64 = 0
+    priv recall: bool = false
+    priv recalled: bool = false
+}
+
+priv fn pool(s: Slot) -> u32 { if s.ticket == 0 { CLIENT_POOL } else { BONUS_POOL } }
+
+pub fn device_bucket(device: str) -> u32 {
+    let b: u32 = 0
+    for i in 0..device.len() { b = (b * 17 + device.byte(i).to_u32()) % 32 }
+    b + 4
+}
+
+priv fn repay(s: Slot, amount: i32) needs { Posix } {
+    let _ = Posix.add(pool(s), -amount)
+    if s.bonus.bucket != 0 { let _ = Posix.add(s.bonus.bucket, -amount) }
+}
+
+priv fn take(s: Slot, amount: i32) -> bool needs { Posix } {
+    if s.bonus.bucket != 0 && !reserve_window(s.bonus.bucket, 320, amount) { return false }
+    if reserve_window(pool(s), 640, amount) { return true }
+    if s.bonus.bucket != 0 { let _ = Posix.add(s.bonus.bucket, -amount) }
+    false
+}
+
+priv fn refund(mut s: Slot, count: u64) needs { Posix } {
+    let shared = std.num.min(s.bonus.shared, count)
+    if shared != 0 { repay(s, shared.to_i32()) }
+    s.bonus.shared -= shared
+    s.bonus.local -= count - shared
+    s.window -= count
+}
+
+pub fn Slot.return_bonus(mut s: Slot) needs { Posix } {
+    let n = s.bonus.shared + s.bonus.local
+    if n > 0 { refund(mut s, n) }
+    s.bonus = Credit {}
+}
+
+/// Four credits per registration remain available even if another device
+/// occupies the entire shared pool. The base credit is never loaned out.
+pub fn spare(slots: Vec<Slot>) -> u64 {
+    let free: u64 = 4
+    for s in slots { free -= s.bonus.local }
+    free
+}
+
+priv fn borrow_blocks(mut s: Slot, mut local: u64) needs { Posix } {
+    let desired = std.num.min(s.window * 4, CEILING) - s.window
+    let reserved = std.num.min(local, desired)
+    local -= reserved
+    s.bonus.local += reserved
+    let n = (desired - reserved).to_i32()
+    let shared: u64 = 0
+    if n > 0 && take(s, n) { shared = n.to_u64() }
+    s.bonus.shared += shared
+    s.bonus.offer = reserved + shared
+    s.window += s.bonus.offer
+    s.bonus.demand = false
+    s.bonus.drained = 0
+}
+
+pub fn Slot.adjust(mut s: Slot, now: u64, mut local: u64) needs { Posix } {
+    if !(s.phase is .Copying) { return }
+    if s.bonus.demand && s.bonus.offer == 0 && s.bonus.drained >= s.window &&
+        s.blocks.is_empty() && !s.got_fin { borrow_blocks(mut s, mut local) }
+    if s.peer_window > s.bonus.floor && s.credit > 0 && s.bonus.expiry == 0 {
+        s.bonus.expiry = std.u64.saturating_add(now, IDLE_NS)
+    }
+    if s.bonus.shared > 0 && now >= s.bonus.review_at {
+        s.bonus.review_at = std.u64.saturating_add(now, IDLE_NS)
+        // Reclaim loans before the last large allocation would fail.
+        if Posix.add(pool(s), 0) >= 512 ||
+            (s.bonus.bucket != 0 && Posix.add(s.bonus.bucket, 0) >= 256) {
+            s.bonus.recall = true
+        }
+    }
+}
+
+priv fn Slot.return_due(s: Slot) -> Option<u64> {
+    if s.phase is .Copying && s.bonus.recalled && s.peer_window > s.bonus.floor && s.credit > 0 {
+        return .Some(s.bonus.expiry)
+    }
+    .None
+}
+
+pub fn Slot.credit_due(s: Slot) -> Option<u64> {
+    let returned = s.return_due()
+    if s.phase is .Copying && s.bonus.shared > 0 && s.bonus.review_at <= (returned ?? s.bonus.review_at) {
+        return .Some(s.bonus.review_at)
+    }
+    returned
+}
+
+pub fn Slot.credit_control(s: Slot) -> bool {
+    s.bonus.request || s.bonus.recall || s.bonus.offer > 0 || s.acknowledge > 0
+}
+
+pub fn Slot.credit_message(mut s: Slot, body: [u8]) needs { Posix } fails { Error } {
+    if body.is_empty() && s.credit < s.peer_window {
+        s.credit += 1
+    } else if body.len() == 1 && body[0] != 0 && s.peer_window + body[0].to_u64() <= 255 {
+        s.peer_window += body[0].to_u64()
+        s.credit += body[0].to_u64()
+    } else if s.bonus.enabled && body.eq(b"\x01\0") {
+        s.bonus.recalled = s.peer_window > s.bonus.floor
+    } else if body.len() == 2 && body[0] == 0 {
+        let count = body[1].to_u64()
+        if count == 0 {
+            if s.bonus.enabled { s.bonus.demand = true }
+            s.bonus.enabled = true
+        } else {
+            if count > s.bonus.local + s.bonus.shared || count + s.blocks.len() +
+                s.acknowledge + s.bonus.offer > s.window { fail .Protocol }
+            refund(mut s, count)
+            s.bonus.drained = 0
+            s.bonus.demand = false
+        }
+    } else { fail .Protocol }
+}
+
+pub fn Slot.credit_frame(mut s: Slot, mut frame: Frame, now: u64) -> bool {
+    if s.bonus.offer > 0 {
+        frame.header(CREDIT, 2)
+        frame.bytes[PREFIX] = s.bonus.offer.to_u8()
+        s.bonus.offer = 0
+    } else if s.bonus.request {
+        frame.header(CREDIT, 3)
+        frame.bytes[PREFIX] = 0
+        frame.bytes[PREFIX + 1] = 0
+        s.bonus.request = false
+    } else if s.bonus.recall {
+        frame.header(CREDIT, 3)
+        frame.bytes[PREFIX] = 1
+        frame.bytes[PREFIX + 1] = 0
+        s.bonus.recall = false
+    } else if s.acknowledge > 0 {
+        frame.header(CREDIT, 1)
+        s.acknowledge -= 1
+    } else if s.return_due() is .Some(expiry) && now >= expiry {
+        // Only the sender knows which granted credits are unused. Returning
+        // them in stream order cannot invalidate bytes already in flight.
+        let count = std.num.min(s.credit, s.peer_window - s.bonus.floor)
+        s.credit -= count
+        s.peer_window -= count
+        if s.peer_window == s.bonus.floor { s.bonus.recalled = false }
+        frame.header(CREDIT, 3)
+        frame.bytes[PREFIX] = 0
+        frame.bytes[PREFIX + 1] = count.to_u8()
+    } else { return false }
+    true
+}

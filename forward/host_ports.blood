@@ -18,20 +18,20 @@ pub struct PortInterest {
 priv const DECISION_NS: u64 = 5_000_000_000
 priv const LISTENER_POOL: u32 = 0
 priv const BASE_POOL: u32 = 1
-priv const EXTRA_POOL: u32 = 2
 
-priv fn reserve_window(pool: u32, limit: i32) -> bool needs { Posix } {
-    if Posix.add(pool, 1) < limit { return true }
-    let _ = Posix.add(pool, -1)
+pub fn reserve_window(pool: u32, limit: i32, amount: i32) -> bool needs { Posix } {
+    if amount <= 0 || amount > limit { return false }
+    if Posix.add(pool, amount) <= limit - amount { return true }
+    let _ = Posix.add(pool, -amount)
     false
 }
 
 pub fn Slot.release_window(mut s: Slot) needs { Posix } {
     s.blocks.clear()
+    s.return_bonus()
     if s.ticket == 0 { return }
     s.ticket = 0
     let _ = Posix.add(BASE_POOL, -1)
-    if s.window > 1 { let _ = Posix.add(EXTRA_POOL, -1) }
 }
 
 pub linear struct HostPorts {
@@ -43,6 +43,7 @@ pub linear struct HostPorts {
     priv retired: bool = false
     priv stopped: bool = false
     priv next_id: u64 = 1
+    priv bucket: u32
     priv cursor: u64 = 0
     priv incoming: Frame
     priv outgoing: Frame
@@ -54,10 +55,11 @@ pub fn HostPorts.start(req: link.Request, route: Route, ports: Vec<u16>) -> Host
     needs { Posix } fails { Error } {
     if !route.allowed(req) || route.dynamic == ports.is_empty() || ports.len() > SLOTS
         || ports.contains(0) { fail .Refused }
-    if !reserve_window(LISTENER_POOL, 64) { fail .Refused }
+    if !reserve_window(LISTENER_POOL, 64, 1) { fail .Refused }
     errdefer { let _ = Posix.add(LISTENER_POOL, -1) }
     let listener = if route.reverse { Listener.open(route.listener)? } else { Listener { path: [] } }
     HostPorts { request: req.clone(), route: route.clone(), ports: ports.clone(), listener: move listener,
+        bucket: device_bucket(req.principal.device),
         incoming: Frame.new(), outgoing: Frame.new(), slots: Vec.filled<Slot>(SLOTS, Slot.empty()),
         events: Vec.filled<Event>(SLOTS + 2, watch(-1, false, false)) }
 }
@@ -193,7 +195,7 @@ pub fn HostPorts.close(move h: HostPorts) -> Option<HostPorts> {
 
 priv fn Slot.control(s: Slot) -> bool {
     s.phase is .Opening | .Accept || (s.phase is .Closing && !s.sent_close)
-        || (s.phase is .Copying && s.acknowledge > 0)
+        || (s.phase is .Copying && s.credit_control())
 }
 
 priv fn Slot.timed(s: Slot) -> bool { s.phase is .Waiting | .Held | .Dial | .Opening | .Pending }
@@ -221,6 +223,7 @@ pub fn HostPorts.interests(h: HostPorts, stream: link.Stream, mut out: Vec<PortI
             if s.phase is .Free { free = true; continue }
             if !sending && s.control() { deadline = .Some(0) }
             if s.timed() && s.deadline <= (deadline ?? s.deadline) { deadline = .Some(s.deadline) }
+            if !sending && s.credit_due() is .Some(ns) && ns <= (deadline ?? ns) { deadline = .Some(ns) }
             interest(mut out, s.events(!sending))
         }
         interest(mut out, watch(h.listener.fd, free, false))
@@ -230,14 +233,14 @@ pub fn HostPorts.interests(h: HostPorts, stream: link.Stream, mut out: Vec<PortI
 }
 
 priv fn HostPorts.want(mut h: HostPorts, i: u64, now: u64) -> PortStep needs { Posix } {
-    if !reserve_window(BASE_POOL, 1024) {
+    if !reserve_window(BASE_POOL, 1024, 1) {
         h.slots[i].deadline = std.u64.saturating_add(now, 10_000_000)
         return .Idle
     }
     let ticket = h.next_id
     h.next_id = std.u64.saturating_add(ticket, 1)
-    h.slots[i].window = if reserve_window(EXTRA_POOL, 128) { WINDOW } else { 1 }
     h.slots[i].ticket = ticket
+    h.slots[i].bonus.bucket = h.bucket
     h.slots[i].phase = .Held
     h.slots[i].deadline = std.u64.saturating_add(now, DECISION_NS)
     .Want { id: ticket, port: h.slots[i].port }
@@ -300,6 +303,7 @@ pub fn HostPorts.step(mut h: HostPorts, mut stream: link.Stream, now_ns: u64) ->
         result = .Progress
     }
     let first = h.cursor
+    let free_bonus = spare(h.slots)
     for index in 0..SLOTS {
         let i = (first + index) % SLOTS
         if h.slots[i].phase is .Waiting {
@@ -312,8 +316,9 @@ pub fn HostPorts.step(mut h: HostPorts, mut stream: link.Stream, now_ns: u64) ->
         if h.slots[i].phase is .Free | .Held { continue }
         let event = h.events[i]
         h.slots[i].progress(event)
+        h.slots[i].adjust(now_ns, mut free_bonus)
         if !h.outgoing.pending() && !stream.pending() {
-            h.slots[i].emit(mut h.outgoing, i, event)
+            h.slots[i].emit(mut h.outgoing, i, event, now_ns)
             if h.outgoing.pending() { h.cursor = (i + 1) % SLOTS }
         }
         if result is .Idle && (event.ready != 0 || h.outgoing.pending() && !sending) { result = .Progress }
