@@ -55,13 +55,13 @@ priv enum BatchFault {
     Wire(std.sys.IoError),
 }
 
-priv linear struct Publication {
+priv linear struct BatchPublication {
     priv dir: std.os.DirFd,
     priv batch: Batch,
 }
 
-priv fn discard_publication(move job: Publication, writers: Writers, device: str) needs { std.os.Libc } {
-    let Publication { dir, .. } = move job
+priv fn discard_publication(move job: BatchPublication, writers: Writers, device: str) needs { std.os.Libc } {
+    let BatchPublication { dir, .. } = move job
     dir.close_quiet()
     drop_folder_worker(writers, device)
 }
@@ -179,11 +179,11 @@ priv fn lookahead_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limit
     NextBatch { tag, batch: .Some(move next), ready }
 }
 
-priv fn save_batch(queue: std.sync.Channel<Publication>, writers: Writers, device: str) -> Result<(), BatchFault>
+priv fn save_batch(queue: std.sync.Channel<BatchPublication>, writers: Writers, device: str) -> Result<(), BatchFault>
     needs { std.os.Libc, Native, Grant }
 {
     let .Ok(job) = move queue.try_recv() else { return .Err(.File(.Disconnected)) }
-    let Publication { dir, batch } = move job
+    let BatchPublication { dir, batch } = move job
     defer drop_folder_worker(writers, device)
     defer dir.close_quiet()
     defer { let _ = move batch }
@@ -219,9 +219,9 @@ priv fn next_after_publish(mut s: link.Stream, dir: std.os.DirFd, mut limits: Li
     let pinned = dir.open_dir_at_nofollow_bytes(b".") catch {
         e => { drop_folder_worker(writers, device); fail e }
     }
-    let queue = std.sync.Channel.new<Publication>(1)
+    let queue = std.sync.Channel.new<BatchPublication>(1)
     defer queue.close_drain { move extra => discard_publication(move extra, writers, device) }
-    match move queue.try_send(Publication { dir: move pinned, batch: move batch }) {
+    match move queue.try_send(BatchPublication { dir: move pinned, batch: move batch }) {
         .Ok(_) => (),
         .Err(.Full(extra)) | .Err(.Closed(extra)) => { discard_publication(move extra, writers, device); fail Error.Busy },
     }
