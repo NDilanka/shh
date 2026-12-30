@@ -139,15 +139,17 @@ pub fn Incoming.new(now_ns: u64) -> Incoming {
     Incoming { started: now_ns, size: 0, data: std.bytes.Bytes.new(), done: false }
 }
 
-/// Read no more than one fragment from a nonblocking stream. Step periodically
-/// even without a readiness event. Hand off Ready or Refuse to a bounded
+pub fn Incoming.deadline_ns(r: Incoming) -> u64 { std.u64.saturating_add(r.started, 10_000_000_000) }
+
+/// Read no more than one fragment from a nonblocking stream. Step at its
+/// deadline even without a readiness event. Hand off Ready or Refuse to a bounded
 /// worker, restoring blocking mode before accept or refuse. Never wait for
 /// the peer's FIN on the admission loop. Close on error or deadline expiry.
 pub fn Incoming.step(mut r: Incoming, mut s: Stream, principal: Principal, now_ns: u64)
     -> RequestStep needs { std.sys.Net } fails { std.sys.IoError } {
     if r.done || !s.nonblocking { fail invalid() }
     errdefer { r.done = true }
-    if now_ns < r.started || now_ns - r.started >= 10_000_000_000 {
+    if now_ns < r.started || now_ns >= r.deadline_ns() {
         fail std.sys.io(.TimedOut, "stream open")
     }
     let target: u64 = if r.size == 0 { 4 } else { r.size }

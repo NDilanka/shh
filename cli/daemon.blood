@@ -13,7 +13,7 @@ priv fn revoke_access(root: str, device: str) -> link.Revocation needs { std.os.
     handshake.remove(root, device)?
 }
 
-pub fn daemon(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, handshake.OpenSSL, Reaper,
+pub fn daemon(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.EpollSys, handshake.OpenSSL, Reaper,
     quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks,
     std.sys.Fs, std.sys.Random, term.Sys, files.Native } {
     if args.len() == 1 && args[0] is "help" | "-h" | "--help" {

@@ -6,6 +6,8 @@ priv linear struct Listener {
     priv stream: link.Stream
     priv principal: link.Principal
     priv state: forward.HostPorts
+    priv ready: bool = true
+    priv deadline: Option<u64> = .None
 }
 
 priv fn release_ports(move state: forward.HostPorts) needs { forward.Posix } {
@@ -53,20 +55,16 @@ priv fn permit(root: str, mut entry: Listener, id: u64, now: u64)
     let _ = entry.state.admit(id, current.principal(), route, [], now)
 }
 
-@derive(Copy)
-priv struct PortWork {
-    priv progress: bool = false
-    priv connected: bool = false
-    priv deadline: Option<u64> = .None
-}
-
 priv fn drive_listeners(root: str, mut listeners: Vec<Listener>, peers: Map<u64, handshake.Peer>,
-    mut active: Map<u64, link.Principal>, mut limits: Limits, now: u64,
-    mut interests: Vec<forward.PortInterest>) -> PortWork needs { std.os.Libc, std.sys.Net, forward.Posix } {
-    let work = PortWork {}
+    mut active: Map<u64, link.Principal>, mut limits: Limits, now: u64) needs { std.os.Libc, std.sys.Net, forward.Posix } {
     let i: u64 = 0
     while i < listeners.len() {
         let peer = listeners[i].peer
+        if !listeners[i].ready && (listeners[i].deadline ?? std.u64.MAX) > now && peers.contains(peer) {
+            i += 1
+            continue
+        }
+        listeners[i].ready = false
         let result: Option<forward.PortStep> = if peers.contains(peer) {
             try listeners[i].state.step(mut listeners[i].stream, now)
         } else { .None }
@@ -81,28 +79,20 @@ priv fn drive_listeners(root: str, mut listeners: Vec<Listener>, peers: Map<u64,
                 if ok.is_none() {
                     let _ = listeners[i].state.reject(id)
                 }
-                work.progress = true
+                listeners[i].ready = true
             }
-            .Some(.Idle) => {
-                let deadline = listeners[i].state.interests(listeners[i].stream, mut interests)
-                if deadline is .Some(at) {
-                    if at <= now { work.progress = true }
-                    if at < (work.deadline ?? 18446744073709551615) { work.deadline = deadline }
-                }
-                work.connected = work.connected || listeners[i].state.active() != 0
-            }
-            .Some(.Progress) => work.progress = true,
+            .Some(.Idle) => (),
+            .Some(.Progress) => { listeners[i].ready = true },
             .Some(.Finished) | .None => {
                 release(mut limits, .Forward, listeners[i].attempt)
                 let _ = active.remove(peer)
                 match move (try listeners.remove(i)) {
                     .Ok(port) => discard_listener(move port),
-                    .Err(_) => return work,
+                    .Err(_) => return,
                 }
                 continue
             }
         }
         i += 1
     }
-    work
 }
