@@ -58,16 +58,16 @@ pub layer Site: http.App needs { std.sys.Fs, Api, std.sys.Env } {
             return http.Response.text(200, move data).with_header("Cache-Control", "no-store")
         }
         let base = std.os.env("SHH_PUBLIC") ?? "../public"
-        if req.route_id() == 0 || req.route_id() == 3 || req.route_id() == 14 || req.route_id() == 6 {
+        if req.route_id() == 14 || req.route_id() == 6 {
             let code = req.route_id() == 6
-            let content = if code { installer(base) ?? "" } else if req.route_id() == 14 { device_page(base) ?? "" }
-                else { std.sys.Fs.read_text("$base/install.html") ?? "" }
+            let content = if code { installer(base) ?? "" } else { device_page(base) ?? "" }
             if content == "" { return http.Response.status(503) }
             let mime = if code { "text/javascript" } else { "text/html; charset=utf-8" }
             return http.Response.text(200, move content).with_content_type(mime).with_header("Cache-Control", "no-store")
         }
-        let file = match req.route_id() { 4 => "decisions.wasm", 5 => "browser.js", 7 => "style.css", 8 => "app.webmanifest", 9 => "192.png", 10 => "512.png", 11 => "inter.woff2", 13 => "device.js", _ => return http.Response.status(404) }
+        let file = match req.route_id() { 0 => "install.html", 3 => "install.html", 4 => "decisions.wasm", 5 => "browser.js", 7 => "style.css", 8 => "app.webmanifest", 9 => "192.png", 10 => "512.png", 11 => "inter.woff2", 13 => "device.js", _ => return http.Response.status(404) }
         let mime = match file {
+            "install.html" => "text/html; charset=utf-8",
             "decisions.wasm" => "application/wasm",
             "browser.js" | "device.js" => "text/javascript",
             "style.css" => "text/css",
@@ -78,6 +78,7 @@ pub layer Site: http.App needs { std.sys.Fs, Api, std.sys.Env } {
         }
         let path = if file == "inter.woff2" { "$base/fonts/$file" } else { "$base/$file" }
         let bytes = std.sys.Fs.read(path) ?? []
+        if file == "install.html" && bytes.len() == 0 { return http.Response.status(503) }
         let accept = req.header("Accept-Encoding") ?? ""
         for token in accept.split(",") {
             if token.trim() != "br" { continue }

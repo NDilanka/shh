@@ -70,14 +70,16 @@ try{
         await page.locator('summary').click();
         assert.equal(await page.locator('details code').last().innerText(),expected);
         await page.locator('summary').click();
-        await page.getByText(/No changes since import/).waitFor();
+        await page.getByText("You chose this version on your computer. Its files aren't shown here, and the command can read all of them.",{exact:true}).waitFor();
         await shot(page,'baseline-verified');
       }
       const requests=[];
       page.on('request',req=>{
         if(req.url()===origin+'/api')requests.push(req.postData().slice(0,2));
       });
-      await page.locator('[data-action=approve]').click();
+      const approve=page.locator('[data-action=approve]');
+      if(await approve.isDisabled())await page.getByText('End of files',{exact:true}).scrollIntoViewIfNeeded();
+      await approve.click();
       if(name==='slow'){
         await page.getByText('Outcome unknown',{exact:true}).waitFor({timeout:14000});
         await until(()=>exists(dir,'result'));

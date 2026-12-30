@@ -58,11 +58,25 @@ priv struct Versions {
     priv has_changes: bool = false
 }
 
+priv fn file_pick(index: u64, label: str, counts: str) -> str {
+    "<a class='pick' href='#edit$index'><span>$label</span>$counts</a>"
+}
+
+priv fn file_links(links: Vec<str>, title: str, unit: str) -> str {
+    if links.len() == 0 { return "" }
+    let first = ""
+    let more = ""
+    for i in 0u64..links.len() {
+        if i < 5 { first.push(links[i]) } else { more.push(links[i]) }
+    }
+    let extra = if more == "" { "" } else { "<details><summary>${links.len()-5} more $unit</summary>$more</details>" }
+    "<nav class='picks' aria-label='$title'>$first$extra</nav>"
+}
+
 priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malformed, Invalid } {
     if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
     let full = ""
-    let links = ""
-    let more = ""
+    let links: Vec<str> = []
     let panels = ""
     let bytes = 0u64
     let lines = 0u64
@@ -95,8 +109,7 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
                 else { "" }
             let net = if before == after { "" } else if d.additions == 0 && d.removals == 0 { "Line ending" }
                 else { "<b>+${d.additions}</b> <b>−${d.removals}</b>" }
-            let link = "<a class='pick' href='#edit$count'><span>$label</span><small>$status</small><span>$net</span></a>"
-            if count < 5 { links.push(link) } else { more.push(link) }
+            links.push(file_pick(count, label, "<small>$status</small><span>$net</span>"))
             let note = if before == after && before == "" && (row[1] == "" || row[2] == "") { "Empty file" }
                 else if before == after { "Text is unchanged." } else { "" }
             panels.push("<div class='edit'><h3 id='edit$count' tabindex='-1'>$label</h3>${permission_change(row[1], row[2])}<div class='hunk'>$note${d.html}</div></div>")
@@ -108,8 +121,7 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
             let title = if count == 1 { "1 file changed" } else { "$count files changed" }
             let key = if panels.contains("·") || panels.contains("↵") { "<small>· space &nbsp; ↵ blank line</small>" } else { "" }
             let alert = if lookalikes { "<p class='name-warning'>Some changed paths look alike. The differences are marked.</p>" } else { "" }
-            let rest = if more == "" { "" } else { "<details><summary>${count-5} more files</summary>$more</details>" }
-            "<h2>$title</h2>$alert<nav class='picks' aria-label='Changed files'>$links$rest</nav>$key$panels"
+            "<h2>$title</h2>$alert${file_links(links, "Changed files", "files")}$key$panels"
         }
     Versions { full, overview, limited, has_changes: count != 0 && !limited }
 }

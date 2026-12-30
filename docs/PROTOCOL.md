@@ -86,17 +86,17 @@ For a live trial serve the entire matching `public` directory with this host. `/
 
 The installer waits until a service worker takes control and reloads the same location. Only then can the application pair. Each application resource comes from the already installed cache. A failed transfer or mismatched body prevents the batch from installing. Existing tabs stay on the previous complete version until they close. Only these static GET requests are eligible, never API traffic or arbitrary URLs. The invitation is a fragment, not part of a static request. The separate device vault still stores keys and signed decisions for offline use.
 
-`node tests/static-install.mjs` uses the isolated browser test setup above and a local counting proxy. Use the `--opt z --lto full` Wasm build below. The target is under 70,000 initial static body bytes including an extra worker recheck. The test allows at most 75,000 bytes for the Unicode review. It checks cold response counts, all review evidence, offline restart, stale refusal, failed install without pairing, and failed and successful updates across two versions. It reports static paths and body sizes only. This is not a weak-link timing test.
+`node tests/static-install.mjs` uses the isolated browser test setup above and a local counting proxy. Use the `--opt z --lto full` Wasm build below. The target is under 70,000 initial static body bytes including an extra worker recheck. The test requires fewer than 75,000 bytes. It checks cold response counts, installer encoding and fallback, all review evidence, offline restart, stale refusal, failed install without pairing, and failed and successful updates across two versions. It reports static paths and body sizes only. This is not a weak-link timing test.
 
 ### Preparing a compact live app
 
-Build the device module for size and precompress the four fixed static files in a **fresh output directory**, never in the source checkout. Requires the `brotli` CLI and `sha256sum` at build time only. From the repository root, with the compiler and encoder on `PATH`:
+Build the device module for size and precompress the installer and four fixed static files in a **fresh output directory**, never in the source checkout. Requires the `brotli` CLI and `sha256sum` at build time only. From the repository root, with the compiler and encoder on `PATH`:
 
 ```sh
 out=$(mktemp -d)
 cp -R public/. "$out/"
 (cd app && blood build decisions --cdylib --opt z --lto full --target wasm32-unknown-unknown -o "$out/decisions.wasm")
-for asset in decisions.wasm browser.js device.js style.css; do
+for asset in install.html decisions.wasm browser.js device.js style.css; do
   digest=$(sha256sum "$out/$asset")
   brotli -q 11 -o "$out/$asset.${digest%% *}.br" "$out/$asset"
 done
@@ -106,6 +106,10 @@ export SHH_PUBLIC="$out"
 Set `SHH_PUBLIC` in the host or judge environment, not the agent's. Serve the original files together with the compressed siblings. A client accepting `br` receives the prebuilt version only when its filename matches the current original digest. Clients without that encoding, and changed files not yet packed, receive the original bytes. The browser still verifies the decoded content against the complete integrity manifest. A corrupt or interrupted download cannot activate a partial cache or enable answers.
 
 The initial installer and the application page both show a connecting message until the app has real evidence. The live app uses system fonts; it never requests the demonstration-only `preview.js` or Inter. The separate static preview retains its demo code and typeface. Nothing needed for an answer or for offline review is loaded after the first question. API messages and receipts are unchanged and not compressed.
+
+On the first small-workspace request, the phone says there is no earlier run to compare. It counts and links to the files, with the full signed text inline. Non-ASCII filename characters get explicit code points. Deny is available immediately. Approve once unlocks as soon as the end of the files is visible, including on entry if the evidence fits. Leaving the view resets the gate. If any promised evidence cannot be shown, the request is not answerable.
+
+On the first imported-project request the phone authorizes the exact version selected on the trusted computer. It explicitly says that it is not showing the project's files and that the command can read all of them. The file scroll gate does not apply; the matching selected baseline is still required.
 
 ## Two decisions in one local session
 

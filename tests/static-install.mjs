@@ -14,7 +14,7 @@ const close=await model(root);
 const shell=['/browser.js','/device.js','/decisions.wasm','/style.css','/shell.html'].sort();
 const publicRoot=join(root,'assets');
 cpSync('public',publicRoot,{recursive:true});
-const packed=['/browser.js','/device.js','/decisions.wasm','/style.css'];
+const packed=['/install.html','/browser.js','/device.js','/decisions.wasm','/style.css'];
 for(const name of packed){
   const filename=join(publicRoot,name);
   const source=readFileSync(filename);
@@ -123,7 +123,7 @@ async function verify(page){
   await page.locator('[data-action=question]').click();
   assert.equal(await page.locator('.command code').innerText(),command);
   assert.equal(await page.locator('.inputs code').textContent(),notes);
-  assert.equal(await page.locator('.inputs label').innerText(),'notes.txt');
+  assert.equal(await page.locator('.inputs h3').innerText(),'notes.txt');
   await page.locator('summary').click();
   assert.match(await page.locator('details pre').innerText(),/0600 notes\.txt/);
   assert.match(await page.locator('details code').innerText(),/Session .+\nRequest .+\nTool .+\nRevision .+\nGrant: one run, write workspace/);
@@ -139,13 +139,14 @@ try{
   assert.deepEqual(requests.map(([url])=>url).sort(),['/','/worker.js',...shell].sort());
   const bytes=requests.reduce((sum,[,n])=>sum+n,0)+requests.find(([url])=>url==='/worker.js')[1];
   console.log('Initial static bytes including worker recheck',bytes);
-  assert(bytes<=75000);
+  assert(bytes<75000);
   for(const name of packed){
-    const [,length,encoding]=requests.find(([url])=>url===name);
+    const url=name==='/install.html'?'/':name;
+    const [,length,encoding]=requests.find(([path])=>path===url);
     assert.equal(encoding,'br');
     const original=readFileSync(join(publicRoot,name));
     assert(length<original.length);
-    const fallback=await fetch(origin+name,{headers:{'accept-encoding':'br;q=0, identity'}});
+    const fallback=await fetch(origin+url,{headers:{'accept-encoding':'br;q=0, identity'}});
     assert.equal(fallback.headers.get('content-encoding'),null);
     assert(Buffer.from(await fallback.arrayBuffer()).equals(original));
   }

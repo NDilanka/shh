@@ -214,11 +214,11 @@ code.added,code.removed { white-space:pre-wrap; padding:6px 10px }
 .pick:focus-visible { outline:2px solid var(--sky); outline-offset:-2px }
 .pick span:first-child { margin-right:auto; overflow-wrap:anywhere; white-space:pre-wrap }
 .pick small { color:var(--highlight); flex:none }
-.pick span:last-child { white-space:nowrap; color:var(--subtle) }
+.pick span:nth-child(3) { white-space:nowrap; color:var(--subtle) }
 .pick b:first-child { color:var(--accent) }
 .pick b:last-child { color:var(--highlight) }
 .edit { margin-top:12px }
-.edit h3 { margin:0 0 5px; font:600 14px/1.4 monospace; overflow-wrap:anywhere; white-space:pre-wrap }
+.inputs h3 { margin:0 0 5px; font:600 14px/1.4 monospace; overflow-wrap:anywhere; white-space:pre-wrap }
 .edit p { font-size:13px; margin-bottom:4px }
 #review-end { margin-top:14px; scroll-margin-bottom:130px }
 .review:has(.review-bar) { padding-bottom:calc(135px + env(safe-area-inset-bottom)) }
