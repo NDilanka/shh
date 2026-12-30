@@ -42,7 +42,7 @@ They bring up only the isolated namespace's own loopback.
 ```sh
 python3 forward/check-exec.py ./exec-local --large
 python3 forward/check-results.py ./exec-local
-python3 forward/check-tools.py ./tool-local
+python3 forward/check-tools.py ./tool-local ./exec-local
 python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so
 unshare --map-current-user --net --keep-caps sh -c 'ip link set lo up && python3 forward/check-ssh.py ./exec-local /usr/lib/x86_64-linux-gnu/libnss_wrapper.so --proxy-jump'
 unshare -Urn sh -c 'ip link set lo up && python3 forward/check-ports.py ./exec-local'
@@ -301,14 +301,25 @@ outage or a comparison with an expert session manager.
 
 ## Tool compatibility and import
 
-`forward.compatibility(args)` parses a separate SSH-tool invocation. Validate
-the requested user and port against the paired alias, honor the connection
-timeout, and handle `-G` locally **before** calling `forward.tool`. No automatic
+`forward.parse_tool(args)` parses only an explicit SSH-tool invocation. The
+tail after the alias is shell text, joined once with spaces, not literal argv.
+Resolve `call.host` locally. Before dialing, call
+`forward.prepare_tool(call, alias, user, port, timeout_seconds, protocol)` with
+independently verified pairing details, the actual connection timeout in seconds
+and `GIT_PROTOCOL` (or `""`). An unknown account (`""`) cannot match an explicit
+user. A mismatched port, timeout, user or unsupported protocol request fails.
+Print `.Probe(text)` locally and return; for `.Run(job)` call
+`forward.run_tool(mut stream, job)` once on an unopened stream. No automatic
 SSH fallback. Supports `-T`, `-n`, `-l`, `-p`, `-G`, Git's explicit protocol
 request and a restricted set of noninteractive `-o` options. All other options
 fail closed. The Ansible test sets `ssh_args = -T`, `pipelining = True`,
 `usetty = False` and `transfer_method = piped` rather than asking for SSH
 control sockets, compression or a PTY. The local test alias is `fixture`.
+Both `parse_tool` and `prepare_tool` return `ToolError.Unsupported(name)` on
+refusal. Print the name on stderr, not the command or option value. The real
+tools test uses the Blood tool executable for Ansible, and optionally the
+corresponding native fixture with `--tool` for `GIT_SSH_COMMAND` and `rsync -s
+-e`. Git probes `-G`; no `GIT_SSH_VARIANT` override is required.
 
 Call `forward.import_ssh()` **only** on an explicit request. It reads a
 regular `~/.ssh/config` owned by the user (no symlinks or hard links), never

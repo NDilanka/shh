@@ -38,7 +38,7 @@ priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<
     }
 }
 
-priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> u8
+priv fn run(args: Vec<str>, call: Option<forward.ToolCommand>) -> u8
     needs { Backend, forward.Posix, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { forward.Error, std.sys.IoError } {
     if args.len() < 2 { fail forward.Error.InvalidCommand }
@@ -84,7 +84,7 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
             let stream = pipe.recv() catch { std.sync.ChannelClosed { .. } => fail forward.Error.Io }
             host(move stream, policy, ports, jump, control, store, args[0] == "expanded")?
         }
-        let result = invoke(mut client, args, call, protocol, route, jump, store) catch {
+        let result = invoke(mut client, args, call, route, jump, store) catch {
             e => {
                 client.close()
                 let _ = transport.join_ok()
@@ -100,7 +100,7 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
     }
 }
 
-priv fn invoke(mut client: link.Stream, args: Vec<str>, call: Option<forward.Invocation>, protocol: str,
+priv fn invoke(mut client: link.Stream, args: Vec<str>, call: Option<forward.ToolCommand>,
     route: Option<forward.Route>, jump: u16, store: str) -> u8
     needs { forward.Posix, std.sys.Process, std.sys.Stdio, std.sys.Net } fails { forward.Error, std.sys.IoError } {
         if !store.is_empty() {
@@ -139,7 +139,7 @@ priv fn invoke(mut client: link.Stream, args: Vec<str>, call: Option<forward.Inv
             }
         }
         if call is .Some(tool) {
-            let result = forward.tool(mut client, tool, protocol)?
+            let result = forward.run_tool(mut client, tool)?
             if result is .Signal(sig) { std.sys.Stdio.eprintln("shh: remote signal $sig") }
             return result.status()
         }
@@ -185,28 +185,36 @@ pub fn fixture(compatibility: bool) -> u8
         }
         return 0
     }
-    let call: Option<forward.Invocation> = .None
-    let protocol: str = ""
-    if compatibility {
-        let parsed = forward.compatibility(args) catch {
-            _ => {
-                std.sys.Stdio.eprintln("shh: unsupported SSH option or invalid destination; no command sent")
+    let call: Option<forward.ToolCommand> = .None
+    if compatibility || (!args.is_empty() && args[0] == "--tool") {
+        let tail = if compatibility { args.clone() } else { args.slice(1, args.len()) }
+        let parsed = forward.parse_tool(tail) catch {
+            forward.ToolError.Unsupported(name) => {
+                std.sys.Stdio.eprintln("shh: unsupported or invalid $name; no command sent")
                 return 255
             }
         }
-        if parsed.host != "fixture" || (!parsed.user.is_empty() && parsed.user != "fixture")
-            || (parsed.port != 0 && parsed.port != 22) {
-            std.sys.Stdio.eprintln("shh: not the fixture identity")
-            return 255
+        let protocol = std.sys.Env.var("GIT_PROTOCOL") ?? ""
+        let plan = forward.prepare_tool(parsed, "fixture", "fixture", 22, 0, protocol) catch {
+            forward.ToolError.Unsupported(name) => {
+                std.sys.Stdio.eprintln("shh: cannot honor $name for this pairing; no command sent")
+                return 255
+            }
         }
-        if parsed.probe {
-            std.sys.Stdio.write_out(b"hostname fixture\nuser fixture\nport 22\n") catch { std.sys.IoError { .. } => return 255 }
-            return 0
+        let notice = parsed.tool_notice()
+        if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
+        match move plan {
+            .Probe(text) => {
+                std.sys.Stdio.write_out(text) ?? return 255
+                return 0
+            }
+            .Run(job) => {
+                call = .Some(move job)
+                args = ["tool", "fixture"]
+            }
         }
-        if parsed.git { protocol = std.sys.Env.var("GIT_PROTOCOL") ?? "" }
-        call = .Some(move parsed)
     }
-    run(args, call, protocol) catch {
+    run(args, call) catch {
         forward.Error.Spawn => {
             std.sys.Stdio.eprintln("shh: cannot start remote command")
             255

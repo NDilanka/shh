@@ -2,12 +2,15 @@
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 
 
 binary = str(Path(sys.argv[1]).resolve())
+native = str(Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
+remote_shell = shlex.quote(native) + " --tool" if native else shlex.quote(binary)
 
 
 def run(*cmd, status=0):
@@ -21,33 +24,61 @@ def run(*cmd, status=0):
 with tempfile.TemporaryDirectory() as home:
     root = Path(home)
     env = dict(PATH=os.environ["PATH"], HOME=home, LANG="C.UTF-8",
-               GIT_CONFIG_NOSYSTEM="1", GIT_SSH=binary,
+               GIT_CONFIG_NOSYSTEM="1", GIT_SSH_COMMAND=remote_shell,
                ANSIBLE_CONFIG=str(root / "ansible.cfg"))
-    assert b"hostname fixture" in run(binary, "-G", "fixture").stdout
-    for args in (["-o", "ProxyCommand=touch bad"], ["-A"], ["-oPasswordAuthentication=yes"],
-                 ["-p", "2201"], ["-l", "other"]):
+    assert run(binary, "-G", "fixture", "touch bad").stdout == b"hostname fixture\nuser fixture\nport 22\n"
+    assert not (root / "bad").exists()
+    for name, args in [(b"-o ProxyCommand", ["-o", "ProxyCommand=touch bad"]), (b"-A", ["-A"]),
+                       (b"-o PasswordAuthentication", ["-oPasswordAuthentication=yes"]),
+                       (b"-p", ["-p", "2201"]), (b"-l", ["-l", "other"]),
+                       (b"-o User", ["-o", "User=other"]), (b"-o ConnectTimeout", ["-oConnectTimeout=3"])]:
         r = run(binary, *args, "fixture", "touch bad", status=255)
-        assert not (root / "bad").exists() and r.stderr and not r.stdout
+        assert not (root / "bad").exists() and name in r.stderr and not r.stdout
     assert run(binary, "-p22", "-T", "fixture@fixture", "printf '%s' 'a b'").stdout == b"a b"
+    assert run(binary, "-oConnectTimeout=10", "fixture", "printf", "'<%s>'", "a\\ b", "''").stdout == b"<a b><>"
+    env["GIT_PROTOCOL"] = "unsupported"
+    run(binary, "-oSendEnv=GIT_PROTOCOL", "fixture", "touch bad", status=255)
+    assert not (root / "bad").exists()
     env["GIT_PROTOCOL"] = "version=2"
     assert run(binary, "-o", "SendEnv=GIT_PROTOCOL", "fixture", "printf %s \"$GIT_PROTOCOL\"").stdout == b"version=2"
     del env["GIT_PROTOCOL"]
-    run("git", "init", "--bare", "test.git")
-    run("git", "clone", f"fixture:{root}/test.git", "clone")
+    tricky = "space 'single' \"double\" $HOME ; &"
+    repo = root / (tricky + ".git")
+    run("git", "init", "--bare", repo)
+    env["GIT_TRACE"] = "1"
+    cloned = run("git", "clone", f"fixture:{repo}", "clone")
+    assert b"-G" in cloned.stderr and b"SendEnv=GIT_PROTOCOL" in cloned.stderr
+    del env["GIT_TRACE"]
     assert (root / "clone" / ".git").is_dir()
+    if native:
+        for program in ("git-upload-pack", "git-receive-pack"):
+            expected = run(program, "--advertise-refs", repo).stdout
+            assert run(native, "argv", program, "--advertise-refs", repo).stdout == expected
     data = bytes(range(256)) * 2048
     (root / "a b").write_bytes(data)
-    run("rsync", "-a", "-e", binary, "a b", f"fixture:{root}/copy")
-    assert (root / "copy").read_bytes() == data
+    run("rsync", "-a", "-e", remote_shell, "a b", f"fixture:{root}/copy with spaces")
+    assert (root / "copy with spaces").read_bytes() == data
+    run("rsync", "-as", "-e", remote_shell, "a b", f"fixture:{root}/{tricky}")
+    assert (root / tricky).read_bytes() == data
+    run("rsync", "-as", "-e", remote_shell, f"fixture:{root}/{tricky}", "round trip")
+    assert (root / "round trip").read_bytes() == data
     print("Git clone, protocol v2, rsync and unsupported-option refusal passed", flush=True)
 
     (root / "inventory").write_text("fixture ansible_python_interpreter=/usr/bin/python3\n")
-    (root / "ansible.cfg").write_text(f"""[defaults]
+    config = f"""[defaults]
 inventory = {root}/inventory
 remote_tmp = {root}/remote
 retry_files_enabled = False
 [ssh_connection]
 ssh_executable = {binary}
+"""
+    (root / "ansible.cfg").write_text(config)
+    stock = run("ansible", "fixture", "-vvvv", "-m", "raw", "-a", "touch bad", status=4)
+    assert not (root / "bad").exists() and b"unsupported or invalid -C" in stock.stdout
+    for flag in (b"-C", b"ControlMaster=auto", b"ControlPersist=60s"):
+        assert flag in stock.stdout
+    print("Default Ansible SSH arguments refused at -C; no remote effect", flush=True)
+    (root / "ansible.cfg").write_text(config + """\
 ssh_args = -T
 usetty = False
 pipelining = True
