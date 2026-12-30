@@ -1,5 +1,53 @@
 namespace forward
 
+@derive(Copy)
+pub struct SocksIpv4 {
+    pub address: u32
+    pub port: u16
+}
+
+@derive(Copy)
+pub enum SocksDestination { MachinePort(u16), PrivateEndpoint(SocksIpv4) }
+
+pub fn socks_destination(spec: str) -> SocksDestination fails { Error } {
+    let fields = spec.split(":")
+    if fields.len() != 2 { fail .InvalidCommand }
+    let port = port_number(fields[1])?
+    if port == 0 { fail .InvalidCommand }
+    if loopback(fields[0]) { return .MachinePort(port) }
+    let octets = fields[0].split(".")
+    if octets.len() != 4 { fail .InvalidCommand }
+    let address: u32 = 0
+    for part in octets {
+        let value = std.num.parse_u64(part) ?? fail .InvalidCommand
+        if value > 255 || part != "$value" { fail .InvalidCommand }
+        address = (address << 8) | value.to_u32()
+    }
+    if !private_socks_ipv4(address) { fail .InvalidCommand }
+    .PrivateEndpoint(SocksIpv4 { address, port })
+}
+
+priv fn private_socks_ipv4(address: u32) -> bool {
+    let a = address >> 24
+    let b = address >> 16 & 255
+    a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+        (a == 100 && b >= 64 && b <= 127)
+}
+
+priv fn connect_socks(target: SocksIpv4, allowed: Vec<SocksDestination>) -> i32 needs { Posix } {
+    if target.port == 0 { return -1 }
+    for grant in allowed {
+        match grant {
+            .MachinePort(port) if port == target.port && target.address == 0x7f000001 =>
+                return Posix.dial_socks(target.address, port, true),
+            .PrivateEndpoint(endpoint) if endpoint.address == target.address && endpoint.port == target.port &&
+                private_socks_ipv4(endpoint.address) => return Posix.dial_socks(endpoint.address, endpoint.port, false),
+            _ => (),
+        }
+    }
+    -1
+}
+
 pub fn Slot.abandon(mut s: Slot) needs { Posix } {
     if s.phase is .Hello | .Method | .Request || (s.phase is .Reject && !s.got_close) {
         close_fd(mut s.fd)
@@ -55,14 +103,18 @@ pub fn Slot.negotiate(mut s: Slot) needs { Posix } {
     }
     if b.len() < 4 { return }
     if b[1] != 1 || b[2] != 0 { s.respond(false); return }
+    let address: u32 = 0x7f000001
     if b[3] == 1 {
         if b.len() < 10 { return }
-        if !b[4..8].eq(b"\x7f\0\0\x01") { s.respond(false); return }
+        address = std.bytes.load_u32_be(b, 4)
+        if !s.exact_socks && address != 0x7f000001 { s.respond(false); return }
     } else if b[3] == 3 {
         if b.len() < 5 || b.len() < 7 + b[4].to_u64() { return }
         if !b[5..b.len() - 2].eq(b"localhost") { s.respond(false); return }
     } else { s.respond(false); return }
     s.port = std.bytes.load_u16_be(b, b.len() - 2)
+    if s.port == 0 { s.respond(false); return }
+    s.address = address
     s.phase = .Opening
     s.handshake.clear()
 }

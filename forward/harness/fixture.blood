@@ -10,7 +10,8 @@ priv fn job(socket: str) -> link.Worker {
     link.Worker { id: "job", owner: "test-device", generation: 1, kind: "exec", socket: socket.clone() }
 }
 
-priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<u16>, jump: u16,
+priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<u16>,
+    targets: Vec<forward.SocksDestination>, jump: u16,
     control: str, store: str, expanded: bool)
     needs { forward.Posix, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock } fails { forward.Error } {
     defer stream.close()
@@ -32,7 +33,15 @@ priv fn host(move stream: link.Stream, route: Option<forward.Route>, ports: Vec<
             std.sys.IoError { .. } => fail .Io, _ => ?
         }
     } else if route is .Some(r) {
-        listener(mut stream, request, r, ports) catch { std.sys.IoError { .. } => fail .Io, _ => ? }
+        if targets.is_empty() {
+            listener(mut stream, request, r, ports) catch { std.sys.IoError { .. } => fail .Io, _ => ? }
+        } else {
+            let b = forward.Bindings.new()
+            defer b.close()
+            b.serve_socks(mut stream, request, r, targets, 7, -1) catch {
+                std.sys.IoError { .. } => fail .Io, _ => ?,
+            }
+        }
     } else {
         forward.serve(mut stream, request, "/bin/sh") catch { std.sys.IoError { .. } => fail .Io, _ => ? }
     }
@@ -47,6 +56,7 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
     }
     let route: Option<forward.Route> = .None
     let ports: Vec<u16> = []
+    let targets: Vec<forward.SocksDestination> = []
     let jump: u16 = 0
     let control: str = ""
     let store: str = ""
@@ -63,6 +73,10 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
     } else if args[0] == "jump" && args.len() == 3 {
         jump = forward.port_number(args[2])?
         if jump == 0 { fail forward.Error.InvalidCommand }
+    } else if args[0] == "-D4" {
+        if args.len() < 3 || args.len() > 34 { fail forward.Error.InvalidCommand }
+        route = .Some(forward.socks_route(args[1])?)
+        for i in 2..args.len() { targets.push(forward.socks_destination(args[i])?) }
     } else if args[0] == "-L" || args[0] == "-R" || args[0] == "-D" {
         route = .Some(forward.route(args[0], args[1])?)
         if args[0] == "-D" {
@@ -82,7 +96,7 @@ priv fn run(args: Vec<str>, call: Option<forward.Invocation>, protocol: str) -> 
         let transport = fork { Backend.pump(left, right) }
         let worker = fork {
             let stream = pipe.recv() catch { std.sync.ChannelClosed { .. } => fail forward.Error.Io }
-            host(move stream, policy, ports, jump, control, store, args[0] == "expanded")?
+            host(move stream, policy, ports, targets, jump, control, store, args[0] == "expanded")?
         }
         let result = invoke(mut client, args, call, protocol, route, jump, store) catch {
             e => {

@@ -17,6 +17,8 @@ pub struct Slot {
     priv fd: i32 = -1
     priv phase: Phase = .Free
     priv port: u16 = 0
+    priv address: u32 = 0
+    priv exact_socks: bool = false
     priv blocks: Vec<Vec<u8>> = []
     priv offset: u64 = 0
     priv handshake: Vec<u8>
@@ -59,6 +61,19 @@ pub fn Slot.connect(mut s: Slot, route: Route, ports: Vec<u16>, port: u16) needs
 
 pub fn Slot.receive(mut s: Slot, listening: bool, route: Route, ports: Vec<u16>, tag: u8, body: [u8])
     needs { Posix } fails { Error } {
+    receive_port(mut s, listening, route, ports, [], tag, body)?
+}
+
+priv fn receive_port(mut s: Slot, listening: bool, route: Route, ports: Vec<u16>, targets: Vec<SocksDestination>,
+    tag: u8, body: [u8]) needs { Posix } fails { Error } {
+    if tag == OPEN && route.exact_socks {
+        if listening || !(s.phase is .Free) || body.len() != 7 { fail .Protocol }
+        s.set_peer_window(body[6])?
+        let target = SocksIpv4 { address: std.bytes.load_u32_be(body, 0), port: std.bytes.load_u16_be(body, 4) }
+        s.fd = connect_socks(target, targets)
+        if s.fd < 0 { s.end() } else { s.phase = .Dial }
+        return
+    }
     if tag == OPEN && !listening && s.phase is .Free && body.len() == 3 {
         s.set_peer_window(body[2])?
         s.connect(route, ports, std.bytes.load_u16_be(body, 0))
@@ -156,10 +171,15 @@ pub fn Slot.set_peer_window(mut s: Slot, window: u8) fails { Error } {
 pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { Posix } {
     frame.bytes[HEADER] = id.to_u8()
     if s.phase is .Opening {
-        frame.header(OPEN, 4)
-        frame.bytes[PREFIX] = (s.port >> 8).to_u8()
-        frame.bytes[PREFIX + 1] = (s.port & 255).to_u8()
-        frame.bytes[PREFIX + 2] = s.window.to_u8()
+        let at = PREFIX
+        if s.exact_socks {
+            frame.header(OPEN, 8)
+            for i in 0..4 { frame.bytes[PREFIX + i] = (s.address >> ((3 - i) * 8).to_u32() & 255).to_u8() }
+            at += 4
+        } else { frame.header(OPEN, 4) }
+        frame.bytes[at] = (s.port >> 8).to_u8()
+        frame.bytes[at + 1] = (s.port & 255).to_u8()
+        frame.bytes[at + 2] = s.window.to_u8()
         s.phase = .Pending
     } else if s.phase is .Accept {
         frame.header(READY, 2)
@@ -192,7 +212,8 @@ pub fn Slot.emit(mut s: Slot, mut frame: Frame, id: u64, event: Event) needs { P
     }
 }
 
-priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: Vec<u16>, cancel: i32)
+priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: Vec<u16>,
+    targets: Vec<SocksDestination>, cancel: i32)
     needs { Posix, std.sys.Net, std.sys.Process } fails { Error, std.sys.IoError } {
     let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail .Io }
     defer guard.restore()
@@ -235,7 +256,7 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
             let data = incoming.data.view_of()
             if data.len() < PREFIX { fail .Protocol }
             let id = data[HEADER].to_u64()
-            slots[id].receive(listener >= 0, route, ports, data[0], data[PREFIX..])?
+            receive_port(mut slots[id], listener >= 0, route, ports, targets, data[0], data[PREFIX..])?
             incoming.clear()
         }
         if incoming.finished {
@@ -251,7 +272,7 @@ priv fn multiplex(mut stream: link.Stream, listener: i32, route: Route, ports: V
             }
             slots[free] = Slot {
                 fd: client, phase: if route.dynamic { .Hello } else { .Opening },
-                port: route.destination.port, handshake: [],
+                port: route.destination.port, exact_socks: route.exact_socks, handshake: [],
             }
         }
         let first = next

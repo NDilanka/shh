@@ -24,6 +24,7 @@ pub shareable extern service Posix {
     priv fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
     priv fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
     priv fn socket(port: u16, path: [u8], listen: bool, mut bound: u16, mut inode: u64) -> i32 = "shh_forward_socket"
+    priv fn dial_socks(address: u32, port: u16, machine: bool) -> i32 = "shh_forward_dial_socks"
     priv fn accept(fd: i32) -> i32 fails { std.os.Errno } = "shh_forward_accept"
     priv fn connected(fd: i32) -> bool = "shh_forward_connected"
     priv fn abort(fd: i32) = "shh_forward_abort"
