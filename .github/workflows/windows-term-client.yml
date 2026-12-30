@@ -62,7 +62,7 @@ jobs:
           New-Item -ItemType Directory "$baseline\adapter"
           Copy-Item "$env:GITHUB_WORKSPACE\console\win\terminal\*.blood" "$baseline\adapter"
           Copy-Item -Recurse "$trial\link","$trial\stream","$trial\probe" $baseline
-          Copy-Item "$trial\package.lock" $baseline
+          Copy-Item "$env:GITHUB_WORKSPACE\console\win\terminal\probe.lock" "$baseline\package.lock"
           'Workspace { members: ["adapter", "stream", "probe", "link"] }' | Set-Content "$baseline\workspace.blood"
           $env:BLOOD_DB = "$env:RUNNER_TEMP\term-baseline-db"
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\term-baseline-cache"
