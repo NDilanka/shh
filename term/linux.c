@@ -20,6 +20,34 @@ int32_t shh_term_adopt(void) {
     return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 }
 
+static int child_pipe[2] = {-1, -1};
+
+static void on_child_exit(int sig) {
+    (void)sig;
+    int saved = errno;
+    const uint8_t pulse = 1;
+    ssize_t ignored = write(child_pipe[1], &pulse, 1);
+    (void)ignored;
+    errno = saved;
+}
+
+// Only the dedicated subreaper owns this process-wide handler. Install it
+// before spawning the PTY; no signal may be lost between waitpid and poll.
+int32_t shh_term_watch_children(void) {
+    if (pipe2(child_pipe, O_NONBLOCK | O_CLOEXEC)) return -1;
+    struct sigaction action = {.sa_handler = on_child_exit, .sa_flags = SA_NOCLDSTOP};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD, &action, NULL) < 0) {
+        close(child_pipe[0]);
+        close(child_pipe[1]);
+        return -1;
+    }
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    return pthread_sigmask(SIG_UNBLOCK, &signals, NULL) == 0 ? child_pipe[0] : -1;
+}
+
 // Only the dedicated worker calls this, after the PTY package has reaped
 // its own child. Include Linux clone children using non-SIGCHLD termination.
 int32_t shh_term_reap(void) {

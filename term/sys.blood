@@ -2,6 +2,7 @@ namespace term
 
 pub shareable extern service Sys {
     priv fn adopt() -> i32 = "shh_term_adopt";
+    priv fn watch_children() -> i32 = "shh_term_watch_children";
     priv fn reap() -> i32 = "shh_term_reap";
     priv fn stop_child(pid: i32) -> i32 = "shh_term_stop_child";
     priv fn session(pid: u32) -> i32 = "shh_term_session";
@@ -25,6 +26,11 @@ pub shareable extern service Sys {
 pub extern service Tty {
     priv fn raw(reset: [u8]) -> i32 = "shh_term_raw";
     priv fn restore() -> i32 = "shh_term_restore";
+}
+
+priv fn drain_wake(fd: i32) needs { Sys } {
+    let wake = [0u8; 256]
+    let _ = Sys.read(fd, mut wake)
 }
 
 priv fn receive(fd: i32, mut buf: std.bytes.Bytes) -> i32 needs { Sys } {

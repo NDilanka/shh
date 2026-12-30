@@ -1,0 +1,46 @@
+namespace forward
+
+@derive(Copy)
+pub struct PortReady {
+    pub fd: i32
+    pub readable: bool
+    pub writable: bool
+    pub hangup: bool
+    pub error: bool
+}
+
+priv const POLLNVAL: i16 = 32
+
+/// Poll borrowed descriptor numbers once. The caller must retire a registration
+/// before closing or replacing its descriptor: poll cannot distinguish reuse
+/// of the same number. On interruption, return no events so the caller can
+/// recheck deadlines. Use -1 to wait indefinitely, or 0 to check immediately.
+pub fn ready_ports(interests: Vec<PortInterest>, millis: i32) -> Vec<PortReady>
+    needs { Posix } fails { Error } {
+    if millis < -1 { fail .InvalidCommand }
+    let events: Vec<Event> = Vec.with_capacity(interests.len())
+    for item in interests {
+        let mask: i16 = (if item.read { std.os.POLLIN } else { 0 }) |
+                        (if item.write { std.os.POLLOUT } else { 0 })
+        events.push(Event { fd: item.fd, events: mask })
+    }
+    let count = events.len()
+    let ready = Posix.poll(mut events.items.slice_mut(0, count), count, millis) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return [] }
+            fail .Io
+        }
+    }
+    let out: Vec<PortReady> = Vec.with_capacity(ready.to_u64())
+    for event in events {
+        if event.ready == 0 { continue }
+        out.push(PortReady {
+            fd: event.fd,
+            readable: event.ready & std.os.POLLIN != 0,
+            writable: event.ready & std.os.POLLOUT != 0,
+            hangup: event.ready & std.os.POLLHUP != 0,
+            error: event.ready & (std.os.POLLERR | POLLNVAL) != 0,
+        })
+    }
+    out
+}

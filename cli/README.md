@@ -115,3 +115,12 @@ python3 -B cli/check_busy_recovery.py --seconds 60
 The command test checks one-use pairing, a refused second daemon start, remote exit 255, status at capacity and after restart, removal and access by a second device. The default test checks a real PTY, command and status, binary upload and download, and a loopback listener. It replaces the client address, then blocks both directions for 60 seconds with one line of pending input. It checks the original shell PID, shell state, held lock, session ID, listener socket and fresh responses before removing the device. `--seconds 3` is a short pilot, not equivalent. These are builder checks, not independent scores.
 
 The registry test checks ordinary exits, removal races, worker reaping, corrupted registrations and missing stop records. It also interrupts just the private daemon twice while a live worker is unreachable, checks that a second device can still connect, then restores the worker socket and waits for confirmed removal.
+
+To check a worker across a host update, use the `build/` directory from the exact published `b147d58a` test package and the candidate's `build/` directory:
+
+```sh
+unshare --map-current-user --net --pid --mount-proc --fork --keep-caps \
+  python3 -B cli/check_worker_update.py /path/to/frozen/build "$PWD/build"
+```
+
+For idle CPU and context switches, run `python3 -B cli/check_idle.py --protocol shh --case CASE`. Use `zero`, `terminal`, `forward`, `many` (32 listeners for one device and one for another), or `silent` (an open forwarded TCP connection without payload). The private OpenSSH control uses `--protocol ssh --nss /path/to/libnss_wrapper.so` with disposable account records, keys and a listener on the same private cable. For 33 listeners, OpenSSH uses one login with 33 `-L` options; SHH uses separate paired connections. Counters include all private process descendants, separately for each side, and report process, thread and transport counts. Context switches are a measure of scheduling activity, not a count of kernel wake events. `--seconds 3` is a fixture pilot; use the default 60-second interval for comparison.

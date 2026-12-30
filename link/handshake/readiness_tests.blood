@@ -1,0 +1,52 @@
+namespace handshake
+
+test "a quiet bridge watches reads, not writes, and holds backpressure" {
+    if !std.os.linux() { return }
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (worker, io) = link.pair()?
+        defer worker.close()
+        defer io.close()
+        io.set_nonblocking(true)?
+        let p = Pump.new()
+        assert p.interests(io).read && !p.interests(io).write
+
+        p.outbound.push_bytes(b"not yet queued on QUIC")
+        assert !p.interests(io).read && !p.interests(io).write
+        p.offset = p.outbound.len()
+        p.inbound.push_bytes(b"local output")
+        assert p.interests(io).read && p.interests(io).write
+        p.inbound.clear()
+        p.received = true
+        assert p.interests(io).write
+        p.delivered = true
+        assert !p.interests(io).write
+
+        p.sent = true
+        assert p.done() && !p.interests(io).read && !p.interests(io).write
+    }
+}
+
+test "idle server waits on real UDP readiness without a periodic deadline" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, quic.Native, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let seed = random_key()?
+        let s = quic.Server.bind(local, quic.ServerConfig {
+            cert_pem: pem(false, leaf(seed)?)?, key_pem: pem(true, seed)?, alpn: ["shh/1"],
+        })?
+        defer s.close()
+        let peer = std.sys.bind_udp(local)?
+        defer std.sys.Net.close_quiet(move peer)
+        assert s.next_wakeup_ns().is_none()
+        assert std.sys.Net.send_to(peer, s.local_addr(), b"not a QUIC packet")? == 17
+        {
+            let fds = std.os.poll_batch_fd(s.wait_fd(), std.os.POLLIN)
+            assert std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 200)? == 1
+            assert (fds.items[0].revents & std.os.POLLIN) != 0
+        }
+        s.drive_once(0)?
+        assert s.next_event().is_none() && s.next_wakeup_ns().is_none()
+        let fds = std.os.poll_batch_fd(s.wait_fd(), std.os.POLLIN)
+        assert std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0)? == 0
+    }
+}
