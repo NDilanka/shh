@@ -12,7 +12,7 @@ pub fn message(error: Error) -> str {
         .Mismatch => "file verification failed",
         .Unsafe => "unsafe file name, link or file type",
         .LocalInUse => "Another copy to this file is still running on this machine. This attempt changed nothing.",
-        .LocalPartial { path } => "This unfinished file belongs to a different copy: '${path}'. This attempt changed nothing.",
+        .LocalPartial { path } => "This unfinished file cannot be safely resumed: '${path}'. Nothing was replaced.",
         .Busy => "another copy is using the destination",
         .InUse => "Another copy to this file is still open. This attempt changed nothing.",
         .NotAdmitted => "Busy. Nothing started.",

@@ -27,7 +27,10 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
         assert b"lab is not paired" in invoke("cp", path, "lab:file").stderr
         assert b"lab is not paired" in invoke("cp", "lab:file", path).stderr
     for path in ("C:relative", "X:", r"\\server\share", "also:remote"):
-        assert b"Nothing sent." in invoke("cp", path, "lab:file").stderr
+        for src, dst in ((path, "lab:file"), ("lab:file", path)):
+            invalid = invoke("cp", src, dst)
+            assert not invalid.stdout
+            assert b"invalid Windows copy paths" in invalid.stderr and b"Nothing sent." in invalid.stderr
     for args in [("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab"),
                  ("--tool", "lab", "true")]:
         disabled = invoke(*args)

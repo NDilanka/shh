@@ -48,8 +48,8 @@ priv fn windows_copy(p: files.Plan, pin: [u8], mut stream: link.Stream) -> link.
     let cwd = std.sys.cwd() ?? return .Done { status: error("Cannot open the local working directory.") }
     winfileclient.transfer(p, pin, cwd, mut stream) catch {
         files.Error.Disconnected | std.os.Errno { .. } => .Unknown,
-        files.Error.Unsafe => .Done { status: error("Windows copy supports only regular files on local NTFS. Folders and links cannot be copied.") },
-        files.Error.Invalid => .Done { status: error("Invalid file data or a name Windows cannot store.") },
+        files.Error.Unsafe => .Done { status: error("Windows copy refused an unsupported or unsafe file, directory or partial. Nothing was replaced.") },
+        files.Error.Invalid => .Done { status: error("Windows copy refused invalid file data or an invalid local path. Local paths must match their stored spelling on NTFS.") },
         files.Error.LocalInUse => .Done { status: error("The local file or partial is in use. Nothing was replaced.") },
         files.Error.Denied => .Done { status: error("Windows refused the file, folder or file metadata.") },
         e => .Done { status: error(files.message(e)) },

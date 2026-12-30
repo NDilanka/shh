@@ -91,7 +91,7 @@ priv fn local_copy_worker(queue: std.sync.Channel<FixtureJob>, mode: u64, progre
         Error.Changed => { signal_copy_changed(mut s); return 9 },
         Error.Denied => return 5,
         Error.LocalPartial { path } => {
-            assert message(.LocalPartial { path: path.clone() }) == "This unfinished file belongs to a different copy: 'C:\\.shh-partials\\destination'. This attempt changed nothing."
+            assert message(.LocalPartial { path: path.clone() }) == "This unfinished file cannot be safely resumed: 'C:\\.shh-partials\\destination'. Nothing was replaced."
             return 6
         },
         Error.Mismatch => return 7,
@@ -179,6 +179,65 @@ priv fn windows_fixture_file(mode: u64) -> std.os.Fd needs { Native, std.os.Libc
     std.os.unlink_bytes(name)?
     if mode is 1 | 2 { assert file.pwrite(if mode == 2 { b"xyz" } else { b"abc" }, 0)? == 3 }
     move file
+}
+
+test "Windows download distinguishes pre-header Changed from unsupported offer tags" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live } {
+        let plan = parse_windows(b"alias:dir/item", b"C:\\destination")?
+        for tag in [CHANGED, DIRECTORY, LINK] {
+            let (s, peer) = link.pair()?
+            defer s.close()
+            defer peer.close()
+            peer.send([tag])?
+            peer.finish()?
+            let refused = try {
+                let _ = windows_read_offer(plan, b"host-A", mut s)?
+                false
+            } catch {
+                Error.Changed => tag == CHANGED,
+                Error.Unsafe => tag != CHANGED,
+                _ => ?,
+            }
+            assert refused
+        }
+    }
+}
+
+test "Windows payload validation refuses invalid metadata and lengths without taking the descriptor" {
+    provide { Native, std.os.Libc, std.sys.Net.Live, std.sys.Unix.Live } {
+        let file = windows_fixture_file(1)?
+        defer std.os.close_quiet(move file)
+        let (s, peer) = link.pair()?
+        defer s.close()
+        peer.close()
+        let send = parse_windows(b"C:\\source", b"alias:dir/item")?
+        let zero = std.os.Timespec { sec: 0, nsec: 0 }
+        let meta = LocalMetadata { size: 3, mode: 0o600, times: std.os.FileTimes { access: zero, modified: zero } }
+        for i in 0u64..3u64 {
+            let m = meta
+            if i == 1 { m.size = 2 }
+            if i == 2 { m.times.modified.nsec = 1000000000 }
+            let refused = try {
+                windows_send_payload(send, file, if i == 0 { b".." } else { b"ok" }, m, [0u8; 32], mut s)?
+                false
+            } catch {
+                Error.Unsafe => i == 0,
+                Error.Changed => i == 1,
+                Error.Invalid => i == 2,
+                _ => ?,
+            }
+            assert refused && std.bytes.eq(read_block(file, 0, 3)?, b"abc")
+        }
+        for prefix in [2u64, 4] {
+            let offer = DownloadOffer { leaf_name: bytes(b"item"), metadata: meta, source_version: buffer(32), binding: buffer(32) }
+            let refused = try { windows_receive_payload(offer, mut file, prefix, 3, mut s)?; false } catch {
+                Error.Changed => prefix == 2,
+                Error.Mismatch => prefix == 4,
+                _ => ?,
+            }
+            assert refused && std.bytes.eq(read_block(file, 0, 3)?, b"abc")
+        }
+    }
 }
 
 test "Windows download edge preflights, rehashes reused data, and publishes only after commit and FIN" {

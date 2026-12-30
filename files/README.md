@@ -172,6 +172,13 @@ paths and one-letter drive-shaped aliases such as `C:`, as well as UNC,
 device and verbatim paths, are refused. The local provider owns validation
 of actual Windows names and filesystem objects.
 
+Uploads from Windows advertise mode `0600`; files marked read-only on
+Windows are refused as upload sources. Downloads to Windows require mode
+`0600`. A Linux `0644` file is refused before a Windows partial is opened,
+even when the local destination already exists. The provider does not
+translate NTFS DACLs to or from Unix permissions. When writing to NTFS, it
+rounds access and modification times down to a 100-nanosecond tick.
+
 After accepting the `file` opener, use ordinary provider functions with
 Libc and the platform's native service. Use `plan.local_operand()` and
 `plan.local_direction()` to resolve and pin the local path. Keep each
