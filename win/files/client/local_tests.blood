@@ -31,19 +31,30 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         let (upload, ended) = link.pair()?
         defer upload.close()
         ended.reset()
-        let outcome = transfer(send, b"host-A", cwd, mut upload) catch {
-            files.Error.Changed => {
-                std.sys.Stdio.eprintln("guard test: unexpected Changed on upload; check source writer after failure")
-                let retry = std.os.open_bytes(source, std.os.O_RDWR, 0)?
-                std.os.close_quiet(move retry)
-                std.sys.Stdio.eprintln("guard test: source writer reopened after Changed")
-                fail files.Error.Changed
-            },
-            _ => ?,
+        let outcome = try {
+            transfer(send, b"host-A", cwd, mut upload) catch {
+                std.os.Errno { code } => {
+                    std.sys.Stdio.eprintln("guard test: reset upload unexpectedly returned errno $code")
+                    fail files.Error.Disconnected
+                },
+                _ => ?,
+            }
         }
-        assert outcome is .Unknown
         let writer = std.os.open_bytes(source, std.os.O_RDWR, 0)?
         std.os.close_quiet(move writer)
+        std.sys.Stdio.eprintln("guard test: source writer reopened")
+        let original = root.path()
+        let moved = "$original-released"
+        std.sys.Fs.rename(original, moved)?
+        std.sys.Fs.rename(moved, original)?
+        std.sys.Stdio.eprintln("guard test: source parent renamed and restored")
+        match move outcome {
+            .Ok(result) => assert result is .Unknown,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("guard test: reset upload unexpectedly returned a failure")
+                fail move e
+            },
+        }
 
         std.sys.Stdio.eprintln("guard test: bad metadata, expect Denied before stage acquisition")
         let receive = files.parse_windows(b"lab:dir/item", target)?

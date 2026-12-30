@@ -1,5 +1,6 @@
 Package {
     name: "winfiles"
+    caps: [.Stdio]
     ffi: Ffi {
         symbols: ["CreateFileW", "CloseHandle", "GetLastError", "ReOpenFile", "SetFileTime", "GetDriveTypeW",
             "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "NtSetInformationFile",

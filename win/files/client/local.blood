@@ -67,8 +67,8 @@ pub fn transfer(plan: files.Plan, pin: [u8], cwd: str, mut stream: link.Stream) 
     let direction: winfiles.LocalDirection = if plan.local_direction() is .Send { .Send } else { .Receive }
     std.sys.Stdio.eprintln("copy trace: native resolve")
     let path = winfiles.resolve(plan.local_operand(), direction, cwd) catch {
-        std.os.Errno { .. } => fail files.Error.Denied,
-        e => fail local_error(move e),
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("copy trace: resolve errno $code"); fail files.Error.Denied },
+        e => { std.sys.Stdio.eprintln("copy trace: ${winfiles.message(e)}"); fail local_error(move e) },
     }
     defer { winfiles.close_path(move path); std.sys.Stdio.eprintln("copy trace: native close path completed") }
     try {

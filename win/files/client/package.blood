@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep { name: "files", caps: [.Net], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
-        Dep { name: "winfiles", allow_ffi: true },
+        Dep { name: "winfiles", caps: [.Stdio], allow_ffi: true },
         Dep { name: "winstream", caps: [.Net], allow_ffi: true },
     ]
 }

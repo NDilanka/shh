@@ -88,7 +88,8 @@ priv fn close_guards(handles: Vec<u64>) needs { Native } {
 
 /// Follow a validated local path from its drive root, never through an unpinned ancestor.
 pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
-    needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    needs { Native, std.os.Libc, std.sys.Stdio } fails { Error, std.os.Errno } {
+    std.sys.Stdio.eprintln("resolve trace: validate and classify path")
     let text = std.text.from_utf8_slice(local) catch { _ => fail Error.Name }
     let full = absolute(text, cwd)?
     if full.len() > 32760 { fail .Name }
@@ -100,9 +101,10 @@ pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
         for part in tail.split("\\") { parts.push(validate_leaf(part)?) }
     } else if full.len() != 3 { fail .Name }
     if Native.drive_type(std.sys.to_win32_wide_path(root)) != 3 { fail .Unsupported }
+    std.sys.Stdio.eprintln("resolve trace: pin NTFS root")
     let base = pin_root(root)?
     let handles: Vec<u64> = [base]
-    errdefer close_guards(handles)
+    errdefer { close_guards(handles); std.sys.Stdio.eprintln("resolve trace: released acquired ancestor handles") }
     if Native.ntfs(base) == 0 { fail .Unsupported }
     if parts.is_empty() {
         if direction == .Send { fail .Unsupported }
@@ -110,6 +112,7 @@ pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
         return LocalPath { guard: move handles, parent: move root, leaf: "", identity: id }
     }
     let path = root
+    std.sys.Stdio.eprintln("resolve trace: pin ancestors")
     for i in 0..parts.len() - 1 {
         if !path.ends_with("\\") { path.push("\\") }
         path.push(parts[i])
@@ -117,8 +120,13 @@ pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
     }
     let leaf = parts[parts.len() - 1].clone()
     let h = handles[handles.len() - 1]
-    let dir = checked_dir(h, path)?
+    std.sys.Stdio.eprintln("resolve trace: verify pinned parent identity")
+    let dir = checked_dir(h, path) catch {
+        Error.Changed => { std.sys.Stdio.eprintln("resolve trace: parent identity changed"); fail Error.Changed },
+        _ => ?,
+    }
     defer dir.close_quiet()
+    std.sys.Stdio.eprintln("resolve trace: stat leaf")
     let current = stat_child(dir, leaf)?
     if current is .Some(st) && std.sys.stat_mode(st) & 0xf000 == 0x4000 {
         if direction == .Send { fail .Unsupported }
@@ -127,7 +135,11 @@ pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
         leaf = ""
     } else {
         if directory_only { fail .Unsupported }
-        let _ = snapshot(dir, path, leaf, current)?
+        std.sys.Stdio.eprintln("resolve trace: pin leaf snapshot")
+        let _ = snapshot(dir, path, leaf, current) catch {
+            Error.Changed => { std.sys.Stdio.eprintln("resolve trace: file changed during leaf snapshot"); fail Error.Changed },
+            _ => ?,
+        }
         if direction == .Send && current.is_none() { fail .Denied }
     }
     let id = file_id(handles[handles.len() - 1])?
