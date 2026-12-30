@@ -4,6 +4,8 @@ Package {
     deps: [
         Dep { name: "term", caps: [.Net, .Env, .Stdio, .Random, .Process, .Fs, .Scheduler, .Clock], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
+        Dep { name: "winconsole", caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "pty", source: .Blood, allow_ffi: true },
     ]
 }

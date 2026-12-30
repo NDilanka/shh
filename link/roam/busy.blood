@@ -1,0 +1,121 @@
+namespace roam.busy
+
+priv fn input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, handshake.Error } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 11000 {
+        if std.sys.Stdio.read_in_max(mut data, 1)? == 0 { fail handshake.Error.Unknown }
+        if data.byte(data.len() - 1) == '\n' {
+            data.truncate(data.len() - 1)
+            return data.to_str()?
+        }
+    }
+    fail handshake.Error.Protocol
+}
+
+priv fn host(root: str, silent: bool) needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    std.sys.Stdio, quic.Native, handshake.OpenSSL } fails { std.os.Errno, std.sys.IoError, quic.Error, handshake.Error } {
+    let machine = handshake.start(root, "10.44.11.2", 0)?
+    let address = std.sys.SocketAddr.parse_ip("10.44.11.2", 0) catch { _ => fail handshake.Error.Protocol }
+    let config = quic.ServerConfig {
+        cert_pem: handshake.pem(false, machine.der)?, key_pem: handshake.pem(true, machine.seed)?,
+        alpn: ["shh/1"],
+    }
+    let s = quic.Server.bind(address, config)?
+    defer s.close()
+    handshake.set_port(root, s.local_addr().port())?
+    let first = handshake.invite(root, handshake.Grant { rights: ["exec"] })?
+    let second = handshake.invite(root, handshake.Grant {})?
+    std.sys.Stdio.write_out("$first\n$second\n")?
+    let peers: Map<u64, handshake.Peer> = Map.new()
+    loop {
+        s.drive_once(5)?
+        while s.next_event() is .Some(ev) {
+            if ev is .PeerConnected { conn_id, .. } { peers.insert(conn_id, handshake.Peer.new(conn_id)) }
+            if ev is .PeerClosed { conn_id, .. } { let _ = peers.remove(conn_id) }
+            let .StreamReadable { conn_id, stream_id, fin } = ev else { continue }
+            if silent {
+                let data = std.bytes.Bytes.new()
+                let _ = s.stream_read(conn_id, stream_id, mut data, 1024)?
+                if fin && stream_id.raw() == 0 { std.sys.Stdio.write_out("control received\n")? }
+                continue
+            }
+            let .Some(peer) = peers.remove(conn_id) else { continue }
+            let contended = handshake.try_devices(root)?.is_none()
+            let principal = peer.readable(mut s, stream_id, root, machine) catch {
+                handshake.Error.Refused => { s.close_conn(conn_id, 1, "refused")?; continue },
+                _ => ?,
+            }
+            if fin && stream_id.raw() == 0 && contended {
+                if principal.is_some() || peer.principal().is_some() { fail handshake.Error.Protocol }
+                std.sys.Stdio.write_out("busy reply queued\n")?
+            }
+            if principal is .Some(p) {
+                if !p.has("exec") || stream_id.raw() != 4 { fail handshake.Error.Protocol }
+                let data = std.bytes.Bytes.new()
+                let got = s.stream_read(conn_id, stream_id, mut data, 16)?
+                if got.fin || !data.view_of().eq(b"question") { fail handshake.Error.Protocol }
+                if s.stream_write(conn_id, stream_id, b"answer", false)? != 6 { fail handshake.Error.Protocol }
+            }
+            peers.insert(conn_id, move peer)
+        }
+    }
+}
+
+priv fn device(root: str, mode: str, budget_ms: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio,
+    quic.Native, handshake.ClientStore, handshake.OpenSSL } fails { std.sys.IoError, quic.Error, handshake.Error, std.Malformed } {
+    let pair = mode == "pair"
+    let login = if pair { handshake.prepare(root, "box", input()?)? } else { handshake.lookup(root, "box")? }
+    let local = std.sys.SocketAddr.parse_ip("10.44.11.1", 0)?
+    let before = std.sys.Clock.now()
+    let deadline: Option<u64> = if budget_ms == 0 { .None } else { .Some(before + budget_ms * 1_000_000) }
+    let c = handshake.dial_until(login, local, deadline) catch {
+        handshake.Error.Busy => {
+            let _ = handshake.lookup(root, "box")?
+            let elapsed = (std.sys.Clock.now() - before) / 1_000_000
+            std.sys.Stdio.write_out("busy; alias kept; $elapsed ms\n")?
+            return
+        },
+        handshake.Error.TimedOut => {
+            let _ = handshake.lookup(root, "box")?
+            let elapsed = (std.sys.Clock.now() - before) / 1_000_000
+            std.sys.Stdio.write_out("timed out; alias kept; $elapsed ms\n")?
+            return
+        },
+        _ => ?,
+    }
+    defer c.close(0, "done")
+    let elapsed = (std.sys.Clock.now() - before) / 1_000_000
+    std.sys.Stdio.write_out("accepted; $elapsed ms\n")?
+    if mode != "interactive" { return }
+    let id = c.open_bidi_stream()?
+    while input()? == "go" {
+        c.stream_write_all(id, b"question", false)?
+        let answer = std.bytes.Bytes.new()
+        let got = c.stream_read_to_end(id, mut answer, 6, 2000)?
+        if got != 6 || !answer.view_of().eq(b"answer") { fail handshake.Error.Protocol }
+        std.sys.Stdio.write_out("answered\n")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, handshake.LinuxStore, handshake.OpenSSL, quic.Native } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        try {
+            if args[0] == "server" && args.len() == 2 { host(args[1], false)? }
+            else if args[0] == "silent-server" && args.len() == 2 { host(args[1], true)? }
+            else if args[0] == "client" && args.len() == 3 { device(args[1], args[2], 0)? }
+            else if args[0] == "client" && args.len() == 4 {
+                let budget = std.num.parse_u64(args[3]) ?? return 2
+                if budget > 60_000 { return 2 }
+                device(args[1], args[2], budget)?
+            } else { return 2 }
+            0u8
+        } catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("registry error $code"); 1u8 },
+            quic.Error.Timeout => { std.sys.Stdio.eprintln("fixture timed out"); 1u8 },
+            handshake.Error.Refused => { std.sys.Stdio.eprintln("fixture refused"); 1u8 },
+            _ => { std.sys.Stdio.eprintln("fixture failed"); 1u8 },
+        }
+    }
+}

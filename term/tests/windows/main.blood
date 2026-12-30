@@ -1,0 +1,110 @@
+namespace termprobe
+
+// Script a peer independently of the Linux worker. Use the same input,
+// readback, resize and restoration checks as the standalone console probe.
+priv fn record(mut bytes: std.bytes.Bytes, kind: u8, number: u64, body: [u8]) {
+    bytes.push_byte(kind)
+    bytes.push_u64_be(number)
+    bytes.push_u32_be(body.len().to_u32())
+    bytes.push_bytes(body)
+}
+
+priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
+    needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    defer stream.close()
+    let data = std.bytes.Bytes.new()
+    if mode == "history" {
+        record(mut data, 18, 5, b"a\x00b\r\n")
+    } else {
+        let alt = mode.starts_with("alt-")
+        let cancel = mode.ends_with("cancel")
+        let expected = if cancel { "\x03" } else if alt { "a" } else { "a\x03✓" }
+        record(mut data, 16, 0, "0123456789abcdefjob")
+        let screen = if alt { "\x1b[2J\x1b[H\x1b[31mR\x1b[0m" } else { "\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m" }
+        record(mut data, 17, 0, screen)
+        stream.send(data.view_of())?
+        data.clear()
+        let painted = false
+        let resized = mode == "cancel"
+        let keys = std.bytes.Bytes.new()
+        while !painted || !resized || keys.len() < expected.len() {
+            if stream.read(mut data, 4096)? == 0 { return false }
+            while data.len() >= 13 {
+                let bytes = data.view_of()
+                let number = std.bytes.load_u64_be(bytes, 1)
+                let length = std.bytes.load_u32_be(bytes, 9).to_u64()
+                if data.len() < 13 + length { break }
+                match bytes[0] {
+                    1 => {
+                        if number + (2u64 << 16) != size { return false }
+                        resized = true
+                        if alt { std.sys.Stdio.eprintln("resized") }
+                    },
+                    2 => {
+                        if number != keys.len() { return false }
+                        keys.push_bytes(bytes[13..13 + length])
+                    },
+                    3 => { painted = true; std.sys.Stdio.eprintln("ready") },
+                    4 => if number != 0 || length != 0 { return false },
+                    _ => return false,
+                }
+                data.consume(13 + length)
+            }
+        }
+        if !keys.view_of().eq(expected) { return false }
+        if mode == "alt-reset" { return true }
+        data.clear()
+        record(mut data, 19, keys.len(), [])
+    }
+    record(mut data, 20, if mode.ends_with("cancel") { 22 } else { 0 }, [])
+    stream.send(data.view_of())?
+    stream.finish()?
+    data.clear()
+    while stream.read(mut data, 4096)? != 0 { data.clear() }
+    true
+}
+
+priv fn exercise(mut c: term.Client, mode: str) -> u8
+    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks, term.Sys, terminal.HostSys,
+        std.os.Libc, std.os.ExitCleanup, winconsole.Native } fails { std.sys.IoError } {
+    let (a, b) = link.pair()?
+    if mode == "reset" {
+        b.reset()
+        defer a.close()
+        return if term.run(mut c, mut a) is .Unknown { 19 } else { 40 }
+    }
+    let queue = std.sync.Channel.new<link.Stream>(1)
+    defer queue.close_drain { move extra => extra.close() }
+    match queue.try_send(move b) {
+        .Ok(_) => (),
+        .Err(.Full(extra)) | .Err(.Closed(extra)) => { extra.close(); a.close(); return 41 },
+    }
+    let (kind, params) = c.opener()
+    if kind != "attach" || params.len() != 18 { a.close(); return 42 }
+    let size = std.bytes.load_u64_be(params, 6)
+    scope {
+        let task = fork {
+            if (try queue.recv()) is .Ok(s) { peer(move s, mode, size) ?? false } else { false }
+        }
+        let result = term.run(mut c, mut a)
+        a.close()
+        if !task.join_ok() { return 43 }
+        match result {
+            .Done { status } => status,
+            .Resume { kind: next, .. } if mode == "alt-reset" && next == "attach" => 19,
+            _ => 44,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
+        winstream.WinSock, winstream.Local, term.Sys, term.Tty, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { return 64 }
+        let mode = if args[0] == "history" { term.Mode.History } else { term.Mode.Attach }
+        let c = term.Client.start(mode, "job") ?? return 10
+        defer c.close()
+        exercise(mut c, args[0]) ?? 45
+    }
+}

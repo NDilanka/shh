@@ -80,3 +80,63 @@ test "invitation validity ends exactly at five minutes" {
     let offer = Offer { issued: 10, hash: "", grant: Grant {} }
     assert !usable(offer, 9) && usable(offer, 10) && usable(offer, 309) && !usable(offer, 310)
 }
+
+test "contended identity transactions leave snapshots and invitations intact" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-contention")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let host = "$root/machine"
+        let client = "$root/client"
+        let _ = start(host, "127.0.0.1", 24001)?
+        let first = prepare(client, "first", invite(host, Grant {})?)?
+        assert authorize(host, proof_for(first)?)?.is_none()
+        let login = lookup(client, "first")?
+        let .Some(signed) = authorize(host, proof_for(login)?)? else { assert false; return }
+        let pending = prepare(client, "pending", invite(host, Grant {})?)?
+        let principal = signed.principal()
+        {
+            let lock = std.os.lock_file("$host/identity.lock")?
+            defer std.os.close_quiet(move lock)
+            let begin = std.sys.Clock.now()
+            assert try_devices(host)?.is_none()
+            assert current(host, principal)?.id == signed.id
+            let refused: bool = try {
+                let _ = authorize(host, proof_for(pending)?)?
+                false
+            } catch { Error.Busy => true, e => fail e }
+            assert refused
+            assert std.sys.Clock.now() - begin < 750_000_000
+            let listed: bool = try {
+                let _ = devices(host)?
+                false
+            } catch { Error.Busy => true, e => fail e }
+            assert listed
+            assert std.sys.Clock.now() - begin < 2_500_000_000
+            let startup: bool = try {
+                let _ = start(host, "127.0.0.1", 24001)?
+                false
+            } catch { Error.Busy => true, e => fail e }
+            assert startup
+            assert std.sys.Clock.now() - begin < 4_000_000_000
+        }
+        assert devices(host)?.len() == 1
+        assert authorize(host, proof_for(pending)?)?.is_none()
+        assert devices(host)?.len() == 2
+        let _ = remove(host, signed.id)?
+        let revoked: Option<Device> = try current(host, principal)
+        assert revoked.is_none()
+        let others = devices(host)?
+        assert current(host, others[1].principal())?.id == others[1].id
+        let fd = std.os.open("$host/host.json", std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o640)?
+        let unsafe: Option<Device> = try current(host, others[1].principal())
+        assert unsafe.is_none()
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        std.os.save_atomic("$host/host.json", b"broken")?
+        let damaged: Option<Device> = try current(host, others[1].principal())
+        assert damaged.is_none()
+    }
+}

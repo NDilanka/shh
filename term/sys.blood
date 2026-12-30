@@ -16,6 +16,7 @@ pub shareable extern service Sys {
     priv fn write(fd: i32, data: [u8]) -> i32 = "shh_term_write";
     priv fn poll(fds: [i32], events: u32, ms: i32) -> i32 = "shh_term_poll";
     priv fn size(fd: i32) -> u64 = "shh_term_size";
+    priv fn resize_fd() -> i32 = "shh_term_resize_fd";
 }
 
 pub extern service Tty {

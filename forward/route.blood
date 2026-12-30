@@ -103,6 +103,7 @@ pub struct Listener {
 }
 
 pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
+    if std.os.target() is .Windows { fail .Refused }
     let path = ep.name()
     let port: u16 = 0
     let inode: u64 = 0
@@ -113,7 +114,7 @@ pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
 
 pub fn Listener.close(mut l: Listener) needs { Posix } {
     close_fd(mut l.fd)
-    if l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
+    if !(std.os.target() is .Windows) && l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
     l.inode = 0
 }
 
