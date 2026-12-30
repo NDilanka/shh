@@ -1,10 +1,10 @@
 Package {
     name: "files.encrypted"
-    caps: [.Env, .Net, .Fs, .Clock, .Stdio, .Process, .Scheduler]
+    caps: [.Env, .Net, .Fs, .Clock, .Stdio, .Process, .Scheduler, .Random]
     deps: [
-        Dep { name: "handshake", caps: [.Net, .Clock, .Fs], allow_ffi: true },
+        Dep { name: "handshake", caps: [.Net, .Clock, .Fs, .Random], allow_ffi: true },
         Dep { name: "quic", caps: [.Net, .Clock, .Fs], allow_ffi: true },
-        Dep { name: "trial", caps: [.Net, .Clock, .Fs, .Scheduler], allow_ffi: true },
+        Dep { name: "trial", caps: [.Net, .Clock, .Fs, .Scheduler, .Random], allow_ffi: true },
         Dep { name: "link", caps: [.Net] },
         Dep { name: "files", caps: [.Net], allow_ffi: true },
         Dep { name: "forward", caps: [.Net, .Process, .Env, .Stdio], allow_ffi: true },

@@ -27,7 +27,12 @@ priv fn directory(root: str, create: bool) needs { std.os.Libc } fails { Error, 
 }
 
 priv fn check_file(st: std.sys.CStat) fails { Error } {
-    if std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1
+    check_file_links(st, false)?
+}
+
+priv fn check_file_links(st: std.sys.CStat, snapshot: bool) fails { Error } {
+    let links = std.sys.stat_nlink(st)
+    if std.sys.stat_mode(st) != 0x8180 || links > 1 || (!snapshot && links != 1)
         || std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail .Refused }
 }
 
@@ -59,18 +64,27 @@ priv fn lock_now(root: str) -> std.os.Fd needs { std.os.Libc } fails { Error, st
     move fd
 }
 
-priv const STORE_LIMIT: u64 = 4194304
-
-priv fn read_bytes(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Error, std.os.Errno } {
+priv fn open_record(path: str) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0) catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { return .None }
             fail std.os.Errno { code }
         }
     }
+    .Some(move fd)
+}
+
+priv fn read_bytes(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Error, std.os.Errno } {
+    let found = open_record(path)?
+    let .Some(fd) = move found else { return .None }
     defer std.os.close_quiet(move fd)
+    .Some(read_record_fd(fd, limit)?)
+}
+
+priv fn read_record_fd(fd: view std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { Error, std.os.Errno } {
     let st = fd.fstat()?
-    check_file(st)?
+    // An atomic replacement can unlink the old, still-open snapshot.
+    check_file_links(st, true)?
     let size = std.sys.stat_size(st)
     if size <= 0 || size > limit.to_i64() { fail .Refused }
     let bytes = std.bytes.Bytes.zeroed(size.to_u64())
@@ -80,5 +94,5 @@ priv fn read_bytes(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std
         if n == 0 { fail .Refused }
         at += n
     }
-    .Some(move bytes)
+    move bytes
 }

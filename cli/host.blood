@@ -63,7 +63,7 @@ priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, now: u64,
 
 // A stalled worker must not block QUIC progress for other devices.
 priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>)
-    needs { std.os.Libc, std.sys.Fs, term.Sys } {
+    needs { std.os.Libc, std.sys.Fs, term.Sys, handshake.OpenSSL, std.sys.Random } {
     loop {
         let removal = requests.recv() ?? return
         let result: Option<Vec<str>> = try { stop_terminals(root, removal) catch {
@@ -108,7 +108,7 @@ priv fn cleanup(root: str, mut server: quic.Server, mut peers: Map<u64, handshak
 priv fn server_events(root: str, machine: handshake.Machine, mut server: quic.Server,
     mut peers: Map<u64, handshake.Peer>, mut active: Map<u64, link.Principal>, mut opened: Set<u64>,
     mut opening: Vec<Opening>, mut lanes: Vec<Lane>, mut limits: Limits, mut next_attempt: u64, now: u64) -> bool
-    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    needs { std.os.Libc, handshake.OpenSSL, quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random } {
     let processed = false
     while server.next_event() is .Some(ev) {
         processed = true

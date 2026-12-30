@@ -13,7 +13,7 @@ priv fn input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malf
 }
 
 priv fn host(root: str, silent: bool) needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll,
-    std.sys.Stdio, quic.Native, handshake.OpenSSL } fails { std.os.Errno, std.sys.IoError, quic.Error, handshake.Error } {
+    std.sys.Stdio, quic.Native, handshake.OpenSSL, std.sys.Random } fails { std.os.Errno, std.sys.IoError, quic.Error, handshake.Error } {
     let machine = handshake.start(root, "10.44.11.2", 0)?
     let address = std.sys.SocketAddr.parse_ip("10.44.11.2", 0) catch { _ => fail handshake.Error.Protocol }
     let config = quic.ServerConfig {

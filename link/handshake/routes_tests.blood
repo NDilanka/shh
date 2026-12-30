@@ -34,7 +34,7 @@ test "route JSON distinguishes legacy and empty and rejects broad and mismatched
 
 test "route edits serialize with admission and fence the exact revision until cleanup" {
     if !std.os.linux() { return }
-    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live } {
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live } {
         let temp = std.r#test.TempDir.new_in("/tmp", "shh-route-edit")?
         defer temp.close_quiet()
         let root = temp.path()
@@ -52,7 +52,7 @@ test "route edits serialize with admission and fence the exact revision until cl
         let signing = lookup("$root/client", "somebox")?
         let paired = devices(host)?[0].clone()
         let who = paired.principal()
-        let saved = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        let saved = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
         let invalid = decode_registry(saved)?
         invalid.devices[0].route_revision = 0
         let malformed = "[2,${std.json.encode(invalid)}]"
@@ -64,7 +64,7 @@ test "route edits serialize with admission and fence the exact revision until cl
             false
         } catch { Error.Refused => true, e => fail e }
         assert refused
-        let after = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        let after = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
         assert after.view_of().eq(malformed)
         std.os.save_atomic("$host/host.json", saved)?
         let lease = lock_routes(host, who, .None)?
@@ -106,12 +106,12 @@ test "route edits serialize with admission and fence the exact revision until cl
             .Some(lease) => { lease.release(); assert false },
             .None => (),
         }
-        let latest = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        let latest = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
         std.os.save_atomic("$host/host.json", saved)?
         let restored: Option<Machine> = try start(host, "127.0.0.1", 24003)
         assert restored.is_none()
         assert (try current(host, who)).is_err()
-        let unchanged = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+        let unchanged = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
         assert unchanged.view_of().eq(saved)
         std.os.save_atomic("$host/host.json", latest)?
         assert current_routes(host, who)?.route_revision == 2
@@ -125,7 +125,7 @@ test "route edits serialize with admission and fence the exact revision until cl
 
 test "a legacy route edit requires an explicit replacement list" {
     if !std.os.linux() { return }
-    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.r#test.TempDir.new_in("/tmp", "shh-legacy-edit")?
         defer temp.close_quiet()
         let root = temp.path()
@@ -153,7 +153,7 @@ test "a legacy route edit requires an explicit replacement list" {
 
 test "v2 registry rejects wrong envelopes and never initializes over them" {
     if !std.os.linux() { return }
-    provide { OpenSSL, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { OpenSSL, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.r#test.TempDir.new_in("/tmp", "shh-route-envelope")?
         defer temp.close_quiet()
         let root = temp.path()
@@ -163,8 +163,95 @@ test "v2 registry rejects wrong envelopes and never initializes over them" {
             std.os.save_atomic("$host/host.json", invalid)?
             let started: Option<Machine> = try start(host, "127.0.0.1", 24001)
             assert started.is_none()
-            let bytes = read_bytes("$host/host.json", STORE_LIMIT)? ?? fail Error.Refused
+            let bytes = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
             assert bytes.view_of().eq(invalid)
+        }
+    }
+}
+
+test "all v2 readers reject missing route state and invalid grants before writing" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-route-invalid")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let _ = start(host, "127.0.0.1", 24001)?
+        let login = prepare("${temp.path()}/client", "somebox",
+            invite(host, Grant { rights: ["forward.local"], target: "0:127.0.0.1:9001" })?)?
+        assert authorize(host, proof_for(login)?)?.is_none()
+        let valid = registry(host)?
+        let who = valid.devices[0].principal()
+        let encoded = "[2,${std.json.encode(valid)}]"
+        let missing = std.text.replace(encoded, ",\"route_pending\":false", "")
+        assert encoded != missing
+        let without_revision = std.text.replace(encoded, ",\"route_revision\":1", "")
+        assert encoded != without_revision
+        let malformed: Vec<str> = [missing, without_revision]
+        for scope in [TcpWideScope.Loopback, .WideIpv4Filtered, .ReachableIpv4Enforced] {
+            let invalid = valid.clone()
+            invalid.devices[0].grant.target = ""
+            invalid.devices[0].grant.forwarding = .Some([.Tcp {
+                direction: .Local, listener: 9000, destination: .AllTcp { scope },
+            }])
+            malformed.push("[2,${std.json.encode(invalid)}]")
+        }
+        let named = valid.clone()
+        named.devices[0].grant.target = ""
+        named.devices[0].grant.forwarding = .Some([.Tcp {
+            direction: .Local, listener: 9000, destination: .Named {
+                name: "db.internal", port: 9001, approved: [NamedEndpoint { address: "10.0.0.1", port: 9001 }],
+            },
+        }])
+        malformed.push("[2,${std.json.encode(named)}]")
+        let excessive = valid.clone()
+        excessive.devices[0].grant.target = ""
+        let entries: Vec<ForwardEntry> = []
+        for port in 9001u16..9034u16 {
+            entries.push(.Tcp { direction: .Local, listener: 0, destination: .MachinePort { port } })
+        }
+        excessive.devices[0].grant.forwarding = .Some(move entries)
+        malformed.push("[2,${std.json.encode(excessive)}]")
+        let offered = valid.clone()
+        offered.offers.push(Offer { hash: "fixture", grant: excessive.devices[0].grant.clone(), issued: 0 })
+        malformed.push("[2,${std.json.encode(offered)}]")
+        for record in malformed {
+            std.os.save_atomic("$host/host.json", record)?
+            let invitation: Option<str> = try invite(host, Grant {})
+            let listed: Option<Vec<Device>> = try devices(host)
+            let started: Option<Machine> = try start(host, "127.0.0.1", 24001)
+            assert invitation.is_none() && listed.is_none() && started.is_none()
+            assert (try current(host, who)).is_err()
+            let saved = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
+            assert saved.view_of().eq(record)
+        }
+    }
+}
+
+priv layer FaultEntropy(short_read: bool): std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if short_read { return [1u8] }
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "a short or failed transaction ID draw leaves the record and guard unchanged" {
+    if !std.os.linux() { return }
+    provide { OpenSSL, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "shh-route-entropy")?
+        defer temp.close_quiet()
+        let host = "${temp.path()}/host"
+        let _ = start(host, "127.0.0.1", 24001)?
+        let prior = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
+        let epoch = read_bytes("$host.epoch", 256)? ?? fail Error.Refused
+        for short_read in [true, false] {
+            provide { FaultEntropy(short_read) } {
+                let invitation: Option<str> = try invite(host, Grant {})
+                assert invitation.is_none()
+            }
+            let record = read_bytes("$host/host.json", REGISTRY_LIMIT)? ?? fail Error.Refused
+            let guard = read_bytes("$host.epoch", 256)? ?? fail Error.Refused
+            assert record.view_of().eq(prior) && guard.view_of().eq(epoch)
+            assert read_bytes("$host/host.next", REGISTRY_LIMIT)?.is_none()
         }
     }
 }

@@ -140,8 +140,7 @@ priv fn Device.jump_target(d: Device, alias: str) -> std.sys.SocketAddr
 pub fn current_routes(root: str, principal: link.Principal) -> Device
     needs { std.os.Libc } fails { Error } {
     let device = current(root, principal)?
-    if device.route_pending || device.route_revision == 0 { fail .Refused }
-    check_routes(device.grant)?
+    if device.route_pending { fail .Refused }
     move device
 }
 
@@ -200,7 +199,7 @@ pub struct RouteChange {
 /// Trusted local administration only. Returns a committed edit, not a cleanup receipt.
 pub fn replace_routes(root: str, id: str, generation: u64, expected_revision: u64,
     forwarding: Option<Vec<ForwardEntry>>, jump: Option<JumpGrant>) -> RouteChange
-    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    needs { std.os.Libc, OpenSSL, std.sys.Random } fails { Error, std.os.Errno } {
     let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let state = registry(root)?
@@ -220,14 +219,15 @@ pub fn replace_routes(root: str, id: str, generation: u64, expected_revision: u6
         state.devices[i].route_revision = revision + 1
         state.devices[i].route_pending = true
         state.offers.clear()
-        persist_registry(root, mut state, true)?
+        persist_registry(root, mut state)?
         return RouteChange { device: id.clone(), generation, revision: revision + 1 }
     }
     fail .Refused
 }
 
 /// Call only after every relevant registration has acknowledged the matching cleanup.
-pub fn routes_completed(root: str, change: RouteChange) needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn routes_completed(root: str, change: RouteChange)
+    needs { std.os.Libc, OpenSSL, std.sys.Random } fails { Error, std.os.Errno } {
     let lock = lock_now(root)?
     defer std.os.close_quiet(move lock)
     let state = registry(root)?
@@ -237,7 +237,7 @@ pub fn routes_completed(root: str, change: RouteChange) needs { std.os.Libc } fa
         if d.revoked || d.route_revision != change.revision { fail .Refused }
         if d.route_pending {
             state.devices[i].route_pending = false
-            persist_registry(root, mut state, true)?
+            persist_registry(root, mut state)?
         }
         return
     }

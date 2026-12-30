@@ -22,7 +22,7 @@ priv fn proof_for(login: Login) -> Credentials needs { OpenSSL } fails { Error, 
 
 test "durable enrollment survives lost acknowledgment but not revocation" {
     if !std.os.linux() { return }
-    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.r#test.TempDir.new_in("/tmp", "shh-registry")?
         defer temp.close_quiet()
         let root = temp.path()
@@ -83,7 +83,7 @@ test "invitation validity ends exactly at five minutes" {
 
 test "contended identity transactions leave snapshots and invitations intact" {
     if !std.os.linux() { return }
-    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { OpenSSL, std.os.Libc, LinuxStore, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.r#test.TempDir.new_in("/tmp", "shh-contention")?
         defer temp.close_quiet()
         let root = temp.path()

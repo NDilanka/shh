@@ -46,7 +46,7 @@ pub fn main() -> u8 {
             handshake.ClientStore.reserve(args[1], args[2], input) catch {
                 handshake.Error.Refused => return 1,
                 handshake.Error.Identity | handshake.Error.Protocol | handshake.Error.Unknown |
-                    handshake.Error.Busy | handshake.Error.TimedOut => return 2,
+                    handshake.Error.Busy | handshake.Error.TimedOut | handshake.Error.UnverifiedRegistry => return 2,
             }
             return 0
         }
