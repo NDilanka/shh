@@ -86,6 +86,18 @@ exit (3, one byte), signal (4, one byte), or spawn failure (5, empty). Keep
 the request stream open after logical EOF for cancellation. Host sends FIN
 after the result and drains in-flight stdin through client FIN.
 
+On Linux, ordinary command output does not block the stdin relay. Ordinary
+pipes use a verified, independently reopened nonblocking descriptor; the
+caller's stdout and stderr flags are unchanged. Other sinks, including
+terminals and files, use a single writer with at most four queued output
+blocks. The writer preserves the caller's file offset and output ordering.
+SHH waits for queued output on success and cancels it on a stream reset.
+The Windows ordinary-command sink is unchanged.
+
+Run `python3 -B cli/check_exec_output.py` with the paired CLI builds to check
+four-kilobyte pipes, a competing writer, early reader close, transport reset,
+signals, terminal output and file offsets in private networks.
+
 `forward.run(mut state, mut stream)` refuses to repeat an already attempted
 command. `forward.serve_live(mut stream, request, worker, policy)` adds a
 private cancellation socket for an active job. Supply a fresh host-assigned
