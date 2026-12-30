@@ -32,7 +32,7 @@ func exercise(ch ssh.Channel) error {
 		}
 		got, err := in.ReadBytes('!')
 		if err != nil {
-			return err
+			return fmt.Errorf("phase %d: read input (%x): %w", i, got, err)
 		}
 		want := []byte("one\r\ntwo\r\n\x1b[I!")
 		if enabled {
@@ -88,9 +88,10 @@ func run() error {
 	}
 	conn, sessions, globals, err := ssh.NewServerConn(c, config)
 	if err != nil {
-		return err
+		return fmt.Errorf("SSH handshake: %w", err)
 	}
 	defer conn.Close()
+	fmt.Println("host-key handshake and test authentication completed")
 	go ssh.DiscardRequests(globals)
 	for want := range sessions {
 		if want.ChannelType() != "session" {
@@ -105,6 +106,7 @@ func run() error {
 		for req := range requests {
 			switch req.Type {
 			case "pty-req":
+				fmt.Println("remote PTY accepted")
 				_ = req.Reply(true, nil)
 			case "shell":
 				_ = req.Reply(true, nil)

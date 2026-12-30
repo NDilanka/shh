@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 from check import Point, Screen, flags, handle, kernel, keyboard, screen_buffer
@@ -24,7 +25,7 @@ def expect_screen(out, tag, process):
             return
         time.sleep(0.01)
     if process.poll() is not None:
-        raise AssertionError(process.stderr.read().decode("utf-8", "replace"))
+        raise AssertionError(f"stock SSH exited with {process.returncode} before rendering phase {tag}")
     raise AssertionError("stock SSH did not render the test phase")
 
 
@@ -35,7 +36,7 @@ def stop(proc):
 
 
 def console(peer):
-    with open("CONIN$", "r+b", buffering=0) as source, screen_buffer() as out:
+    with TemporaryDirectory() as scratch, open("CONIN$", "r+b", buffering=0) as source, screen_buffer() as out:
         def state():
             return flags(source), flags(out), kernel.GetConsoleCP(), kernel.GetConsoleOutputCP()
 
@@ -43,6 +44,7 @@ def console(peer):
         assert kernel.FlushConsoleInputBuffer(handle(source))
         with sp.Popen([peer], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
                       creationflags=sp.CREATE_NO_WINDOW) as test_peer:
+            log = Path(scratch) / "debug.log"
             try:
                 # The public pin travels over this private pipe and only the client's environment.
                 value = test_peer.stdout.readline(4096).strip().decode("ascii")
@@ -51,27 +53,40 @@ def console(peer):
                 assert re.fullmatch(r"ecdsa-sha2-nistp256 [A-Za-z0-9+/=]+", pub)
                 env = {k: v for k, v in os.environ.items()
                        if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"}}
+                env.update(HOME=scratch, USERPROFILE=scratch, APPDATA=scratch, LOCALAPPDATA=scratch)
                 env["SHH_REFERENCE_PIN"] = "shh-fixture " + pub
-                read_pin = sp.list2cmdline([sys.executable, __file__, "--pin"])
+                read_pin = sp.list2cmdline([sys.executable, str(Path(__file__).resolve()), "--pin"])
                 with sp.Popen([
-                    "ssh.exe", "-tt", "-F", "NUL", "-p", port, "-l", "fixture",
+                    "ssh.exe", "-v", "-E", log, "-tt", "-F", "none", "-p", port, "-l", "fixture",
                     "-o", "HostKeyAlias=shh-fixture", "-o", "HostKeyAlgorithms=ecdsa-sha2-nistp256",
                     "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no",
-                    "-o", "UserKnownHostsFile=NUL", "-o", "GlobalKnownHostsFile=NUL",
+                    "-o", "UserKnownHostsFile=none", "-o", "GlobalKnownHostsFile=none",
                     "-o", f"KnownHostsCommand={read_pin}", "-o", "UpdateHostKeys=no",
                     "-o", "IdentityAgent=none", "-o", "IdentityFile=none", "-o", "BatchMode=yes",
                     "-o", "PreferredAuthentications=none", "-o", "ConnectTimeout=5", "127.0.0.1",
-                ], stdin=source, stdout=out, stderr=sp.PIPE, env=env) as ssh:
+                ], stdin=source, stdout=out, stderr=sp.PIPE, env=env, cwd=scratch) as ssh:
                     try:
                         for phase, on in enumerate((False, True, False, True)):
                             expect_screen(out, str(phase), ssh)
                             keyboard(source, "\x1b[I\x1b[200~one\r\ntwo\r\n\x1b[201~!" if on else "one\r\ntwo\r\n\x1b[I!")
-                        assert ssh.wait(timeout=10) == 0, ssh.stderr.read().decode("utf-8", "replace")
+                        assert ssh.wait(timeout=10) == 0, ssh.returncode
                     finally:
                         stop(ssh)
                 assert test_peer.wait(timeout=5) == 0, test_peer.stderr.read().decode("utf-8", "replace")
                 print(test_peer.stdout.read().decode("ascii"), end="")
                 assert state() == before, "stock SSH did not restore the original console"
+            except BaseException:
+                stop(test_peer)
+                print(test_peer.stdout.read().decode("ascii", "replace"), end="")
+                peer_error = test_peer.stderr.read().decode("ascii", "replace")
+                print("peer ended before input:", bool(peer_error), file=sys.stderr)
+                if log.exists():
+                    # Preserve stage diagnostics without runner paths, usernames, versions or the pin.
+                    debug = log.read_text(encoding="utf-8", errors="replace")
+                    for marker in ("Connecting to", "Connection established", "KnownHostsCommand",
+                                   "Host key verification failed", "Authenticated to", "Requesting PTY"):
+                        print(f"{marker}: {marker in debug}", file=sys.stderr)
+                raise
             finally:
                 stop(test_peer)
 
@@ -85,5 +100,5 @@ if __name__ == "__main__":
         peer = Path(sys.argv[1]).resolve(strict=True)
         result = sp.run([sys.executable, __file__, "--console", peer],
                         creationflags=sp.CREATE_NEW_CONSOLE, capture_output=True, timeout=60)
-        print(result.stdout.decode("utf-8", "replace"), end="")
+        print(result.stdout.decode("utf-8", "replace"), end="", flush=True)
         assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
