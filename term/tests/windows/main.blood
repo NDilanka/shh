@@ -28,7 +28,10 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
         let resized = mode == "cancel"
         let keys = std.bytes.Bytes.new()
         while !painted || !resized || keys.len() < expected.len() {
-            if stream.read(mut data, 4096)? == 0 { return false }
+            if stream.read(mut data, 4096)? == 0 {
+                std.sys.Stdio.eprintln("console peer received FIN before picture, resize and keys were confirmed")
+                return false
+            }
             while data.len() >= 13 {
                 let bytes = data.view_of()
                 let number = std.bytes.load_u64_be(bytes, 1)
@@ -36,22 +39,37 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
                 if data.len() < 13 + length { break }
                 match bytes[0] {
                     1 => {
-                        if number + (2u64 << 16) != size { return false }
+                        if number + (2u64 << 16) != size {
+                            std.sys.Stdio.eprintln("console peer expected resize from $size by two rows, received $number")
+                            return false
+                        }
                         resized = true
                         if alt { std.sys.Stdio.eprintln("resized") }
                     },
                     2 => {
-                        if number != keys.len() { return false }
+                        if number != keys.len() {
+                            std.sys.Stdio.eprintln("console peer received noncontiguous input offset $number")
+                            return false
+                        }
                         keys.push_bytes(bytes[13..13 + length])
                     },
                     3 => { painted = true; std.sys.Stdio.eprintln("ready") },
-                    4 => if number != 0 || length != 0 { return false },
-                    _ => return false,
+                    4 => if number != 0 || length != 0 {
+                        std.sys.Stdio.eprintln("console peer received an invalid initial confirmation")
+                        return false
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("console peer received unexpected frame ${bytes[0]}")
+                        return false
+                    },
                 }
                 data.consume(13 + length)
             }
         }
-        if !keys.view_of().eq(expected) { return false }
+        if !keys.view_of().eq(expected) {
+            std.sys.Stdio.eprintln("console peer received wrong synthetic keys: ${std.enc.hex_str(keys.view_of())}")
+            return false
+        }
         if mode == "alt-reset" { return true }
         data.clear()
         record(mut data, 19, keys.len(), [])
@@ -84,7 +102,14 @@ priv fn exercise(mut c: term.Client, mode: str) -> u8
     let size = std.bytes.load_u64_be(params, 6)
     scope {
         let task = fork {
-            if (try queue.recv()) is .Ok(s) { peer(move s, mode, size) ?? false } else { false }
+            if (try queue.recv()) is .Ok(s) {
+                peer(move s, mode, size) catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("console peer I/O failed: $path")
+                        false
+                    },
+                }
+            } else { false }
         }
         let result = term.run(mut c, mut a)
         a.close()

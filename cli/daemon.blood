@@ -13,7 +13,7 @@ priv fn revoke_access(root: str, device: str) -> link.Revocation needs { std.os.
     handshake.remove(root, device)?
 }
 
-pub fn daemon(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, handshake.OpenSSL, Reaper,
+pub fn daemon(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.EpollSys, handshake.OpenSSL, Reaper,
     quic.Native, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Process, forward.Posix, std.tasks.Tasks,
     std.sys.Fs, std.sys.Random, term.Sys, files.Native } {
     if args.len() == 1 && args[0] is "help" | "-h" | "--help" {
@@ -25,6 +25,7 @@ Experiment only. Private test networks only.
   shhd invite --allow RIGHTS [--root DIR] [--target PORT:127.0.0.1:PORT]
   shhd devices                   Show device IDs and rights
   shhd remove DEVICE_ID          Revoke access and stop owned work
+  shhd terminal-workers --json   Inspect terminal compatibility without changing sessions
 
 """
         std.sys.Stdio.write_out(text) ?? return 255
@@ -36,6 +37,11 @@ Experiment only. Private test networks only.
     }
     let .Some(home) = std.sys.Env.var("HOME") else { return host_error("set HOME to a private directory. Nothing started.") }
     let root = "$home/.shhd"
+    if args.len() == 2 && args[0] == "terminal-workers" && args[1] == "--json" {
+        let ok: Option<()> = try inspect_registered_workers(root)
+        if ok.is_none() { return host_error("cannot inspect terminal workers. No sessions changed.") }
+        return 0
+    }
     if (args.len() == 2 || (args.len() == 4 && args[2] == "--claim-limit")) && args[0] == "--listen" {
         let limit: u64 = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 4096 }
         if limit == 0 || limit > 65536 { return host_error("invalid claim limit. Choose 1 to 65536. Nothing started.") }

@@ -1,0 +1,60 @@
+namespace remote
+
+priv fn nearest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if b is .Some(at) && (a.is_none() || at < (a ?? 0)) { b } else { a }
+}
+
+priv fn wait_millis(deadline: Option<u64>, now: u64) -> i32 {
+    let .Some(end) = deadline else { return -1 }
+    if end <= now { return 0 }
+    let ns = end - now
+    std.num.min(ns / 1_000_000 + (if ns % 1_000_000 == 0 { 0 } else { 1 }), 2_147_483_647).to_i32()
+}
+
+priv fn port_interest(fd: i32, read: bool, write: bool) -> forward.PortInterest {
+    forward.PortInterest { fd, read, write }
+}
+
+priv fn wait_client(session: view quic.Client, io: view link.Stream, bridge: handshake.BridgeInterest,
+    closed: bool, deadline: Option<u64>) -> bool
+    needs { std.sys.Clock, forward.Posix, winconsole.Native } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let interests: Vec<winconsole.SocketInterest> = [.Datagram { fd: session.wait_fd() }]
+        if !closed || bridge.read || bridge.write {
+            interests.push(.Stream { fd: io.borrow(), read: bridge.read, write: bridge.write, restore_blocking: false })
+        }
+        let ready = winconsole.wait_ready(interests.view_of(), [], deadline) catch {
+            _ => fail std.sys.io(.Invalid, "paired socket wait")
+        }
+        if ready.sockets.len() == 2 {
+            let local = ready.sockets[1]
+            return closed || local.closed || local.fault || local.close_error != 0 ||
+                local.read_error != 0 || local.write_error != 0
+        }
+        return closed
+    }
+
+    let udp = session.wait_fd()
+    let wire = io.borrow()
+    let interests: Vec<forward.PortInterest> = [port_interest(udp.raw_fd(), true, false)]
+    if session.address_wait_fd() is .Some(fd) { interests.push(port_interest(fd.raw_fd(), true, false)) }
+    if !closed || bridge.read || bridge.write {
+        interests.push(port_interest(wire.raw_fd(), bridge.read, bridge.write))
+    }
+    let ready = forward.ready_ports(interests, wait_millis(deadline, std.sys.Clock.now())) catch {
+        _ => fail std.sys.io(.Invalid, "paired socket wait")
+    }
+    for event in ready {
+        if event.fd == wire.raw_fd() && (event.hangup || event.error) { return true }
+    }
+    closed
+}
+
+test "readiness rounds up finite waits without turning them into an infinite wait" {
+    assert wait_millis(.None, 42) == -1
+    assert wait_millis(.Some(0), 42) == 0
+    assert wait_millis(.Some(42), 42) == 0
+    assert wait_millis(.Some(43), 42) == 1
+    assert wait_millis(.Some(1_000_043), 42) == 2
+    assert wait_millis(.Some(18446744073709551615), 0) == 2_147_483_647
+}

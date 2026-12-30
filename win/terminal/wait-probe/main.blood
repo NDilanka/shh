@@ -1,0 +1,213 @@
+namespace waitprobe
+
+priv extern service Probe {
+    @target(os: "windows")
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows")
+    fn mode(sock: u64, cmd: u32, mut value: u32) -> i32 = "ioctlsocket"
+    @target(os: "windows")
+    fn recv(sock: u64, @ptr mut out: [u8], size: i32, flags: i32) -> i32 = "recv"
+}
+
+priv fn detached(fd: std.os.BorrowedFd) -> bool needs { Probe } {
+    std.os.with_win32_socket(fd) { sock =>
+        // Winsock rejects FIONBIO=0 while a selection is still associated.
+        let value = 0u32
+        let clear = Probe.mode(sock, std.os.FIONBIO.to_u32(), mut value)
+        value = 1
+        clear == 0 && Probe.mode(sock, std.os.FIONBIO.to_u32(), mut value) == 0
+    } ?? false
+}
+
+priv fn receiver() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn retry_deadline() -> Option<u64> { .Some(std.perf.now_ns() + 5000000000) }
+
+priv fn keys(mut c: winconsole.Console, mut dest: std.bytes.Bytes) -> bool {
+    let data = std.bytes.Bytes.new()
+    if c.read(mut data) <= 0 { return false }
+    let bytes = data.view_of()
+    let at = 0u64
+    while at < bytes.len() {
+        if at + 3 <= bytes.len() && (bytes[at..at + 3].eq(b"\x1b[I") || bytes[at..at + 3].eq(b"\x1b[O")) {
+            at += 3
+        } else {
+            dest.push_byte(bytes[at])
+            at += 1
+        }
+    }
+    true
+}
+
+priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra: u64) -> u8
+    needs { std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+        winconsole.Native, Probe } fails { std.sys.IoError, winconsole.WaitError } {
+    let udp = receiver()?
+    defer std.sys.Net.close_quiet(move udp)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+        reuse_addr: false, backlog: 1,
+    })?
+    defer std.sys.Net.close_quiet(move listener)
+    let tcp_port = std.sys.Net.local_port(listener)?
+    let udp_port = std.sys.Net.local_port(udp)?
+    std.sys.Stdio.eprintln("ports $tcp_port $udp_port")
+    let tcp = if mode == "blocking" { std.sys.Net.accept(listener)? } else { std.sys.Net.accept_nonblocking(listener)? }
+    defer std.sys.Net.close_quiet(move tcp)
+    let starting_size = c.size()
+    std.sys.Stdio.eprintln("ready")
+    if Probe.wait(go, 5000) != 0 { return 11 }
+    let interests: [winconsole.SocketInterest; 2] = [
+        .Datagram { fd: udp.borrow() },
+        .Stream { fd: tcp.borrow(), read: true, write: mode == "writable", restore_blocking: mode == "blocking" },
+    ]
+    if mode == "invalid" {
+        let file = std.os.open("NUL", std.os.O_RDONLY, 0) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "wait probe input"),
+        }
+        defer std.os.close_quiet(move file)
+        let wrong: [winconsole.SocketInterest; 2] = [interests[0], .Datagram { fd: file.borrow() }]
+        let failed = try c.wait(wrong, [cancel, extra], true, retry_deadline())
+        return if failed is .Err(.Invalid) && detached(udp.borrow()) { 0 } else { 13 }
+    }
+    let end: Option<u64> = if mode == "timer" || mode == "blocking" {
+        .Some(std.perf.now_ns() + 50000000)
+    } else { retry_deadline() }
+    let received = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    loop {
+        let r = c.wait(interests, [cancel, extra], true, end)?
+        key.clear()
+        if r.input && !keys(mut c, mut key) { return 23 }
+        let typed = !key.is_empty()
+        if mode == "blocking" {
+            if typed || !detached(udp.borrow()) { return 12 }
+            if !r.network.timed_out || (end is .Some(limit) && std.perf.now_ns() < limit) { continue }
+            std.sys.Stdio.eprintln("restored")
+            let byte = [0u8; 1]
+            let n = std.os.with_win32_socket(tcp.borrow()) { sock => Probe.recv(sock, mut byte, 1, 0) } ?? -1
+            return if n == 1 && byte[0] == 'b' { 0 } else { 33 }
+        }
+        if !detached(udp.borrow()) || !detached(tcp.borrow()) { return 14 }
+        let d = r.network.sockets[0]
+        let s = r.network.sockets[1]
+        if (mode == "cancel" || mode == "cancel-live") && r.network.handles != 0 {
+            let want: u64 = if mode == "cancel" { 3 } else { 1 }
+            return if r.network.handles == want && !d.read && !s.read { 0 } else { 15 }
+        }
+        if mode == "timer" {
+            if typed || d.read || s.read { return 16 }
+            if r.network.timed_out && (end is .Some(limit) && std.perf.now_ns() >= limit) { return 0 }
+            continue
+        }
+        if mode == "writable" { return if s.write && !d.write && s.write_error == 0 { 0 } else { 17 } }
+        if end is .Some(limit) && std.perf.now_ns() >= limit
+            && !r.input && !r.resized && !d.read && !s.read && !s.closed && !s.fault { return 18 }
+        if mode == "reset" {
+            if s.close_error == 10054 || s.read_error == 10054 { return 0 }
+            if s.closed || s.read || s.fault {
+                let result = try std.sys.Net.recv_upto(tcp, mut received, 64)
+                match result {
+                    .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.ECONNRESET => return 0,
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+                    _ => return 19,
+                }
+            }
+            if typed {
+                let n = key.len()
+                std.sys.Stdio.eprintln("unexpected key count during reset: $n")
+                return 34
+            }
+            continue
+        }
+        if s.read_error != 0 || s.write_error != 0 || s.close_error != 0 || d.read_error != 0 { return 20 }
+        if mode == "fin" && (s.read || s.closed) {
+            let n = std.sys.Net.recv_upto(tcp, mut received, 64)?
+            if n == 0 { return if received.view_of().eq(b"fin") { 0 } else { 21 } }
+            continue
+        }
+        if mode == "stream" && s.read {
+            let _ = std.sys.Net.recv_upto(tcp, mut received, 64)?
+            return if received.view_of().eq(b"stream") && !typed && !d.read { 0 } else { 22 }
+        }
+        if typed {
+            if mode == "typing" || mode == "ctrl-c" {
+                let expected = if mode == "ctrl-c" { key.view_of().eq(b"\x03") } else { key.view_of().eq(b"\xe2\x9c\x93") }
+                if !expected || d.read || s.read {
+                    let value = key.byte(0)
+                    let len = key.len()
+                    std.sys.Stdio.eprintln("unexpected input: $len bytes starting at $value")
+                }
+                return if expected && !d.read && !s.read { 0 } else { 24 }
+            }
+        }
+        if mode == "resize" && c.size() != starting_size {
+            return if c.size() == starting_size - (2u64 << 16) && !typed && !d.read && !s.read { 0 } else { 25 }
+        }
+        if mode == "both" && (typed || d.read) && !(typed && d.read) {
+            let len = key.len()
+            let packet: u8 = if d.read { 1 } else { 0 }
+            std.sys.Stdio.eprintln("combined wait saw $len key bytes and datagram flag $packet")
+            return 26
+        }
+        if d.read {
+            let _ = std.sys.Net.recv_from(udp, mut received, 64)?
+            if !received.view_of().eq(b"udp") || s.read { return 27 }
+            if mode == "both" { return if key.view_of().eq(b"x") { 0 } else { 28 } }
+            if mode == "udp" { return if !typed { 0 } else { 29 } }
+        }
+    }
+}
+
+priv fn single_udp(mut c: winconsole.Console, expected: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+        winconsole.Native, Probe } fails { std.sys.IoError, winconsole.WaitError } {
+    let udp = receiver()?
+    defer std.sys.Net.close_quiet(move udp)
+    let port = std.sys.Net.local_port(udp)?
+    std.sys.Stdio.eprintln("udp $port")
+    let end = retry_deadline()
+    loop {
+        let r = c.wait([winconsole.SocketInterest.Datagram { fd: udp.borrow() }], [], false, end)?
+        if !detached(udp.borrow()) { return false }
+        if r.network.sockets[0].read {
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(udp, mut got, 64)?
+            return got.view_of().eq(expected)
+        }
+        if r.network.timed_out { return false }
+    }
+}
+
+priv fn ready_handle(arg: str) -> u64 { std.num.parse_u64(arg) ?? 0 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native, Probe } {
+        let args = std.os.args()
+        if args.len() != 4 { return 64 }
+        let c = winconsole.Console.open() ?? return 10
+        if !c.write(b"\x1b[?1004l") {
+            let _ = c.close([])
+            return 35
+        }
+        let result = if args[0] == "replace" {
+            if (single_udp(mut c, b"old") ?? false) && (single_udp(mut c, b"new") ?? false) { 0 } else { 31 }
+        } else {
+            drive(mut c, args[0], ready_handle(args[1]), ready_handle(args[2]), ready_handle(args[3])) catch {
+                winconsole.WaitError.Invalid => 41,
+                winconsole.WaitError.Arm => 42,
+                winconsole.WaitError.Wait => 43,
+                winconsole.WaitError.Collect => 44,
+                winconsole.WaitError.Disarm => 45,
+                std.sys.IoError { .. } => 46,
+            }
+        }
+        if !c.close(b"\x1b[0m\x1b[?25h") { return 32 }
+        result
+    }
+}

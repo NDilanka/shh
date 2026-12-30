@@ -33,10 +33,18 @@ priv fn remaining_line(worker: link.Worker, age: u64) -> str needs { std.sys.Fs 
 
 // Once the shell exits, only status and revocation remain meaningful. Do
 // not discard the listener while adopted children can still own resources.
-priv fn residual_request(worker: link.Worker, fd: i32, age: u64) -> bool needs { Sys, std.sys.Fs } {
+priv fn residual_request(worker: link.Worker, fd: i32, clock: std.time.Timer, revoke_until: u64) -> bool
+    needs { Sys, std.sys.Fs, std.sys.Clock } {
     let data = std.bytes.Bytes.new()
     while data.len() < 2 * HEADER + 255 {
-        if Sys.poll([fd], 1, 200) != 1 || receive(fd, mut data) <= 0 { return false }
+        let now = clock.elapsed_ms()
+        let until = std.num.min(now + 200, revoke_until)
+        let ready: i32 = 0
+        while ready == 0 && now < until {
+            ready = Sys.poll([fd], 1, (until - now).to_i32())
+            now = clock.elapsed_ms()
+        }
+        if ready != 1 || receive(fd, mut data) <= 0 { return false }
         if data.len() < HEADER { continue }
         let principal = header(data.view_of())
         if principal.kind != PRINCIPAL || principal.length > 255 || principal.length == 0 { return false }
@@ -44,7 +52,7 @@ priv fn residual_request(worker: link.Worker, fd: i32, age: u64) -> bool needs {
         if data.len() < at + HEADER { continue }
         let h = header(data.view_of()[at..])
         if h.kind == DESCRIBE {
-            let _ = Sys.write(fd, remaining_line(worker, age))
+            let _ = Sys.write(fd, remaining_line(worker, clock.elapsed_ms()))
         } else if h.kind == END {
             if principal.number == worker.generation && data.view_of()[HEADER..at].eq(worker.owner) { return true }
             let _ = Sys.write(fd, "detached")
@@ -54,30 +62,35 @@ priv fn residual_request(worker: link.Worker, fd: i32, age: u64) -> bool needs {
     false
 }
 
-priv fn wait_for_jobs(worker: link.Worker, listener: i32, mut ack: i32, clock: std.time.Timer) -> bool
+priv fn wait_for_jobs(worker: link.Worker, listener: i32, wake: i32, mut ack: i32, clock: std.time.Timer) -> bool
     needs { Sys, std.sys.Fs, std.sys.Clock } {
-    let started = clock.elapsed_ms()
+    let revoke_until = if ack >= 0 { clock.elapsed_ms() + 2000 } else { std.u64.MAX }
     while true {
+        drain_wake(wake)
         let state = Sys.reap()
         if state == 0 { return true }
         if state < 0 { return false }
         if state == 2 { continue }
+        let timeout = -1
         if ack >= 0 {
-            if clock.elapsed_ms() - started >= 2000 {
+            let now = clock.elapsed_ms()
+            if now >= revoke_until {
                 let _ = Sys.close(ack)
                 ack = -1
+                revoke_until = std.u64.MAX
             } else {
                 for pid in (children("self") ?? []) { let _ = Sys.stop_child(pid) }
+                timeout = (revoke_until - std.num.min(revoke_until, clock.elapsed_ms())).to_i32()
             }
         }
-        let poll = Sys.poll([listener], 1, if ack >= 0 { 10 } else { 200 })
+        let poll = Sys.poll([listener, wake], 5, timeout)
         if poll < 0 { return false }
-        if poll == 1 {
+        if poll & 1 != 0 {
             let fd = Sys.accept(listener)
             if fd >= 0 {
-                if residual_request(worker, fd, clock.elapsed_ms()) && ack < 0 {
+                if residual_request(worker, fd, clock, revoke_until) && ack < 0 {
                     ack = fd
-                    started = clock.elapsed_ms()
+                    revoke_until = clock.elapsed_ms() + 2000
                 } else {
                     let _ = Sys.close(fd)
                 }

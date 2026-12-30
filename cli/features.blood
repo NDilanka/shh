@@ -55,7 +55,7 @@ priv fn windows_copy(p: files.Plan, pin: [u8], mut stream: link.Stream) -> link.
     }
 }
 
-priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream) -> link.Continuation
+priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream, reply: std.sync.Atomic<bool>) -> link.Continuation
     needs { term.Sys, term.Tty, forward.Posix, std.sys.Net, std.sys.Process, std.sys.Stdio, files.Native, std.os.Libc,
         terminal.HostSys, std.os.ExitCleanup, winconsole.Native, winfileclient.Copy } {
     let active = std.mem.replace(mut f, .Sessions(false))
@@ -66,7 +66,7 @@ priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream) -> link.
             show_sessions(mut stream, detached) ?? .Unknown
         },
         .Terminal(t) => {
-            let result = term.run(mut t, mut stream)
+            let result = term.run_observed(mut t, mut stream) { pending => reply.store(pending, .Release) }
             let old = std.mem.replace(mut f, .Terminal(move t))
             old.close()
             move result
@@ -93,7 +93,8 @@ priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream) -> link.
         },
         .Ports(p) => {
             if std.os.target() is .Windows { p.close(); return .Unknown }
-            let result = forward.run_ports(mut p, mut stream, -1) { _port => () }
+            let result = forward.run_ports_observed(mut p, mut stream, -1, { _port => () },
+                { pending => reply.store(pending, .Release) })
             let old = std.mem.replace(mut f, .Ports(move p))
             old.close()
             move result
@@ -105,8 +106,9 @@ priv fn Feature.run(mut f: Feature, pin: [u8], mut stream: link.Stream) -> link.
 priv enum LinkReady { Ready, Busy, TimedOut, Failed }
 
 priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, local: std.sys.SocketAddr,
-    ready: std.sync.Channel<LinkReady>, deadline: Option<u64>)
-    -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL }
+    ready: std.sync.Channel<LinkReady>, deadline: Option<u64>, reply: std.sync.Atomic<bool>)
+    -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, quic.Native, handshake.OpenSSL,
+        forward.Posix, winconsole.Native }
     fails { std.sys.IoError, quic.Error, handshake.Error } {
     errdefer { let _ = ready.try_send(.Failed) }
     let session = handshake.dial_until(login, local, deadline) catch {
@@ -124,7 +126,7 @@ priv fn connect(inbox: std.sync.Channel<link.Stream>, login: handshake.Login, lo
     let id = session.open_bidi_stream()?
     let io = inbox.recv() catch { _ => fail handshake.Error.Unknown }
     let _ = ready.send(.Ready)
-    drive(move io, mut session, id)?
+    drive(move io, mut session, id, reply)?
 }
 
 priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAddr, kind: str, params: Vec<u8>, deadline: Option<u64>)
@@ -136,6 +138,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
     defer ready.release()
     let inbox = std.sync.Channel.new<link.Stream>(1)
     defer inbox.close_drain { move extra => extra.close() }
+    let reply = std.sync.Atomic.new(true)
     let (stream, io) = link.pair()?
     errdefer stream.close()
     io.set_nonblocking(true) catch { e => { io.close(); fail e } }
@@ -148,7 +151,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
     }
     scope {
         let wire = fork {
-            let transport: Option<Option<u64>> = try connect(inbox, login, local, ready, deadline)
+            let transport: Option<Option<u64>> = try connect(inbox, login, local, ready, deadline, reply)
             transport
         }
         let sign_in = ready.recv() ?? LinkReady.Failed
@@ -160,7 +163,7 @@ priv fn attempt(mut f: Feature, login: handshake.Login, local: std.sys.SocketAdd
             .Unknown
         } else if (try stream.open(kind, params)).is_ok() {
             match (try stream.reply()) {
-                .Ok(.Accept) => f.run(login.der, mut stream),
+                .Ok(.Accept) => f.run(login.der, mut stream, reply),
                 .Ok(.Refuse { code: 503, .. }) => {
                     let tail = std.bytes.Bytes.new()
                     if (try stream.finish()).is_ok() && (try stream.read(mut tail, 1)) is .Ok(0) {
