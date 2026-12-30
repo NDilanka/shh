@@ -41,13 +41,17 @@ def inspect(roots):
             status = dict(line.split(":", 1) for line in (task / "status").read_text().splitlines() if ":" in line)
             cpu = int((task / "schedstat").read_text().split()[0])
             rows[int(task.name)] = (cpu, int(status["voluntary_ctxt_switches"]), int(status["nonvoluntary_ctxt_switches"]))
-    return rows
+    return seen, rows
 
 
 def delta(first, last):
-    e2e.require(first.keys() == last.keys(), "thread set changed during idle measurement")
-    numbers = [sum(last[tid][i] - first[tid][i] for tid in first) for i in range(3)]
-    return dict(cpu_ms=round(numbers[0] / 1e6, 3), voluntary=numbers[1], involuntary=numbers[2], threads=len(first))
+    before_processes, before_threads = first
+    after_processes, after_threads = last
+    e2e.require(before_processes == after_processes and before_threads.keys() == after_threads.keys(),
+                "process or thread set changed during idle measurement")
+    numbers = [sum(after_threads[tid][i] - before_threads[tid][i] for tid in before_threads) for i in range(3)]
+    return dict(cpu_ms=round(numbers[0] / 1e6, 3), voluntary=numbers[1], involuntary=numbers[2],
+                processes=len(before_processes), threads=len(before_threads))
 
 
 def ready(fd, expected, seconds=10):
@@ -174,8 +178,9 @@ UseDNS no
     if case == "terminal":
         child, master = launch_terminal(lambda **o: sp.Popen([*command, "-tt", remote], env=env, **o), stack, b"$ ")
         clients.append(child)
-    for number in ports:
-        child = sp.Popen([*command, "-N", "-L", f"{number}:{target}", remote], env=env,
+    if ports:
+        forwards = [arg for number in ports for arg in ("-L", f"{e2e.LO}:{number}:{target}")]
+        child = sp.Popen([*command, "-N", *forwards, remote], env=env,
                          stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE)
         stack.callback(e2e.stop, child)
         clients.append(child)
@@ -198,8 +203,14 @@ def measure(base, peer, stack, args):
         daemon, clients, master = openssh(base, peer, stack, args.case, dest, ports, args.nss)
     else:
         daemon, clients, master, ports = shh(base, peer, stack, args.case, dest, count)
+    def established(number):
+        for process in clients:
+            if process.poll() is not None:
+                raise RuntimeError(f"{args.protocol} client stopped before measurement")
+        return listen_inode(number) is not None
+
     for number in ports:
-        e2e.eventually(lambda: listen_inode(number) is not None, timeout=8)
+        e2e.eventually(lambda: established(number), timeout=8)
         e2e.exchange(number, target)
     inodes = [listen_inode(number) for number in ports]
     call = service = None
@@ -232,8 +243,11 @@ def measure(base, peer, stack, args):
         terminal_ping(master, "after-measurement")
     for number in ports:
         e2e.exchange(number, target)
+    for endpoint in (host, client):
+        endpoint["transport_connections"] = len(clients)
+        endpoint["forwarded_tcp_connections"] = int(service is not None)
     print(json.dumps(dict(protocol=args.protocol, case=args.case, seconds=round(elapsed, 3),
-                          host=host, client=client)), flush=True)
+                          listeners=len(ports), host=host, client=client)), flush=True)
 
 
 def main():
