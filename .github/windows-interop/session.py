@@ -20,7 +20,7 @@ import uuid
 HERE = Path(__file__).resolve()
 ALIAS = "interop"
 HOST = "/opt/shh/shhd"
-RIGHTS = "exec,terminal,attach.read,attach.write"
+RIGHTS = "exec,terminal,attach.read,attach.write,file.read,file.write"
 OUTAGE_ALIAS = "outage"
 DEVICE = re.compile(rb"\b[0-9a-f]{64}\b")
 SESSION = re.compile(rb"^([0-9a-f]{32})  (attached|detached)(?:  |$)", re.M)
@@ -277,6 +277,13 @@ table inet {table} {{
 
 def paired(wsl, distro, address, local, version, artifact, directory, client, native_dir, revision):
     linux_products(wsl, distro, artifact, revision)
+    require(version == 2, "paired copy must run against a real WSL 2 Linux kernel")
+    copies = load("paired_copy", HERE.with_name("copy-checks.py"))
+
+    def guest(*args):
+        return wsl.guest_cmd(distro, *args)
+
+    checked(guest("mkdir", "-m", "700", copies.ROOT), "create private copy root")
     home = ctypes.create_unicode_buffer(260)
     require(ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, home) == 0, "could not find Local AppData")
     store = Path(home.value) / "SHH"
@@ -295,7 +302,7 @@ def paired(wsl, distro, address, local, version, artifact, directory, client, na
             listener = re.fullmatch(rb"shhd: listening on ([0-9.]+):([0-9]+)", ready)
             require(listener and listener[1].decode("ascii") == address and 1 <= int(listener[2]) <= 65535,
                     "shhd did not bind the exact private endpoint")
-            invitation = checked(host("invite", "--allow", RIGHTS), "issue private invitation").stdout
+            invitation = checked(host("invite", "--allow", RIGHTS, "--root", copies.ROOT), "issue private invitation").stdout
             require(invitation.startswith(b"shh1:") and invitation.endswith(b"\n") and len(invitation) <= 10929,
                     "invalid private invitation")
             p = checked([client, "pair", ALIAS], "pair", data=invitation)
@@ -314,6 +321,8 @@ def paired(wsl, distro, address, local, version, artifact, directory, client, na
             status = checked([client, "status", ALIAS, request], "authenticated status").stdout
             require(json.loads(status) == expected, "authenticated status differed from the receipt")
             print("Exact binary stdout, binary stderr, exit 37, separate receipt and status verified", flush=True)
+
+            copies.run(guest, client, ALIAS, directory, checked, require, line)
 
             checked([sys.executable, HERE, "--launch-create", client, native_dir, directory, str(version)],
                     "terminal input, resize, Ctrl-C and disconnect", timeout=48)

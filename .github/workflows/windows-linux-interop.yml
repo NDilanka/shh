@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  PRODUCT_REF: 613df6c64dca403933f9fe0acd2d92098f1c0551
+  PRODUCT_REF: 235a8408cddac2923900c17be3def7264e7ef65d
 
 jobs:
   guest:
@@ -118,15 +118,24 @@ jobs:
           $env:LIB = "$native\lib;$env:LIB"
           $out = [System.IO.Directory]::CreateTempSubdirectory().FullName
           blood pkg fetch
+          blood test --engine native win/files/client/local_tests.blood
           blood build remote.windows.main -o "$out\shh.exe"
+          python win/cli_tests.py "$out\shh.exe"
           python "$env:GITHUB_WORKSPACE\.github\windows-interop\session.py" `
             "$env:RUNNER_TEMP\linux-guest" "$env:RUNNER_TEMP" "$out\shh.exe" "$env:GITHUB_WORKSPACE\product\win" "$env:PRODUCT_REF"
+      - name: Render the verified console readback
+        if: inputs.session || github.ref_name == 'droid/windows-interop-session'
+        continue-on-error: true
+        shell: pwsh
+        run: |
           & "$env:GITHUB_WORKSPACE\.github\windows-interop\render-console.ps1" `
             "$env:RUNNER_TEMP\paired-screen.json" "$env:RUNNER_TEMP\windows-linux-console.png"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.session || github.ref_name == 'droid/windows-interop-session'
         with:
           name: windows-linux-console
-          path: ${{ runner.temp }}/windows-linux-console.png
+          path: |
+            ${{ runner.temp }}/paired-screen.json
+            ${{ runner.temp }}/windows-linux-console.png
           retention-days: 7
           if-no-files-found: error
