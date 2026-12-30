@@ -7,6 +7,7 @@ import hashlib
 import json
 import msvcrt
 import os
+from pathlib import Path
 import random
 import subprocess as sp
 import time
@@ -16,6 +17,8 @@ ROOT = "/home/shhci/copy"
 BLOCK = 1024 * 1024
 LARGE = 48 * BLOCK
 INTERRUPT_AT = 16 * BLOCK
+FILE_BLOCK = 256 * 1024
+RETRY_AT = 5
 
 MAKE = """
 import os, random, sys
@@ -30,44 +33,45 @@ with open(path, 'xb') as f:
         size -= n
 """
 
-WATCH = """
-import fcntl, json, os, sys, time
-path, threshold, total = sys.argv[1:]
-threshold, total = int(threshold), int(total)
-print('ready', file=sys.stderr, flush=True)
-deadline = time.monotonic() + 40
-while time.monotonic() < deadline:
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
-        pass
-    else:
-        if threshold <= st.st_size < total:
-            print(json.dumps([st.st_ino, st.st_size]), file=sys.stderr, flush=True)
-            break
-    time.sleep(0.01)
-else:
-    raise SystemExit(1)
-deadline = time.monotonic() + 65
-while time.monotonic() < deadline:
-    with open(path, 'rb') as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            st = os.fstat(f.fileno())
-            print(json.dumps([st.st_ino, st.st_size]), file=sys.stderr, flush=True)
-            break
-    time.sleep(0.1)
-else:
-    raise SystemExit(1)
-"""
+WATCH = Path(__file__).with_name("upload-observer.py").read_text(encoding="utf-8")
 
 
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def prefix_digest(path, count):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while count:
+            data = source.read(min(count, BLOCK))
+            if not data:
+                raise RuntimeError("local upload source became shorter")
+            digest.update(data)
+            count -= len(data)
+    return digest.hexdigest()
+
+
+def witness(proc, event, line, require, timeout=12):
+    data = line(proc, f"Linux upload observer {event}", timeout=timeout)
+    if not data:
+        try:
+            exit_code = proc.wait(timeout=2)
+        except sp.TimeoutExpired:
+            exit_code = "still running"
+        raise RuntimeError(f"Linux upload observer did not report {event}: stderr closed, exit {exit_code}")
+    try:
+        record = json.loads(data)
+    except ValueError as err:
+        raise RuntimeError(f"Linux upload observer sent non-JSON for {event}") from err
+    require(record["event"] == event, f"Linux upload observer expected {event}, got {record}")
+    return record
+
+
+def ask_observer(proc, command):
+    proc.stdin.write(command + b"\n")
+    proc.stdin.flush()
 
 
 def seed_file(path, size, seed):
@@ -198,28 +202,79 @@ def run(guest, client, alias, directory, checked, require, line):
 
     upload = directory / "resume-upload.bin"
     seed_file(upload, LARGE, 76)
+    make(upload.name, 65551, 79)
     linux_part = ".shh-part-" + hashlib.sha256(upload.name.encode("ascii")).hexdigest()
     args = (upload, remote(upload.name))
-    with sp.Popen(guest("python3", "-c", WATCH, f"{ROOT}/{linux_part}", str(INTERRUPT_AT), str(LARGE)),
-                  stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE) as watch:
+    with sp.Popen(guest("python3", "-c", WATCH, f"{ROOT}/{linux_part}", f"{ROOT}/{upload.name}",
+                        str(INTERRUPT_AT), str(LARGE), str(FILE_BLOCK)),
+                  stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.PIPE) as watch:
         try:
-            require(line(watch, "Linux upload monitor") == b"ready", "Linux upload monitor did not start")
+            initial = witness(watch, "ready", line, require)
+            require(initial["prior"][2] == 65551 and initial["old_hash"] == hash_remote(upload.name),
+                    "Linux observer did not see the original destination")
             with sp.Popen(command(*args), stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL) as proc:
                 try:
-                    ino, size = json.loads(line(watch, "Linux upload progress", timeout=42))
-                    require(INTERRUPT_AT <= size < LARGE and proc.poll() is None, "upload completed before interruption")
+                    partial = witness(watch, "partial", line, require, timeout=42)["stage"]
+                    require(INTERRUPT_AT <= partial[2] < LARGE and proc.poll() is None,
+                            "upload completed before interruption")
+                    proc.kill()
+                    killed = time.monotonic()
+                    old_exit = proc.wait(timeout=8)
+                    require(old_exit != 0, "old Windows upload did not exit after being killed")
+                    print(f"Killed Windows upload: exit={old_exit}, stage={partial}, prior={initial['prior']}", flush=True)
                 finally:
                     stop(proc)
-            after_ino, prefix = json.loads(line(watch, "Linux upload lock release", timeout=68))
-            require(ino == after_ino and size <= prefix < LARGE, "Linux did not retain the interrupted upload stage")
-            require(watch.wait(timeout=5) == 0, "Linux upload monitor did not exit")
+
+            before = counter("rx")
+            time.sleep(max(0, killed + RETRY_AT - 1 - time.monotonic()))
+            ask_observer(watch, b"snapshot")
+            snapshot = witness(watch, "snapshot", line, require, timeout=3)
+            prefix = snapshot["prefix"]
+            require(snapshot["stage"][:2] == partial[:2] and partial[2] <= snapshot["stage"][2] < LARGE
+                    and snapshot["prior"] == initial["prior"] and INTERRUPT_AT <= prefix < LARGE,
+                    "old upload did not retain its stage and keep the prior destination")
+            require(prefix_digest(upload, prefix) == snapshot["sha256"], "interrupted stage prefix did not match")
+            print(f"Verified after kill: stage={snapshot['stage']}, prefix={prefix}, prior={snapshot['prior']}",
+                  flush=True)
+            time.sleep(max(0, killed + RETRY_AT - 0.1 - time.monotonic()))
+            ask_observer(watch, b"arm")
+            witness(watch, "armed", line, require, timeout=2)
+            time.sleep(max(0, killed + RETRY_AT - time.monotonic()))
+            retry_at = time.monotonic()
+            require(retry_at - killed < RETRY_AT + 0.5, "fixture missed the five-second claimant start")
+            print(f"Starting the lone matching upload retry at +{retry_at - killed:.3f}s after kill", flush=True)
+            with sp.Popen(command(*args), stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE) as retry:
+                try:
+                    waiting = line(retry, "eligible Linux upload claimant", timeout=8)
+                    require(waiting == "Waiting for the previous copy to stop…".encode(),
+                            f"retry did not enter the authenticated wait (exit {retry.poll()})")
+                    print(f"Retry entered the claimant wait at +{time.monotonic() - killed:.3f}s after kill", flush=True)
+                    ask_observer(watch, b"waiting")
+                    witness(watch, "waiting", line, require)
+                    first = witness(watch, "first-block", line, require, timeout=25)
+                    require(first["stage"][:2] == partial[:2] and first["completed_prefix"] >= prefix + FILE_BLOCK,
+                            "retry did not add a full block to the retained stage")
+                    print(f"Observed new full block at +{time.monotonic() - killed:.3f}s after kill; "
+                          f"stage={first['stage']}, completed_prefix={first['completed_prefix']}", flush=True)
+                    retry_exit = retry.wait(timeout=100)
+                    require(retry_exit == 0, f"matching upload retry exited {retry_exit}")
+                finally:
+                    stop(retry)
+            ask_observer(watch, b"finish")
+            published = witness(watch, "published", line, require)
+            status = watch.wait(timeout=5)
+            require(status == 0 and published["target"] == [*partial[:2], LARGE] and published["count"] == 1
+                    and published["old_hash"] == initial["old_hash"],
+                    "Linux upload publication witness did not verify exactly one replaced name")
+            print(f"Upload retry exit={retry_exit}, witness exit={status}, one publication={published['target']}; "
+                  "previous reader kept its bytes", flush=True)
         finally:
+            observer_exit = watch.poll()
             stop(watch)
-    checked(guest("test", "!", "-e", f"{ROOT}/{upload.name}"), "check interrupted upload did not publish")
-    before = counter("rx")
-    copy(*args, label="resume killed Windows upload")
+            if observer_exit != 0:
+                print(f"Linux upload observer exit before cleanup={observer_exit}; final exit={watch.returncode}",
+                      flush=True)
     moved = counter("rx") - before
-    uploaded_ino = checked(guest("stat", "-c", "%i", f"{ROOT}/{upload.name}"), "inspect installed upload").stdout
-    require(int(uploaded_ino) == ino and digest(upload) == hash_remote(upload.name), "resumed upload identity or SHA-256 differed")
     checked(guest("test", "!", "-e", f"{ROOT}/{linux_part}"), "check completed upload removed the partial name")
+    require(digest(upload) == hash_remote(upload.name), "resumed upload SHA-256 differed")
     ran_less_than_full(moved, prefix, "Upload resumed")
