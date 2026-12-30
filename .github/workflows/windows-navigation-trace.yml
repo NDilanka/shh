@@ -1,0 +1,60 @@
+name: Windows native navigation comparison
+
+on:
+  push:
+    branches: [droid/windows-navigation-trace]
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: d483b215375678927980306653e0224650c9548b
+          path: before
+          sparse-checkout: |
+            win/terminal
+            win/stream
+            link
+            term
+          persist-credentials: false
+      - name: Capture remote bytes for the same native records on both products
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $root = $env:GITHUB_WORKSPACE
+          function Test-Navigation($source, $label) {
+            $env:BLOOD_DB = "$env:RUNNER_TEMP\nav-$label-db"
+            $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\nav-$label-cache"
+            $trial = [System.IO.Directory]::CreateTempSubdirectory().FullName
+            New-Item -ItemType Directory "$trial\adapter","$trial\link","$trial\term","$trial\windows"
+            Copy-Item "$source\win\terminal\*.blood" "$trial\adapter"
+            Copy-Item "$source\link\*.blood" "$trial\link"
+            Copy-Item "$source\term\*.blood","$source\term\linux.c" "$trial\term"
+            Copy-Item -Recurse "$source\win\stream" $trial
+            Copy-Item "$source\term\tests\windows\package.blood","$root\term\tests\windows\navigation.blood" "$trial\windows"
+            Copy-Item "$source\term\tests\windows.lock" "$trial\package.lock"
+            'Workspace { members: ["adapter", "stream", "windows", "link", "term"] }' | Set-Content "$trial\workspace.blood"
+            Push-Location $trial
+            try {
+              blood pkg fetch
+              blood build termprobe.navigation.main -o "$trial\nav.exe"
+              python "$root\win\terminal\navigation-check.py" "$trial\nav.exe" $label
+            } finally { Pop-Location }
+          }
+          Test-Navigation "$root\before" baseline
+          Test-Navigation $root regression
