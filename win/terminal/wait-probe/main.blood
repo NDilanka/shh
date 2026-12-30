@@ -29,6 +29,22 @@ priv fn receiver() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } 
 
 priv fn retry_deadline() -> Option<u64> { .Some(std.perf.now_ns() + 5000000000) }
 
+priv fn keys(mut c: winconsole.Console, mut dest: std.bytes.Bytes) -> bool {
+    let data = std.bytes.Bytes.new()
+    if c.read(mut data) <= 0 { return false }
+    let bytes = data.view_of()
+    let at = 0u64
+    while at < bytes.len() {
+        if at + 3 <= bytes.len() && (bytes[at..at + 3].eq(b"\x1b[I") || bytes[at..at + 3].eq(b"\x1b[O")) {
+            at += 3
+        } else {
+            dest.push_byte(bytes[at])
+            at += 1
+        }
+    }
+    true
+}
+
 priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra: u64) -> u8
     needs { std.sys.Net, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
         winconsole.Native, Probe } fails { std.sys.IoError, winconsole.WaitError } {
@@ -66,8 +82,12 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
     let key = std.bytes.Bytes.new()
     loop {
         let r = c.wait(interests, [cancel, extra], true, end)?
+        key.clear()
+        if r.input && !keys(mut c, mut key) { return 23 }
+        let typed = !key.is_empty()
         if mode == "blocking" {
-            if !r.network.timed_out || !detached(udp.borrow()) { return 12 }
+            if typed || !detached(udp.borrow()) { return 12 }
+            if !r.network.timed_out { continue }
             std.sys.Stdio.eprintln("restored")
             let byte = [0u8; 1]
             let n = std.os.with_win32_socket(tcp.borrow()) { sock => Probe.recv(sock, mut byte, 1, 0) } ?? -1
@@ -80,15 +100,19 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
             let want: u64 = if mode == "cancel" { 3 } else { 1 }
             return if r.network.handles == want && !d.read && !s.read { 0 } else { 15 }
         }
-        if mode == "timer" { return if r.network.timed_out && !d.read && !s.read { 0 } else { 16 } }
+        if mode == "timer" {
+            if typed || d.read || s.read { return 16 }
+            if r.network.timed_out { return 0 }
+            continue
+        }
         if mode == "writable" { return if s.write && !d.write && s.write_error == 0 { 0 } else { 17 } }
         if end is .Some(limit) && std.perf.now_ns() >= limit
             && !r.input && !r.resized && !d.read && !s.read && !s.closed { return 18 }
         if mode == "reset" {
             if s.close_error == 10054 || s.read_error == 10054 { return 0 }
             if s.closed { return 19 }
-            if r.input {
-                let n = c.read(mut key)
+            if typed {
+                let n = key.len()
                 std.sys.Stdio.eprintln("unexpected key count during reset: $n")
                 return 34
             }
@@ -102,10 +126,9 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
         }
         if mode == "stream" && s.read {
             let _ = std.sys.Net.recv_upto(tcp, mut received, 64)?
-            return if received.view_of().eq(b"stream") && !r.input && !d.read { 0 } else { 22 }
+            return if received.view_of().eq(b"stream") && !typed && !d.read { 0 } else { 22 }
         }
-        if r.input {
-            if c.read(mut key) <= 0 { return 23 }
+        if typed {
             if mode == "typing" || mode == "ctrl-c" {
                 let expected = if mode == "ctrl-c" { key.view_of().eq(b"\x03") } else { key.view_of().eq(b"\xe2\x9c\x93") }
                 if !expected || d.read || s.read {
@@ -117,9 +140,9 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
             }
         }
         if mode == "resize" && c.size() != starting_size {
-            return if c.size() == starting_size - (2u64 << 16) && !r.input && !d.read && !s.read { 0 } else { 25 }
+            return if c.size() == starting_size - (2u64 << 16) && !typed && !d.read && !s.read { 0 } else { 25 }
         }
-        if mode == "both" && (r.input || d.read) && !(r.input && d.read) {
+        if mode == "both" && (typed || d.read) && !(typed && d.read) {
             let len = key.len()
             let packet: u8 = if d.read { 1 } else { 0 }
             std.sys.Stdio.eprintln("combined wait saw $len key bytes and datagram flag $packet")
@@ -129,7 +152,7 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
             let _ = std.sys.Net.recv_from(udp, mut received, 64)?
             if !received.view_of().eq(b"udp") || s.read { return 27 }
             if mode == "both" { return if key.view_of().eq(b"x") { 0 } else { 28 } }
-            if mode == "udp" { return if !r.input { 0 } else { 29 } }
+            if mode == "udp" { return if !typed { 0 } else { 29 } }
         }
     }
 }
@@ -161,6 +184,10 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() != 4 { return 64 }
         let c = winconsole.Console.open() ?? return 10
+        if !c.write(b"\x1b[?1004l") {
+            let _ = c.close([])
+            return 35
+        }
         let result = if args[0] == "replace" {
             if (single_udp(mut c, b"old") ?? false) && (single_udp(mut c, b"new") ?? false) { 0 } else { 31 }
         } else {

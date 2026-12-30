@@ -9,13 +9,23 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     let alternate = mode.starts_with("alt-")
     if mode == "idle" {
         defer b.close()
-        let discarded = std.bytes.Bytes.new()
-        let initial = c.poll(a.borrow(), 5, 0)
-        if initial < 0 || initial & 1 != 0 {
-            std.sys.Stdio.eprintln("unexpected initial idle readiness mask: $initial")
-            return 31
+        // A newly attached conhost can send a focus report even without a key press.
+        if !c.write(b"\x1b[?1004l") { return 31 }
+        let settle = std.perf.now_ns() + 100000000
+        while std.perf.now_ns() < settle {
+            let discarded = std.bytes.Bytes.new()
+            let ready = c.poll(a.borrow(), 5, 20)
+            if ready < 0 || ready & 1 != 0 { return 31 }
+            if ready & 4 != 0 {
+                let _ = c.read(mut discarded)
+                let bytes = discarded.view_of()
+                let at = 0u64
+                while at + 3 <= bytes.len() && (bytes[at..at + 3].eq(b"\x1b[I") || bytes[at..at + 3].eq(b"\x1b[O")) {
+                    at += 3
+                }
+                if at != bytes.len() { return 31 }
+            }
         }
-        if initial & 4 != 0 { let _ = c.read(mut discarded) }
         let end = std.perf.now_ns() + 10000000000
         let returns = 0u64
         let early = 0u64
