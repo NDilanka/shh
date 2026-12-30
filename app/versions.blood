@@ -62,6 +62,7 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
     if rows.len() > 67 || rows[rows.len()-1] != "" { fail Invalid {} }
     let full = ""
     let links = ""
+    let more = ""
     let panels = ""
     let bytes = 0u64
     let lines = 0u64
@@ -70,7 +71,7 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
     for i in 2u64..rows.len()-1 {
         let row = rows[i].split("\t")
         bytes += rows[i].len()+1
-        if row.len() != 6 || row[0] != "M" || row[1] == "" && row[2] == "" || row[3] == "" || bytes > 98304 {
+        if row.len() != 6 && !(lookalikes && row.len() == 7) || row[0] != "M" || row[1] == "" && row[2] == "" || row[3] == "" || bytes > 98304 {
             fail Invalid {}
         }
         let path = plain(row[3])?
@@ -79,7 +80,7 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
         let after = version_text(row[2], row[5])?
         let a = version_side("Before", row[1], before)
         let b = version_side("Now", row[2], after)
-        let label = visible(path, false)
+        let label = if row.len() == 7 { file_label(path, row[6])? } else { visible(path, false) }
         let raw = if lookalikes { "<code>Path bytes: ${row[3]}</code>" } else { utf8_facts("Path", path) }
         full.push("<div class='file'><h2>$label</h2>$raw$a$b</div>")
         if !text_limit(before) || !text_limit(after) { limited = true }
@@ -94,7 +95,8 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
                 else { "" }
             let net = if before == after { "" } else if d.additions == 0 && d.removals == 0 { "Line ending" }
                 else { "<b>+${d.additions}</b> <b>−${d.removals}</b>" }
-            links.push("<a class='pick' href='#edit$count'><span>${if lookalikes { "${count+1}. " } else { "" }}$label</span><small>$status</small><span>$net</span></a>")
+            let link = "<a class='pick' href='#edit$count'><span>$label</span><small>$status</small><span>$net</span></a>"
+            if count < 5 { links.push(link) } else { more.push(link) }
             let note = if before == after && before == "" && (row[1] == "" || row[2] == "") { "Empty file" }
                 else if before == after { "Text is unchanged." } else { "" }
             panels.push("<div class='edit'><h3 id='edit$count' tabindex='-1'>$label</h3>${permission_change(row[1], row[2])}<div class='hunk'>$note${d.html}</div></div>")
@@ -105,8 +107,9 @@ priv fn versions(rows: Vec<str>, lookalikes: bool) -> Versions fails { std.Malfo
         else {
             let title = if count == 1 { "1 file changed" } else { "$count files changed" }
             let key = if panels.contains("·") || panels.contains("↵") { "<small>· space &nbsp; ↵ blank line</small>" } else { "" }
-            let alert = if lookalikes { "<p class='name-warning'>Some changed paths may look alike. Check their exact bytes in Request details.</p>" } else { "" }
-            "<h2>$title</h2>$alert<nav class='picks' aria-label='Changed files'>$links</nav>$key$panels"
+            let alert = if lookalikes { "<p class='name-warning'>Some changed paths look alike. The differences are marked.</p>" } else { "" }
+            let rest = if more == "" { "" } else { "<details><summary>${count-5} more files</summary>$more</details>" }
+            "<h2>$title</h2>$alert<nav class='picks' aria-label='Changed files'>$links$rest</nav>$key$panels"
         }
     Versions { full, overview, limited, has_changes: count != 0 && !limited }
 }

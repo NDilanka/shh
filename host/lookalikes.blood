@@ -34,22 +34,68 @@ priv fn folded_name(path: str, table: Vec<str>) -> str {
     out
 }
 
-priv fn similar_names(paths: Vec<str>) -> bool {
-    if paths.len() < 2 { return false }
-    let table = LOOKALIKE_KEYS.split("\n")
-    let keys: Vec<str> = []
-    for path in paths {
-        let key = folded_name(path, table)
-        for seen in keys { if seen == key { return true } }
-        keys.push(key)
-    }
-    false
+@derive(Copy)
+priv struct NameSpan {
+    priv first: u64 = 0
+    priv last: u64 = 0
+    priv match_found: bool = false
 }
 
+priv fn name_pair(a: str, b: str) -> (NameSpan, NameSpan) {
+    let first = 0u64
+    while first < a.len() && first < b.len() && a.byte(first) == b.byte(first) { first += 1 }
+    while !a.is_char_boundary(first) || !b.is_char_boundary(first) { first -= 1 }
+    let left = a.len()
+    let right = b.len()
+    while left > first && right > first && a.byte(left-1) == b.byte(right-1) {
+        left -= 1
+        right -= 1
+    }
+    while !a.is_char_boundary(left) || !b.is_char_boundary(right) {
+        left += 1
+        right += 1
+    }
+    (NameSpan { first, last: left, match_found: true }, NameSpan { first, last: right, match_found: true })
+}
+
+priv fn widen(previous: NameSpan, current: NameSpan) -> NameSpan {
+    if !previous.match_found { return current }
+    NameSpan {
+        first: if current.first < previous.first { current.first } else { previous.first },
+        last: if current.last > previous.last { current.last } else { previous.last },
+        match_found: true,
+    }
+}
+
+priv fn lookalike_spans(paths: Vec<str>) -> Vec<NameSpan> {
+    let spans: Vec<NameSpan> = []
+    for _ in paths { spans.push(NameSpan {}) }
+    if paths.len() < 2 { return spans }
+    let table = LOOKALIKE_KEYS.split("\n")
+    let keys: Vec<str> = []
+    for path in paths { keys.push(folded_name(path, table)) }
+    for i in 0u64..paths.len() {
+        for j in i+1..paths.len() {
+            if keys[i] != keys[j] || paths[i] == paths[j] { continue }
+            let (left, right) = name_pair(paths[i], paths[j])
+            spans[i] = widen(spans[i], left)
+            spans[j] = widen(spans[j], right)
+        }
+    }
+    spans
+}
+
+priv fn similar_names(paths: Vec<str>) -> bool {
+    for s in lookalike_spans(paths) { if s.match_found { return true } }
+    false
+}
 test "visual lookalikes compare separately from the original name bytes" {
     assert similar_names(["café.txt", "cafe\u{301}.txt"])
     assert similar_names(["config.ini", "c\u{43e}nfig.ini"])
     assert similar_names(["report.txt", "re\u{200b}port.txt"])
     assert similar_names(["forms/item", "forms/itern"])
     assert !similar_names(["patch.js", "notes.txt"])
+    let spans = lookalike_spans(["config.ini", "c\u{43e}nfig.ini", "other.txt"])
+    assert spans[0].first == 1 && spans[0].last == 2 && spans[1].first == 1 && spans[1].last == 3
+    assert spans[1].match_found && !spans[2].match_found
 }

@@ -71,7 +71,20 @@ priv fn changed_inputs(p: Project) -> str needs { std.sys.Fs }
         if rows.len() > 98304 { fail ReviewProblem { reason: "bounds" } }
         paths.push(name.clone())
     }
-    "${if similar_names(paths) { "lookalikes" } else { "text" }}\n$rows"
+    let spans = lookalike_spans(paths)
+    let marked = ""
+    let i = 0u64
+    let matches = false
+    for line in rows.split("\n") {
+        if line == "" { continue }
+        let span = spans[i]
+        let note = if span.match_found { "\t${span.first}:${span.last}" } else { "" }
+        marked.push("$line$note\n")
+        matches = matches || span.match_found
+        i += 1
+    }
+    if marked.len() > 98304 { fail ReviewProblem { reason: "bounds" } }
+    "${if matches { "lookalikes" } else { "text" }}\n$marked"
 }
 
 priv fn project_inputs(p: Project) -> str needs { std.sys.Fs }
