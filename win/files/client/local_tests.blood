@@ -13,10 +13,11 @@ priv fn truncated_offer(mut peer: link.Stream, mode: u32) needs { std.sys.Net } 
 
 @target(os: "windows")
 test "Windows copy refusal keeps the destination untouched and releases native guards" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.FsSys,
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, std.sys.FsSys,
         std.sys.Net.Live, std.sys.Unix.Live, winstream.WinSock, winstream.Local, winfiles.Native } {
+        std.sys.Stdio.eprintln("guard test: create disposable fixture")
         let root = std.r#test.TempDir.with_prefix("shh-copy-guards")?
-        defer root.close_quiet()
+        defer { root.close_quiet(); std.sys.Stdio.eprintln("guard test: dispose fixture") }
         let cwd = std.sys.cwd()?
         let source = root.join("source.bin")?
         let target = root.join("target.bin")?
@@ -25,14 +26,26 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         std.os.close_quiet(move fd)
         assert written == 3
 
+        std.sys.Stdio.eprintln("guard test: reset upload, expect Unknown")
         let send = files.parse_windows(source, b"lab:dir/item")?
         let (upload, ended) = link.pair()?
         defer upload.close()
         ended.reset()
-        assert transfer(send, b"host-A", cwd, mut upload)? is .Unknown
+        let outcome = transfer(send, b"host-A", cwd, mut upload) catch {
+            files.Error.Changed => {
+                std.sys.Stdio.eprintln("guard test: unexpected Changed on upload; check source writer after failure")
+                let retry = std.os.open_bytes(source, std.os.O_RDWR, 0)?
+                std.os.close_quiet(move retry)
+                std.sys.Stdio.eprintln("guard test: source writer reopened after Changed")
+                fail files.Error.Changed
+            },
+            _ => ?,
+        }
+        assert outcome is .Unknown
         let writer = std.os.open_bytes(source, std.os.O_RDWR, 0)?
         std.os.close_quiet(move writer)
 
+        std.sys.Stdio.eprintln("guard test: bad metadata, expect Denied before stage acquisition")
         let receive = files.parse_windows(b"lab:dir/item", target)?
         let (refused, invalid) = link.pair()?
         defer refused.close()
@@ -41,7 +54,14 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         let denied = try {
             let _ = transfer(receive, b"host-A", cwd, mut refused)?
             false
-        } catch { files.Error.Denied => true, _ => ? }
+        } catch {
+            files.Error.Denied => true,
+            files.Error.Changed => {
+                std.sys.Stdio.eprintln("guard test: unexpected Changed on metadata")
+                fail files.Error.Changed
+            },
+            _ => ?,
+        }
         assert denied
         let partials = root.join(".shh-partials")?
         let absent = try {
@@ -51,17 +71,23 @@ test "Windows copy refusal keeps the destination untouched and releases native g
         } catch { std.os.Errno { code } => code == std.os.ENOENT }
         assert absent
 
+        std.sys.Stdio.eprintln("guard test: truncated download, expect Unknown")
         let (read, short) = link.pair()?
         defer read.close()
         defer short.close()
         truncated_offer(mut short, 0o600)?
-        assert transfer(receive, b"host-A", cwd, mut read)? is .Unknown
+        assert (transfer(receive, b"host-A", cwd, mut read) catch {
+            files.Error.Changed => { std.sys.Stdio.eprintln("guard test: unexpected Changed on download"); fail files.Error.Changed },
+            _ => ?,
+        }) is .Unknown
+        std.sys.Stdio.eprintln("guard test: reacquire the original stage")
         let path = winfiles.resolve(target, .Receive, cwd)?
         defer winfiles.close_path(move path)
         let binding = std.enc.hex_decode_vec("a54875db368dd06685a562cb51217948e120ad33860624d8cde931303cc02391")?
         let stage = winfiles.acquire(path, b"item", 3, b"01234567890123456789012345678901", binding)?
         assert stage.prefix == 0
         winfiles.close_stage(move stage)
+        std.sys.Stdio.eprintln("guard test: verify stage folder and destination guards are released")
         std.sys.Fs.rename(partials, root.join("moved-partials")?)?
         let fresh = std.os.open_bytes(target, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
         std.os.close_quiet(move fresh)

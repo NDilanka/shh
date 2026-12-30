@@ -13,17 +13,20 @@ priv fn local_error(move e: winfiles.Error) -> files.Error {
 }
 
 priv fn upload(plan: files.Plan, path: winfiles.LocalPath, mut stream: link.Stream)
-    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc }
+    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc, std.sys.Stdio }
     fails { files.Error, std.sys.IoError, std.os.Errno } {
+    std.sys.Stdio.eprintln("copy trace: native open source")
     let source = winfiles.open_source(path) catch {
         std.os.Errno { .. } => fail files.Error.Denied,
         e => fail local_error(move e),
     }
-    defer winfiles.close_source(move source)
+    defer { winfiles.close_source(move source); std.sys.Stdio.eprintln("copy trace: native close source completed") }
     let meta = source.metadata
+    std.sys.Stdio.eprintln("copy trace: protocol send payload")
     files.windows_send_payload(plan, source.file, source.leaf,
         files.LocalMetadata { size: meta.size, mode: meta.mode, times: meta.times },
         source.version, mut stream)?
+    std.sys.Stdio.eprintln("copy trace: native verify source")
     winfiles.verify_source(path, source) catch {
         std.os.Errno { .. } => fail files.Error.Changed,
         e => fail local_error(move e),
@@ -32,18 +35,23 @@ priv fn upload(plan: files.Plan, path: winfiles.LocalPath, mut stream: link.Stre
 }
 
 priv fn download(plan: files.Plan, path: winfiles.LocalPath, pin: [u8], mut stream: link.Stream)
-    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc }
+    -> link.Continuation needs { winfiles.Native, std.sys.Net, std.os.Libc, std.sys.Stdio }
     fails { files.Error, std.sys.IoError, std.os.Errno } {
+    std.sys.Stdio.eprintln("copy trace: protocol read offer")
     let offer = files.windows_read_offer(plan, pin, mut stream)?
     let m = offer.metadata
     let metadata = winfiles.LocalMetadata { size: m.size, mode: m.mode, times: m.times }
+    std.sys.Stdio.eprintln("copy trace: native validate offered metadata")
     winfiles.validate_metadata(metadata) catch { e => fail local_error(move e) }
+    std.sys.Stdio.eprintln("copy trace: native acquire stage")
     let stage = winfiles.acquire(path, offer.leaf_name, m.size, offer.source_version, offer.binding) catch {
         std.os.Errno { .. } => fail files.Error.Denied,
         e => fail local_error(move e),
     }
-    defer winfiles.close_stage(move stage)
+    defer { winfiles.close_stage(move stage); std.sys.Stdio.eprintln("copy trace: native close stage completed") }
+    std.sys.Stdio.eprintln("copy trace: protocol receive payload")
     files.windows_receive_payload(offer, mut stage.file, stage.prefix, stage.size, mut stream)?
+    std.sys.Stdio.eprintln("copy trace: native publish")
     let result = winfiles.publish(path, stage, metadata) catch {
         std.os.Errno { .. } => fail files.Error.Denied,
         e => fail local_error(move e),
@@ -54,19 +62,24 @@ priv fn download(plan: files.Plan, path: winfiles.LocalPath, pin: [u8], mut stre
 
 /// Run on an accepted stream, with the DER pin from that stream's authenticated login.
 pub fn transfer(plan: files.Plan, pin: [u8], cwd: str, mut stream: link.Stream) -> link.Continuation
-    needs { winfiles.Native, std.sys.Net, std.os.Libc } fails { files.Error, std.os.Errno } {
+    needs { winfiles.Native, std.sys.Net, std.os.Libc, std.sys.Stdio } fails { files.Error, std.os.Errno } {
     if !(std.os.target() is .Windows) { fail .Unsafe }
     let direction: winfiles.LocalDirection = if plan.local_direction() is .Send { .Send } else { .Receive }
+    std.sys.Stdio.eprintln("copy trace: native resolve")
     let path = winfiles.resolve(plan.local_operand(), direction, cwd) catch {
         std.os.Errno { .. } => fail files.Error.Denied,
         e => fail local_error(move e),
     }
-    defer winfiles.close_path(move path)
+    defer { winfiles.close_path(move path); std.sys.Stdio.eprintln("copy trace: native close path completed") }
     try {
         if direction is .Send { upload(plan, path, mut stream)? }
         else { download(plan, path, pin, mut stream)? }
     } catch {
-        files.Error.Changed => { files.signal_copy_changed(mut stream); fail files.Error.Changed },
+        files.Error.Changed => {
+            std.sys.Stdio.eprintln("copy trace: transfer Changed, sending change notice")
+            files.signal_copy_changed(mut stream)
+            fail files.Error.Changed
+        },
         std.sys.IoError { .. } | files.Error.Disconnected => .Unknown,
         _ => ?,
     }
