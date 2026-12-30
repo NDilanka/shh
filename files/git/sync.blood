@@ -21,7 +21,7 @@ pub fn sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         std.sys.Stdio.eprintln("shh: install rsync on both endpoints")
         return 255
     }
-    let words: Vec<str> = ["rsync", "-rltpcis", "--partial-dir=.shh-rsync", "--stats", "-e", "shh", "--", args[0].clone(), args[1].clone()]
+    let words: Vec<str> = ["rsync", "-rltpcis", "--partial-dir=.shh-rsync", "--stats", "-e", "shh --tool", "--", args[0].clone(), args[1].clone()]
     std.sys.exec_replace(bin, words, std.sys.Env.snapshot()) catch {
         std.os.Errno { .. } => std.sys.Stdio.eprintln("shh: cannot start rsync")
     }
