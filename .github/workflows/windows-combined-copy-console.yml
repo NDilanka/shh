@@ -1,0 +1,64 @@
+name: Windows console on the combined copy product
+
+on:
+  push:
+    branches: [droid/windows-combined-copy-console]
+    paths: ['.github/workflows/windows-combined-copy-console.yml']
+
+permissions:
+  contents: read
+
+env:
+  PRODUCT_REF: 1defacf95c9b07c9279af9756f0d7e23a182bff4
+  PRODUCT_TREE: 9efd9264099d38f9699dc1f723c0b0ee55fe6b00
+  BASELINE_REF: 831de48c47a58cd657d463387f60e4b40ebf49db
+
+jobs:
+  console:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.PRODUCT_REF }}
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.BASELINE_REF }}
+          path: product/console
+          sparse-checkout: win/terminal
+          persist-credentials: false
+      - name: Verify the product tree and run its unchanged console fixture
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $product = "$env:GITHUB_WORKSPACE\product"
+          $revision = (git -C $product rev-parse HEAD).Trim()
+          $tree = (git -C $product rev-parse 'HEAD^{tree}').Trim()
+          if ($revision -ne $env:PRODUCT_REF -or $tree -ne $env:PRODUCT_TREE) {
+            throw 'Unexpected console product revision or tree'
+          }
+          git -C $product diff --exit-code HEAD --
+          $baseline = (git -C "$product\console" rev-parse HEAD).Trim()
+          if ($baseline -ne $env:BASELINE_REF) { throw 'Unexpected idle baseline revision' }
+          Write-Host "Verified product $revision tree $tree, idle baseline $baseline"
+
+          # Use the product's checked-in run step, not a second copy of the test commands.
+          $lines = @(git -C $product show 'HEAD:.github/workflows/windows-term-client.yml')
+          $starts = @(for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -ceq '        run: |') { $i }
+          })
+          if ($starts.Count -ne 1) { throw 'Expected one console run block' }
+          $script = @(for ($i = $starts[0] + 1; $i -lt $lines.Count; $i++) {
+            $line = $lines[$i]
+            if ($line.Length -eq 0) { ''; continue }
+            if (!$line.StartsWith('          ')) { throw 'Unexpected console run block layout' }
+            $line.Substring(10)
+          })
+          $fixture = "$env:RUNNER_TEMP\combined-console.ps1"
+          [IO.File]::WriteAllText($fixture, ($script -join "`n") + "`n")
+          Write-Host "Product console fixture SHA-256 $((Get-FileHash $fixture).Hash.ToLowerInvariant())"
+          $env:GITHUB_WORKSPACE = $product
+          Set-Location $product
+          & $fixture
