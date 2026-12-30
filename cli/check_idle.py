@@ -212,7 +212,8 @@ def measure(base, peer, stack, args):
         terminal_ping(master, "after-idle")
     for number in ports:
         e2e.exchange(number, target)
-    time.sleep(1)
+    # Do not count the tail of OpenSSH's post-keystroke padding as idle work.
+    time.sleep(10)
     host_pids = [daemon.pid]
     client_pids = [proc.pid for proc in clients]
     started = time.monotonic()

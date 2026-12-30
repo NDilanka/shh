@@ -39,6 +39,8 @@ After PTY EOF and while adopted jobs remain, child-exit notifications wake the w
 
 The private `.launch` and `.stopped` files beside the socket bind the same worker identity, socket, boot ID and random launch nonce. Each is a single-link 0600 file published by exclusive temporary creation, file sync, rename and directory sync. Missing or damaged evidence means unknown, including after a worker crash or reboot. These records are accounting, not protection against the same account modifying its own files.
 
+The worker publishes `.control` before opening its socket. It binds the declared control version and worker PID to the launch record. Update-time inspection checks that declaration against the live process on the socket; a missing declaration is recognized only for the exact archived worker executable. Change the declared version whenever the control protocol becomes incompatible. An inventory result never substitutes for the stopped receipt.
+
 ## Protocol
 
 After the link opener, `params` is byte `1`, one byte of ID length, ID (empty for create), and one terminal record. Every record is a type byte, a big-endian u64 number, a big-endian u32 body length, and that many bytes. The opener is size (rows shifted left 16 plus columns), resume (same with a 16-byte lease), view or history. Type constants are in `wire.blood`. After acceptance, READY returns the next input byte offset, lease and session ID to a writer. INPUT numbers start at that offset; APPLIED and CONFIRMED carry exclusive offsets. PICTURE, OUTPUT and PAINTED carry exclusive PTY output offsets. GAP identifies the next retained offset. FINISHED carries the exit status. Records may cross stream reads. The local identity prefix and cleanup records are host-only IPC, never opener parameters.
