@@ -1,0 +1,110 @@
+namespace forward
+
+priv fn poll_interest(fd: i32) -> PortInterest { PortInterest { fd, read: true, write: false } }
+
+test "readiness reports a closed descriptor and follows rebuilt interests after reuse" {
+    provide { std.sys.Host, Posix } {
+        let (old, peer) = link.pair()?
+        defer peer.close()
+        let fd = old.borrow().raw_fd()
+        let prior: Vec<PortInterest> = [poll_interest(fd)]
+        old.close()
+        let closed = ready_ports(prior, 0)?
+        assert closed.len() == 1 && closed[0].fd == fd && closed[0].error
+        assert !closed[0].readable && !closed[0].writable && !closed[0].hangup
+
+        let (replacement, sender) = link.pair()?
+        defer replacement.close()
+        defer sender.close()
+        let reused = replacement.borrow().raw_fd()
+        assert reused == fd
+        let current: Vec<PortInterest> = [poll_interest(reused)]
+        assert ready_ports(current, 0)?.is_empty()
+        sender.send(b"x")?
+        let ready = ready_ports(current, 0)?
+        assert ready.len() == 1 && ready[0].fd == reused
+        assert ready[0].readable && !ready[0].error && !ready[0].hangup
+    }
+}
+
+test "readiness reports hangup and reset without marking the descriptors readable" {
+    provide { std.sys.Host, Posix } {
+        let (a, b) = link.pair()?
+        defer b.close()
+        let fd = b.borrow().raw_fd()
+        a.close()
+        let hung = ready_ports([PortInterest { fd, read: false, write: false }], 0)?
+        assert hung.len() == 1 && hung[0].hangup && !hung[0].readable && !hung[0].error
+
+        let r = route("-L", "0:127.0.0.1:1")?
+        let listener = Listener.open(r.listener)?
+        defer listener.close()
+        let port: u16 = 0
+        let inode: u64 = 0
+        let client = Posix.socket(listener.port, [], false, mut port, mut inode)
+        assert client >= 0
+        defer close_fd(mut client)
+        let connected = ready_ports([poll_interest(listener.fd)], 1000)?
+        assert connected.len() == 1 && connected[0].readable
+        let server = Posix.accept(listener.fd)?
+        Posix.abort(server)
+        close_fd(mut server)
+        let reset = ready_ports([PortInterest { fd: client, read: false, write: false }], 1000)?
+        assert reset.len() == 1 && reset[0].error && !reset[0].readable && !reset[0].writable
+    }
+}
+
+test "readiness preserves readable bytes alongside hangup and requested writes" {
+    provide { std.sys.Host, Posix } {
+        let (a, b) = link.pair()?
+        defer b.close()
+        let fd = b.borrow().raw_fd()
+        let writes = ready_ports([PortInterest { fd, read: true, write: true }], 0) catch {
+            e => { a.close(); fail e }
+        }
+        assert writes.len() == 1 && writes[0].writable && !writes[0].readable
+        a.send(b"last") catch { e => { a.close(); fail e } }
+        a.close()
+        let ready = ready_ports([poll_interest(fd)], 0)?
+        assert ready.len() == 1 && ready[0].readable && ready[0].hangup
+        assert read_exact(mut b, 4)?.view_of().eq(b"last")
+    }
+}
+
+priv fn readiness_wait(deadline: u64, now: u64) -> i32 {
+    if deadline <= now { return 0 }
+    ((deadline - now + 999_999) / 1_000_000).to_i32()
+}
+
+test "readiness waits for deadlines without descriptors or with 33 idle listeners" {
+    provide { std.sys.Host, Posix } {
+        let empty_due = std.sys.Clock.now() + 10_000_000
+        assert ready_ports([], readiness_wait(empty_due, std.sys.Clock.now()))?.is_empty()
+        assert std.sys.Clock.now() >= empty_due
+
+        let r = route("-L", "0:127.0.0.1:1")?
+        let listeners: Vec<Listener> = []
+        defer { for i in 0..listeners.len() { listeners[i].close() } }
+        let interests: Vec<PortInterest> = []
+        for _ in 0..33 {
+            let listener = Listener.open(r.listener)?
+            interests.push(poll_interest(listener.fd))
+            listeners.push(move listener)
+        }
+        for _ in 0..3 {
+            let deadline = std.sys.Clock.now() + 10_000_000
+            let observed = ready_ports(interests, readiness_wait(deadline, std.sys.Clock.now()))?
+            assert observed.is_empty() && std.sys.Clock.now() >= deadline
+            let expired = readiness_wait(deadline, std.sys.Clock.now())
+            assert expired == 0 && ready_ports(interests, expired)?.is_empty()
+        }
+
+        let port: u16 = 0
+        let inode: u64 = 0
+        let client = Posix.socket(listeners[32].port, [], false, mut port, mut inode)
+        assert client >= 0
+        defer close_fd(mut client)
+        let selected = ready_ports(interests, 1000)?
+        assert selected.len() == 1 && selected[0].fd == listeners[32].fd && selected[0].readable
+    }
+}

@@ -221,7 +221,7 @@ priv fn open_device(mut next: Device, mut writer: Device, mut viewer: Device, mu
     false
 }
 
-priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty.Pty, mut ack: i32) -> u8
+priv fn supervise(worker: link.Worker, listener: i32, wake: i32, shell: str, mut child: pty.Pty, mut ack: i32) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let .Some(master) = child.wait_handle().as_raw_fd() else { return 255 }
     if Sys.nonblock(master) != 0 || Sys.nonblock(listener) != 0 { return 255 }
@@ -249,17 +249,17 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
             last = now
         }
         let pty_fd = if child.is_eof() { -1 } else { master }
-        let interests: u32 = 5 | 64 | 512 | 1024
+        let interests: u32 = 5 | 64 | 512 | 1024 | 4096
         if d.pending.is_empty() && d.reply.len() < CHUNK { interests |= 16 }
         if !d.pending.is_empty() { interests |= 8 }
         if !d.reply.is_empty() { interests |= 32 }
         if !viewer.reply.is_empty() { interests |= 2048 }
-        let timeout: i32 = if child.is_eof() && s.status.is_none() { 10 } else { 10000 }
+        let timeout: i32 = 10000
         if d.pending.is_empty() && d.request.len() >= HEADER &&
             d.request.len() >= HEADER + header(d.request.view_of()).length { timeout = 0 }
         if next.fd >= 0 { timeout = std.num.min(timeout, 1000) }
         let incoming = if next.fd < 0 { listener } else { -1 }
-        let poll = Sys.poll([incoming, pty_fd, d.fd, next.fd, history.fd, viewer.fd], interests, timeout)
+        let poll = Sys.poll([incoming, pty_fd, d.fd, next.fd, history.fd, viewer.fd, wake], interests, timeout)
         if poll < 0 { return 255 }
         s.age = clock.elapsed_ms()
         if next.fd >= 0 && s.age - accepted >= 1000 { detach(mut next) }
@@ -304,6 +304,7 @@ priv fn supervise(worker: link.Worker, listener: i32, shell: str, mut child: pty
                 last = s.age
             }
         }
+        if poll & 4096 != 0 { drain_wake(wake) }
         if child.is_eof() && s.status.is_none() {
             if child.try_wait() is .Some(status) { s.status = .Some(code(status)) }
         }
@@ -324,6 +325,8 @@ pub fn worker_loop(worker: link.Worker, shell: str, options: pty.SpawnOptions, r
 priv fn run_registered(worker: link.Worker, shell: str, options: pty.SpawnOptions, ready: bool, text: str) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if Sys.adopt() != 0 { return 255 }
+    let wake = Sys.watch_children()
+    if wake < 0 { return 255 }
     if (try publish_control(worker, text)).is_err() { return 255 }
     let clock = std.time.Timer.start()
     let listener = Sys.unix(worker.socket, 1)
@@ -337,10 +340,10 @@ priv fn run_registered(worker: link.Worker, shell: str, options: pty.SpawnOption
     }
     let ack: i32 = -1
     let result = if ready && (try std.sys.Stdio.write_out("ready")).is_err() { 255u8 } else {
-        supervise(worker, listener, shell, mut child, mut ack)
+        supervise(worker, listener, wake, shell, mut child, mut ack)
     }
     let status = child.kill_and_close()
-    let empty = wait_for_jobs(worker, listener, mut ack, clock)
+    let empty = wait_for_jobs(worker, listener, wake, mut ack, clock)
     let closed = Sys.close(listener) == 0
     let unlinked = (try std.os.unlink(worker.socket)).is_ok()
     let complete = empty && closed && unlinked && !(status is .Unknown) && (try commit_stop(worker, text)).is_ok()

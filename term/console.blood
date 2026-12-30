@@ -59,9 +59,9 @@ priv fn console_poll(mut c: LocalConsole, fd: std.os.BorrowedFd, events: u32) ->
     if std.os.target() is .Windows {
         if c.windows.is_empty() {
             if events & 8 != 0 { return 8 }
-            return socket_poll(fd, events, 80)
+            return socket_poll(fd, events, -1)
         }
-        return c.windows[0].poll(fd, events, 80)
+        return c.windows[0].poll(fd, events, -1)
     }
     let resize = if c.track_resize { Sys.resize_fd() } else { -1 }
     let ready = Sys.poll([fd.raw_fd(), c.tty, resize], events | (if resize >= 0 { 16u32 } else { 0u32 }),
