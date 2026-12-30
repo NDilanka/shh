@@ -10,9 +10,9 @@ import tempfile
 import time
 
 from check_capacity import job_fds, metrics, resources
-from check_registry import processes
+from check_registry import console, processes
 from end_to_end import (BIN, HOST, LO, Endpoint, bindings, cable, eventually, exchange, network,
-                        port_free, require, stop)
+                        lease_held, port_free, require, stop)
 
 
 def receive(sock, size):
@@ -24,12 +24,43 @@ def receive(sock, size):
     return bytes(payload)
 
 
-def exercise(host, client, stack):
+def idle_sample(label, root, target, count):
+    pids = processes("shh")
+    require(len(pids) == count or (count is None and pids),
+            f"unexpected client count before idle sample: {len(pids)}")
+    require(target is None or not select.select([target], [], [], 0)[0],
+            "queued forward before idle sample")
+    before = {p: resources(p) for p in (root, *pids)}
+    time.sleep(10)
+    require(processes("shh") == pids and (target is None or not select.select([target], [], [], 0)[0]),
+            "a client changed or a forward arrived during idle sample")
+    after = {p: resources(p) for p in before}
+
+    def totals(group):
+        cpu = sum(after[p][0] - before[p][0] for p in group)
+        switches = sum(max(0, n - before[p][1].get(t, 0))
+                       for p in group for t, n in after[p][1].items())
+        return f"{cpu:.3f} CPU s, {switches} switches"
+
+    print(f"{label} +10s: host {totals((root,))}; all clients {totals(pids)}", flush=True)
+    return after[root][0] - before[root][0]
+
+
+def exercise(host, client, stack, measure_idle=False, terminal_only=False):
     daemon = host.start("--listen", HOST + ":0", stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE)
     stack.callback(stop, daemon)
     require(select.select([daemon.stderr], [], [], 6)[0] and b"listening" in daemon.stderr.readline(),
             "private service failed to start")
     root, = processes("shhd")
+    if terminal_only:
+        client.run("pair", "termload", data=host.run("invite", "--allow",
+                   "terminal,attach.read,attach.write").stdout)
+        fd, terminal, _ = console(client, stack, "termload")
+        eventually(lambda: lease_held(host.home / "lease"))
+        idle_sample("1 idle terminal", root, None, None)
+        os.write(fd, b"exit 0\n")
+        require(terminal.wait(timeout=5) == 0, "idle terminal did not stop")
+        return
     with network(host.pid):
         target = stack.enter_context(socket.socket())
         target.bind((LO, 0))
@@ -41,6 +72,10 @@ def exercise(host, client, stack):
     a_id, b_id = [line.split()[0].decode() for line in host.run("devices").stdout.splitlines()]
     client.run("other", "printf ready")
     baseline = job_fds(resources(root)[2])
+
+    if measure_idle:
+        idle_sample("0 idle listeners", root, target, 0)
+
     def listening():
         result = set()
         for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
@@ -58,6 +93,13 @@ def exercise(host, client, stack):
         return proc, opened
 
     forward, port = begin("mybox")
+    if measure_idle:
+        exchange(port, target)
+        idle_sample("1 idle listener", root, target, 1)
+        first = time.monotonic()
+        exchange(port, target)
+        print(f"first full forwarded round trip after idle: {(time.monotonic()-first)*1000:.2f} ms",
+              flush=True)
     links = []
     with contextlib.ExitStack() as wires:
         for i in range(32):
@@ -96,17 +138,26 @@ def exercise(host, client, stack):
     forwards.append(begin("other"))
     exchange(forwards[-1][1], target)
     require(client.run("other", "printf available").stdout == b"available", "B's command blocked")
-    before, idle = metrics(root, "32 A listeners and 1 B listener")
-    time.sleep(10)
-    after, _ = metrics(root, "33 listeners idle +10s")
-    require(after - before <= 1 and idle["Threads"] < 16, "idle listeners consumed excessive CPU or handlers")
+    _, idle = metrics(root, "32 A listeners and 1 B listener")
+    cpu = idle_sample("33 idle listeners", root, target, 33)
+    require(cpu <= 1 and idle["Threads"] < 16, "idle listeners consumed excessive CPU or handlers")
     print("All 33 listeners returned exact private loopback responses; A's next listener was refused", flush=True)
+    if measure_idle:
+        with socket.create_connection((LO, forwards[-1][1]), timeout=4) as caller, target.accept()[0] as service:
+            service.settimeout(4)
+            caller.sendall(b"open")
+            require(receive(service, 4) == b"open", "silent forwarded connection did not open")
+            idle_sample("33 listeners with 1 open silent TCP connection", root, target, 33)
+            service.sendall(b"done")
+            require(receive(caller, 4) == b"done", "silent forwarded connection did not recover")
     # Fill A's execution pool to make every valid extra opener a real refusal.
     jobs = []
-    for _ in range(32):
+    for i in range(32):
         p = client.start("mybox", "printf ready; read line", stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
         stack.callback(stop, p)
-        require(select.select([p.stdout], [], [], 5)[0] and p.stdout.read(5) == b"ready", "job did not start")
+        if not (select.select([p.stdout], [], [], 5)[0] and p.stdout.read(5) == b"ready"):
+            error = os.read(p.stderr.fileno(), 4096) if select.select([p.stderr], [], [], 0)[0] else b""
+            raise RuntimeError(f"job {i + 1} did not start: status={p.poll()} stderr={error!r}")
         jobs.append(p)
     client.sandbox += bindings({"/bin/slow": BIN / "slow"})
     partial = client.start("partial", program="/bin/slow", stdout=sp.PIPE, stderr=sp.PIPE)
@@ -115,7 +166,6 @@ def exercise(host, client, stack):
             "partial opener missing")
     start = time.monotonic()
     require(partial.poll() is None, "partial opener closed before its deadline")
-    runtime = []
     probes = []
     for _ in range(48):
         p = client.start("unread", program="/bin/slow", stdout=sp.PIPE, stderr=sp.PIPE)
@@ -126,12 +176,14 @@ def exercise(host, client, stack):
         now = time.monotonic()
         require(client.run("other", "printf available").stdout == b"available", "B blocked by opener burst")
         samples.append(time.monotonic() - now)
-        if partial.poll() is not None and not runtime:
-            runtime.append(time.monotonic() - start)
         require(samples[-1] < 2, "B delayed by opener burst or unread refusal")
         time.sleep(0.125)
-    require(partial.wait(timeout=3) == 0 and runtime and 8 <= runtime[0] <= 11.2,
-            "partial opener did not hit its fixed deadline")
+    partial_status = partial.wait(timeout=3)
+    closed = partial.stdout.readline().split()
+    require(partial_status == 0 and len(closed) == 2 and closed[0] == b"closed",
+            f"partial opener did not confirm a peer close: status={partial_status}, response={closed!r}")
+    closed_ns = int(closed[1])
+    require(9_000_000_000 <= closed_ns <= 11_000_000_000, f"partial opener closed after {closed_ns} ns")
     for p in probes:
         require(p.wait(timeout=4) in (0, 1) and p.stdout.readline() == b"opened\n",
                 "authenticated probe did not open")
@@ -164,4 +216,6 @@ if __name__ == "__main__":
             "network namespace did not change")
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as base, cable() as peer, contextlib.ExitStack() as stack:
-        exercise(Endpoint(Path(base), peer, "shhd"), Endpoint(Path(base), 1, "shh"), stack)
+        exercise(Endpoint(Path(base), peer, "shhd"), Endpoint(Path(base), 1, "shh"), stack,
+                 measure_idle="--measure-idle" in sys.argv[1:],
+                 terminal_only="--terminal-only" in sys.argv[1:])

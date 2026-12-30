@@ -178,5 +178,5 @@ if __name__ == "__main__":
     require(os.readlink("/proc/self/ns/net") != os.environ.pop("SHH_TEST_PARENT_NET"),
             "network namespace did not change")
     os.umask(0o077)
-    with tempfile.TemporaryDirectory() as base, cable() as peer, contextlib.ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as base, cable(1800 if opts.rounds == 20 else 600) as peer, contextlib.ExitStack() as stack:
         run(Endpoint(Path(base), peer, "shhd"), Endpoint(Path(base), 1, "shh"), stack, opts.jobs, opts.rounds)

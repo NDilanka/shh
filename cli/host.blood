@@ -183,6 +183,7 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
     let next_check: u64 = 0
     let pending_cleanup = false
     let progress = false
+    let ports = PortWork {}
     loop {
         let now = std.sys.Clock.now()
         let j: u64 = 0
@@ -222,13 +223,20 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
             }
             next_check = now + 200_000_000
         }
-        if !progress && !interests.is_empty() {
-            forward.wait_ports(interests, 2) catch { _ => fail handshake.Error.Unknown }
-        }
-        let idle = lanes.is_empty() && opening.is_empty() && running.is_empty() && !pending_cleanup
+        // An idle local forward has no host TCP work until its next UDP request.
+        let idle = lanes.len() == listeners.len() && opening.is_empty() && running.is_empty() &&
+            !pending_cleanup && !ports.connected
         let now_poll = std.sys.Clock.now()
-        let next_ms = (next_check - std.num.min(now_poll, next_check) + 999_999) / 1_000_000
-        server.drive_once(if progress || !interests.is_empty() { 0 } else if idle { std.num.min(next_ms, 100) } else { 2 })?
+        let next_deadline = std.num.min(next_check, ports.deadline ?? next_check)
+        let next_ms = (next_deadline - std.num.min(now_poll, next_deadline) + 999_999) / 1_000_000
+        let delay = if progress { 0 } else { std.num.min(next_ms, if idle { 100 } else { 2 }) }
+        if ports.connected && delay > 0 && !interests.is_empty() {
+            forward.wait_ports(interests, delay.to_i32()) catch { _ => fail handshake.Error.Unknown }
+            server.drive_once(0)?
+        } else {
+            server.drive_once(delay)?
+        }
+        now = std.sys.Clock.now()
         progress = false
         server_events(root, machine, mut server, mut peers, mut active, mut opened, mut opening,
             mut lanes, mut limits, mut next_attempt, now)
@@ -313,9 +321,8 @@ priv fn serve(root: str, machine: handshake.Machine, mut server: quic.Server, sh
             running.push(Running { peer, attempt, kind, deadline, slot, task: move task })
         }
         interests.clear()
-        if drive_listeners(root, mut listeners, peers, mut active, mut limits, now, mut interests) {
-            progress = true
-        }
+        ports = drive_listeners(root, mut listeners, peers, mut active, mut limits, now, mut interests)
+        progress = progress || ports.progress
     }
     }
 }

@@ -1,5 +1,18 @@
 namespace remote.slow
 
+priv fn closed(mut session: quic.Client) -> bool needs { quic.Native } {
+    while session.next_event() is .Some(ev) {
+        if ev is .ConnectionClosed { is_application: true, code: 2 } { return true }
+    }
+    false
+}
+
+priv fn confirmed(start: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.write_out("closed $elapsed\n")?
+    0
+}
+
 // Private fixture: no feature payload is sent and no reply is consumed.
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
     std.sys.Random, handshake.ClientStore, handshake.OpenSSL, quic.Native }
@@ -26,11 +39,15 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Cloc
     std.sys.Stdio.write_out("opened\n")?
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < 13_000_000_000 {
-        session.drive_once(20)?
-        if session.is_closed() { return 0 }
-        while session.next_event() is .Some(ev) {
-            if ev is .ConnectionClosed { .. } | .StreamReset { .. } | .StreamStopSending { .. } { return 0 }
+        session.drive_once(20) catch {
+            quic.Error.Closed { is_application: true, code: 2, .. } => return confirmed(start)?,
+            quic.Error.Draining => {
+                if closed(mut session) { return confirmed(start)? }
+                fail quic.Error.Draining
+            },
+            e => fail e,
         }
+        if closed(mut session) { return confirmed(start)? }
     }
     1
 }
