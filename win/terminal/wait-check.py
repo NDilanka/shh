@@ -89,6 +89,7 @@ def run(exe, case):
                 assert probe_line(child, "wait readiness") == b"ready"
                 assert not flags(source) & 7
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 65001
+                assert kernel.FlushConsoleInputBuffer(handle(source))
 
                 if case == "both":
                     udp.sendto(b"udp", ("127.0.0.1", int(udp_port)))

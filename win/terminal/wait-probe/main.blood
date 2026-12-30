@@ -64,7 +64,7 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
     } else { retry_deadline() }
     let received = std.bytes.Bytes.new()
     let key = std.bytes.Bytes.new()
-    for _ in 0..8 {
+    loop {
         let r = c.wait(interests, [cancel, extra], true, end)?
         if mode == "blocking" {
             if !r.network.timed_out || !detached(udp.borrow()) { return 12 }
@@ -76,14 +76,22 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
         if !detached(udp.borrow()) || !detached(tcp.borrow()) { return 14 }
         let d = r.network.sockets[0]
         let s = r.network.sockets[1]
-        if mode == "cancel" { return if r.network.handles == 3 && !d.read && !s.read { 0 } else { 15 } }
-        if mode == "cancel-live" { return if r.network.handles == 1 && !d.read && !s.read { 0 } else { 15 } }
+        if (mode == "cancel" || mode == "cancel-live") && r.network.handles != 0 {
+            let want: u64 = if mode == "cancel" { 3 } else { 1 }
+            return if r.network.handles == want && !d.read && !s.read { 0 } else { 15 }
+        }
         if mode == "timer" { return if r.network.timed_out && !d.read && !s.read { 0 } else { 16 } }
         if mode == "writable" { return if s.write && !d.write && s.write_error == 0 { 0 } else { 17 } }
-        if r.network.timed_out && !r.input && !r.resized && !d.read && !s.read && !s.closed { return 18 }
+        if end is .Some(limit) && std.perf.now_ns() >= limit
+            && !r.input && !r.resized && !d.read && !s.read && !s.closed { return 18 }
         if mode == "reset" {
             if s.close_error == 10054 || s.read_error == 10054 { return 0 }
             if s.closed { return 19 }
+            if r.input {
+                let n = c.read(mut key)
+                std.sys.Stdio.eprintln("unexpected key count during reset: $n")
+                return 34
+            }
             continue
         }
         if s.read_error != 0 || s.write_error != 0 || s.close_error != 0 || d.read_error != 0 { return 20 }
@@ -100,13 +108,23 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
             if c.read(mut key) <= 0 { return 23 }
             if mode == "typing" || mode == "ctrl-c" {
                 let expected = if mode == "ctrl-c" { key.view_of().eq(b"\x03") } else { key.view_of().eq(b"\xe2\x9c\x93") }
+                if !expected || d.read || s.read {
+                    let value = key.byte(0)
+                    let len = key.len()
+                    std.sys.Stdio.eprintln("unexpected input: $len bytes starting at $value")
+                }
                 return if expected && !d.read && !s.read { 0 } else { 24 }
             }
         }
         if mode == "resize" && c.size() != starting_size {
             return if c.size() == starting_size - (2u64 << 16) && !r.input && !d.read && !s.read { 0 } else { 25 }
         }
-        if mode == "both" && !(r.input && d.read) { return 26 }
+        if mode == "both" && (r.input || d.read) && !(r.input && d.read) {
+            let len = key.len()
+            let packet: u8 = if d.read { 1 } else { 0 }
+            std.sys.Stdio.eprintln("combined wait saw $len key bytes and datagram flag $packet")
+            return 26
+        }
         if d.read {
             let _ = std.sys.Net.recv_from(udp, mut received, 64)?
             if !received.view_of().eq(b"udp") || s.read { return 27 }
@@ -114,7 +132,6 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
             if mode == "udp" { return if !r.input { 0 } else { 29 } }
         }
     }
-    30
 }
 
 priv fn single_udp(mut c: winconsole.Console, expected: [u8]) -> bool
@@ -124,11 +141,17 @@ priv fn single_udp(mut c: winconsole.Console, expected: [u8]) -> bool
     defer std.sys.Net.close_quiet(move udp)
     let port = std.sys.Net.local_port(udp)?
     std.sys.Stdio.eprintln("udp $port")
-    let r = c.wait([winconsole.SocketInterest.Datagram { fd: udp.borrow() }], [], true, retry_deadline())?
-    if !r.network.sockets[0].read || !detached(udp.borrow()) { return false }
-    let got = std.bytes.Bytes.new()
-    let _ = std.sys.Net.recv_from(udp, mut got, 64)?
-    got.view_of().eq(expected)
+    let end = retry_deadline()
+    loop {
+        let r = c.wait([winconsole.SocketInterest.Datagram { fd: udp.borrow() }], [], false, end)?
+        if !detached(udp.borrow()) { return false }
+        if r.network.sockets[0].read {
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(udp, mut got, 64)?
+            return got.view_of().eq(expected)
+        }
+        if r.network.timed_out { return false }
+    }
 }
 
 priv fn ready_handle(arg: str) -> u64 { std.num.parse_u64(arg) ?? 0 }

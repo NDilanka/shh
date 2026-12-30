@@ -9,6 +9,13 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     let alternate = mode.starts_with("alt-")
     if mode == "idle" {
         defer b.close()
+        let discarded = std.bytes.Bytes.new()
+        let initial = c.poll(a.borrow(), 5, 0)
+        if initial < 0 || initial & 1 != 0 {
+            std.sys.Stdio.eprintln("unexpected initial idle readiness mask: $initial")
+            return 31
+        }
+        if initial & 4 != 0 { let _ = c.read(mut discarded) }
         let end = std.perf.now_ns() + 10000000000
         let returns = 0u64
         let early = 0u64
@@ -16,7 +23,11 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
             let now = std.perf.now_ns()
             if now >= end { break }
             let ms = ((end - now + 999999) / 1000000).to_i32()
-            if c.poll(a.borrow(), 5, ms) != 0 { return 31 }
+            let ready = c.poll(a.borrow(), 5, ms)
+            if ready != 0 {
+                std.sys.Stdio.eprintln("unexpected idle readiness mask: $ready")
+                return 31
+            }
             returns += 1
             if std.perf.now_ns() < end { early += 1 }
         }

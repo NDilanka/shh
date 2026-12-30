@@ -125,7 +125,9 @@ pub fn Console.wait(mut c: Console, sockets: [SocketInterest], handles: [u64], k
     let ready = wait_ready(sockets, locals.view_of(), end)?
     if keyboard {
         let bit = 1u64 << handles.len()
-        if ready.handles & bit != 0 && c.input.is_empty() && !resized { resized = sample(mut c)? }
+        if c.input.is_empty() && (ready.handles & bit != 0 || resized) {
+            resized = sample(mut c)? || resized
+        }
         ready.handles &= ~bit
     }
     ConsoleReady { network: move ready, input: keyboard && !c.input.is_empty(), resized }
