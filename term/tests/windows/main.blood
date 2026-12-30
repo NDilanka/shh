@@ -9,9 +9,19 @@ priv fn record(mut bytes: std.bytes.Bytes, kind: u8, number: u64, body: [u8]) {
     bytes.push_bytes(body)
 }
 
+priv fn note(mut trace: std.bytes.Bytes, text: str) {
+    if trace.len() < 32768 { trace.push_str("${std.perf.now_ns()} $text\n") }
+}
+
 priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
     needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     defer stream.close()
+    let trace = std.bytes.Bytes.new()
+    let completed = false
+    defer {
+        if !completed && !trace.is_empty() { std.sys.Stdio.eprintln(trace.to_str() ?? "") }
+    }
+    if mode == "normal" { note(mut trace, "opener rows=${size >> 16} cols=${size & 65535}") }
     let data = std.bytes.Bytes.new()
     if mode == "history" {
         record(mut data, 18, 5, b"a\x00b\r\n")
@@ -22,13 +32,17 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
         record(mut data, 16, 0, "0123456789abcdefjob")
         let screen = if alt { "\x1b[2J\x1b[H\x1b[31mR\x1b[0m" } else { "\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m" }
         record(mut data, 17, 0, screen)
+        if mode == "normal" { note(mut trace, "send READY, PICTURE bytes=${data.len()}") }
         stream.send(data.view_of())?
         data.clear()
         let painted = false
         let resized = mode == "cancel"
         let keys = std.bytes.Bytes.new()
         while !painted || !resized || keys.len() < expected.len() {
-            if stream.read(mut data, 4096)? == 0 {
+            let n = stream.read(mut data, 4096)?
+            if mode == "normal" { note(mut trace, "read bytes=$n buffered=${data.len()}") }
+            if n == 0 {
+                if mode == "normal" { note(mut trace, "FIN incomplete-frame=${std.enc.hex_str(data.view_of())}") }
                 std.sys.Stdio.eprintln("console peer received FIN before picture, resize and keys were confirmed")
                 return false
             }
@@ -37,6 +51,10 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
                 let number = std.bytes.load_u64_be(bytes, 1)
                 let length = std.bytes.load_u32_be(bytes, 9).to_u64()
                 if data.len() < 13 + length { break }
+                if mode == "normal" {
+                    if bytes[0] == 1 { note(mut trace, "SIZE rows=${number >> 16} cols=${number & 65535}") }
+                    note(mut trace, "frame kind=${bytes[0]} number=$number length=$length body=${std.enc.hex_str(bytes[13..13 + length])}")
+                }
                 match bytes[0] {
                     1 => {
                         if number + (2u64 << 16) != size {
@@ -75,10 +93,13 @@ priv fn peer(move stream: link.Stream, mode: str, size: u64) -> bool
         record(mut data, 19, keys.len(), [])
     }
     record(mut data, 20, if mode.ends_with("cancel") { 22 } else { 0 }, [])
+    if mode == "normal" { note(mut trace, "send APPLIED, FINISHED") }
     stream.send(data.view_of())?
     stream.finish()?
+    if mode == "normal" { note(mut trace, "outgoing FIN") }
     data.clear()
     while stream.read(mut data, 4096)? != 0 { data.clear() }
+    completed = true
     true
 }
 

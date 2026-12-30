@@ -1,11 +1,8 @@
-name: Windows terminal client
+name: Windows terminal native trace
 
 on:
   push:
-    branches: [terminal-windows, droid/windows-joint-wait]
-    paths: ['term/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
-  pull_request:
-    paths: ['term/**', 'win/stream/**', 'win/terminal/**', '.github/workflows/windows-term-client.yml']
+    branches: [droid/windows-term-native-trace]
 
 permissions:
   contents: read
@@ -13,7 +10,7 @@ permissions:
 jobs:
   console:
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -70,6 +67,19 @@ jobs:
             python "$env:GITHUB_WORKSPACE\win\terminal\wait-check.py" "$trial\waitprobe.exe" "$baseline\idle-before.exe" "$trial\idle-after.exe"
           } catch { $waitFailure = $_ }
           Set-Location $trial
-          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" "$trial\termprobe.exe"
+          python "$env:GITHUB_WORKSPACE\win\terminal\check.py" --repeat-normal "$trial\termprobe.exe" 300 "$env:RUNNER_TEMP\normal-trace.txt"
           python -c "import subprocess; assert subprocess.check_output(['termprobe.exe','history'],timeout=10) == b'a\x00b\r\n'; print('Binary history works without a console')"
           if ($waitFailure) { throw $waitFailure }
+      - name: Record the installed Windows SSH version without connecting
+        if: always()
+        shell: pwsh
+        run: |
+          if (Get-Command ssh.exe -ErrorAction SilentlyContinue) { ssh.exe -V }
+          else { Write-Output 'Windows OpenSSH is not installed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: normal-terminal-first-failure
+          path: ${{ runner.temp }}/normal-trace.txt
+          retention-days: 7
+          if-no-files-found: warn
