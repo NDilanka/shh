@@ -170,7 +170,9 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
         return error("$name is not paired or its record is unreadable. Nothing sent. Check the name or use shh pair $name.")
     }
     if !(std.os.target() is .Windows) {
-        if cmd.action is .CheckCopy(plan) {
+        if cmd.action is .CheckCopy(selected) {
+            let plan = selected.clone()
+            files.bind_download_host(mut plan, login.der) ?? return show_check(.Inconclusive)
             let connected: Option<quic.Client> = try { handshake.dial_until(login, local, .Some(deadline)) catch {
                 handshake.Error.Busy => return error("host identity store busy. Nothing started. Try again."),
                 handshake.Error.TimedOut | quic.Error.Timeout => return sign_in_expired(cmd, job),

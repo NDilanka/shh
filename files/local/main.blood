@@ -20,6 +20,7 @@ priv fn initiate(move client: link.Stream, mut p: files.Plan)
     fails { files.Error, std.os.Errno, std.sys.IoError }
 {
     defer client.close()
+    files.bind_download_host(mut p, b"shh-local-copy-fixture-v1")?
     client.open("file", files.params(p))?
     if !(client.reply()? is .Accept) { fail files.Error.Denied }
     if !(files.run(mut p, mut client)? is .Done { status: 0 }) { fail files.Error.Disconnected }

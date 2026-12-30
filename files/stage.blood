@@ -21,13 +21,39 @@ priv fn lock(fd: i32) needs { std.os.Libc } fails { Error } {
     }
 }
 
-priv fn stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8]) -> std.os.Fd
-    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
-{
-    open_stage(dir, name, part, version, b"", .None)?
+priv enum DownloadScope { Upload, CleanOnly, Paired(std.bytes.Bytes) }
+
+priv fn child_download(scope: DownloadScope, leaf_name: [u8]) -> DownloadScope needs { Native } fails { Error } {
+    match scope {
+        .Upload => .Upload,
+        .CleanOnly => .CleanOnly,
+        .Paired(parent) => {
+            let data = std.bytes.Bytes.new()
+            data.push_bytes(b"shh-linux-download-child-v1\x00")
+            data.push_bytes(parent)
+            data.push_bytes(leaf_name)
+            .Paired(digest(data)?)
+        },
+    }
 }
 
-priv fn open_stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8], scope: [u8], expected: Option<FileId>) -> std.os.Fd
+@derive(Copy)
+priv enum Reuse { Upload, BoundDownload, CleanDownload }
+
+priv fn stage(dir: std.os.DirFd, name: [u8], version: [u8], download: DownloadScope) -> StagedFile
+    needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    if private_stage_name(name) { fail .UnsafeAnchor }
+    let part = stage_name(name)?
+    if download is .Upload {
+        let file = open_stage(dir, name, part, version, b"", .None, .Upload)?
+        return StagedFile { file: move file, part: move part, anchor: .None, clean_hint: false }
+    }
+    open_download_stage(dir, name, part, version, download)?
+}
+
+priv fn open_stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8], scope: [u8],
+    expected: Option<FileId>, reuse: Reuse) -> std.os.Fd
     needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
 {
     Grant.check()?
@@ -51,14 +77,19 @@ priv fn open_stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8], sco
     let opened = file.fstat()?
     if found is .Some(st) {
         if !same(st, opened) { fail .Changed }
+        if reuse is .CleanDownload { fail .DifferentPartial }
         let marker = buffer(32)
         let count = Native.marker(fd, c"user.shh.upload", mut marker.slice_mut(0, 32)) catch {
             std.os.Errno { code } => {
+                if code == std.os.ERANGE && reuse is .BoundDownload { fail Error.DifferentPartial }
                 if code != 61 { fail std.os.Errno { code } } // Linux ENODATA
                 0
             }
         }
-        if count.to_u64() != scope.len() || !std.bytes.eq(marker.view_of()[0..scope.len()], scope) { fail .Busy }
+        if count.to_u64() != scope.len() || !std.bytes.eq(marker.view_of()[0..scope.len()], scope) {
+            if reuse is .BoundDownload { fail .DifferentPartial }
+            fail .Busy
+        }
         let n = Native.marker(fd, c"user.shh.partial", mut marker.slice_mut(0, 32))?
         if n != 32 || !std.bytes.eq(marker, version) { fail .Changed }
     } else {
@@ -69,7 +100,8 @@ priv fn open_stage(dir: std.os.DirFd, name: [u8], part: [u8], version: [u8], sco
     move file
 }
 
-priv fn finish(dir: std.os.DirFd, name: [u8], part: [u8], file: std.os.Fd, entry: Entry, old: Option<std.sys.CStat>)
+priv fn finish(dir: std.os.DirFd, name: [u8], part: [u8], file: std.os.Fd, entry: Entry,
+    old: Option<std.sys.CStat>, download: bool)
     needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
 {
     let fd = file.borrow().raw_fd()
@@ -81,6 +113,7 @@ priv fn finish(dir: std.os.DirFd, name: [u8], part: [u8], file: std.os.Fd, entry
     Grant.check()?
     // Never leave a published file eligible for reopening as a partial.
     let _ = Native.clear(fd, c"user.shh.partial")?
+    if download { let _ = Native.clear(fd, c"user.shh.upload")? }
     std.os.fchmod(fd, entry.mode)?
     std.os.futimens(fd, entry.times)?
     let _ = std.os.Libc.fsync(fd)?

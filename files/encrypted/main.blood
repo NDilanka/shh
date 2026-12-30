@@ -112,6 +112,7 @@ priv fn initiate(mut stream: link.Stream, args: Vec<str>, copy: bool, source: [u
     }
     let plan = files.parse(source, target)?
     if plan.alias != "box" { fail files.Error.Invalid }
+    files.bind_download_host(mut plan, b"shh-encrypted-copy-fixture-v1")?
     if args.len() == 1 && args[0] == "--check" {
         let result = files.check(plan, mut stream)
         std.os.print("${result.message()}\n")?

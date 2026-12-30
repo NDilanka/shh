@@ -110,7 +110,7 @@ def interrupted(up):
             p.kill()
             p.wait()
     assert right.read_bytes() == b"previous"
-    marker, = right.parent.glob(".shh-part-*")
+    marker, = [part for part in right.parent.glob(".shh-part-*") if part.stat().st_size > 0]
     before = snapshot(marker, left, right)
     probe(*args, differ)
     assert snapshot(marker, left, right) == before

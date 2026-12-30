@@ -68,6 +68,9 @@ priv fn Feature.run(mut f: Feature, mut stream: link.Stream, reply: std.sync.Ato
                 }
                 files.Error.InUse => .Done { status: error(files.message(.InUse)) },
                 files.Error.LocalInUse => .Done { status: error(files.message(.LocalInUse)) },
+                files.Error.DifferentPartial => .Done { status: error(files.message(.DifferentPartial)) },
+                files.Error.UnsafeAnchor => .Done { status: error(files.message(.UnsafeAnchor)) },
+                files.Error.NoSpace => .Done { status: error(files.message(.NoSpace)) },
                 files.Error.NotAdmitted => .Done { status: error(files.message(.NotAdmitted)) },
                 _ => ?,
             } }
@@ -223,6 +226,7 @@ priv fn feature(cmd: Command, login: handshake.Login, local: std.sys.SocketAddr,
         .Copy { source, destination } => {
             let plan = files.parse(source, destination) ?? return error("invalid copy paths. Use NAME:relative-path at one end.")
             if plan.alias != cmd.host { return error("ambiguous copy target. Nothing sent.") }
+            files.bind_download_host(mut plan, login.der) ?? return error("cannot bind the download to this pairing. Nothing sent.")
             .File(move plan)
         }
         .Forward(value) => {

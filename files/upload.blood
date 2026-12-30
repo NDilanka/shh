@@ -81,6 +81,7 @@ priv fn receive_upload(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Ent
     needs { std.sys.Net, std.os.Libc, Native, Grant, Handover } fails { Error, std.sys.IoError, std.os.Errno }
 {
     leaf(name)?
+    if private_stage_name(name) { fail .UnsafeAnchor }
     let token = take(mut s, 32)?
     let source = take(mut s, 32)?
     let old = existing(dir, name)?
@@ -106,7 +107,7 @@ priv fn receive_upload(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Ent
     }
     defer release(writers, a)
     check_target(u, parent, name, old)?
-    let file = open_stage(dir, name, part, token, owner, expected) catch {
+    let file = open_stage(dir, name, part, token, owner, expected, .Upload) catch {
         Error.Busy => { s.send([IN_USE])?; s.finish()?; fail Error.InUse },
         _ => ?
     }
@@ -118,6 +119,6 @@ priv fn receive_upload(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Ent
     check_target(u, parent, name, old)?
     std.os.ftruncate(mut file, e.size)?
     let _ = Native.clear(file.borrow().raw_fd(), c"user.shh.upload")?
-    finish(dir, name, part, file, e, old)?
+    finish(dir, name, part, file, e, old, false)?
     dir.sync()?
 }

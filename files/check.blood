@@ -81,14 +81,25 @@ priv fn read_only(dir: std.os.DirFd, name: [u8], st: std.sys.CStat) -> std.os.Fd
     move file
 }
 
-priv fn partial_token(dir: std.os.DirFd, name: [u8]) -> std.bytes.Bytes
+priv fn partial_token(dir: std.os.DirFd, name: [u8], download: DownloadScope) -> std.bytes.Bytes
     needs { Native, std.os.Libc } fails { Error, std.os.Errno }
 {
-    let part = stage_name(name)?
+    if download is .CleanOnly { return buffer(0) }
+    let legacy = stage_name(name)?
+    let part = if download is .Paired(binding) { scoped_part(legacy, binding) } else { move legacy }
     let .Some(st) = existing(dir, part)? else { return std.bytes.Bytes.new() }
     if std.sys.stat_uid(st) != Native.owner() || std.sys.stat_nlink(st) != 1 { fail .Unsafe }
     let file = read_only(dir, part, st)?
     defer std.os.close_quiet(move file)
+    if download is .Upload && anchor_value(file) >= 0 {
+        verify(dir, part, st)?
+        return buffer(0)
+    }
+    if download is .Paired(binding) {
+        let marker = buffer(32)
+        let n = Native.marker(file.borrow().raw_fd(), c"user.shh.upload", mut marker.slice_mut(0, 32))?
+        if n != 32 || !std.bytes.eq(binding, marker) { fail .DifferentPartial }
+    }
     let token = buffer(32)
     let size = Native.marker(file.borrow().raw_fd(), c"user.shh.partial", mut token.slice_mut(0, 32))?
     if size != 32 { fail .Invalid }
@@ -101,6 +112,7 @@ priv struct Selection {
     priv source_name: std.bytes.Bytes,
     priv source: bool,
     priv local: bool,
+    priv download: DownloadScope = .Upload,
 }
 
 priv fn selected(root: std.os.DirFd, item: Selection) -> (std.os.DirFd, std.bytes.Bytes)
@@ -126,7 +138,7 @@ priv fn scan(root: std.os.DirFd, item: Selection) -> Proof
     let st = info(dir, name)?
     let file = read_only(dir, name, st)?
     defer std.os.close_quiet(move file)
-    let token = if item.source { version(st)? } else { partial_token(dir, name)? }
+    let token = if item.source { version(st)? } else { partial_token(dir, name, item.download)? }
     let sum = file_hash(file, std.sys.stat_size(st).to_u64())?
     if !same(st, file.fstat()?) { fail .Changed }
     Proof { code: CHECK_OK, sum, token, before: .Some(st) }
@@ -144,7 +156,7 @@ priv fn recheck(root: std.os.DirFd, item: Selection, proof: Proof)
     if !same(before, current) { fail .Changed }
     let file = read_only(dir, name, current)?
     defer std.os.close_quiet(move file)
-    if !item.source && !std.bytes.eq(partial_token(dir, name)?, proof.token) { fail .Changed }
+    if !item.source && !std.bytes.eq(partial_token(dir, name, item.download)?, proof.token) { fail .Changed }
     Grant.check()?
 }
 
@@ -153,6 +165,7 @@ priv fn observed(root: std.os.DirFd, item: Selection) -> Proof needs { std.os.Li
         std.os.Errno { code } => Proof { code: if code == std.os.EPERM || code == std.os.EACCES { CHECK_DENIED } else { CHECK_UNKNOWN } },
         Error.Denied => Proof { code: CHECK_DENIED },
         Error.Changed => Proof { code: CHECK_CHANGED },
+        Error.DifferentPartial | Error.UnsafeAnchor | Error.NoSpace => Proof { code: CHECK_UNKNOWN },
         Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch | Error.Unsafe
         | Error.Busy | Error.InUse | Error.LocalInUse | Error.NotAdmitted | Error.Superseded
         | Error.Version | Error.Hash => Proof { code: CHECK_UNKNOWN },
@@ -170,6 +183,7 @@ priv fn final_code(root: std.os.DirFd, item: Selection, proof: Proof) -> u8 need
         },
         Error.Denied => return CHECK_DENIED,
         Error.Changed | Error.Unsafe => return CHECK_CHANGED,
+        Error.DifferentPartial | Error.UnsafeAnchor | Error.NoSpace => return CHECK_UNKNOWN,
         Error.Invalid | Error.Limit | Error.Disconnected | Error.Mismatch
         | Error.Busy | Error.InUse | Error.LocalInUse | Error.NotAdmitted | Error.Superseded
         | Error.Version | Error.Hash => return CHECK_UNKNOWN,
@@ -262,7 +276,12 @@ priv fn exchange_check(p: Plan, mut s: link.Stream) -> Verification
     s.send(first)?
     let cwd = std.os.DirFd.open_dir_nofollow(".")?
     defer cwd.close_quiet()
-    let item = Selection { path: p.local.clone(), source_name: name, source: upload, local: true }
+    let download: DownloadScope = match p.download {
+        .Upload => .Upload,
+        .CleanOnly => .CleanOnly,
+        .Paired(binding) => .Paired(binding.clone()),
+    }
+    let item = Selection { path: p.local.clone(), source_name: name, source: upload, local: true, download }
     let local = observed(cwd, item)
     s.finish()?
     let remote = read_proof(mut s, !upload)?

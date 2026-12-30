@@ -91,14 +91,13 @@ priv fn receive_windows(mut s: link.Stream, file: std.os.Fd, size: u64, partial:
     }
 }
 
-priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, single: bool)
+priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, single: bool, download: DownloadScope)
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let token = take(mut s, 32)?
     let old = existing(dir, name)?
     if old is .Some(st) && kind(st)? != REGULAR { fail .Unsafe }
-    let part = stage_name(name)?
-    let file = stage(dir, name, part, token) catch {
+    let staged = stage(dir, name, token, download) catch {
         Error.Busy => {
             // A directory transfer might already have published earlier entries.
             if single { fail Error.LocalInUse }
@@ -106,11 +105,13 @@ priv fn receive_file(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry
         },
         _ => ?
     }
-    defer std.os.close_quiet(move file)
-    receive_data(mut s, dir, name, e, file, old)?
-    std.os.ftruncate(mut file, e.size)?
-    finish(dir, name, part, file, e, old)?
+    let installed = false
+    defer { close_staged(move staged, installed) }
+    receive_data(mut s, dir, name, e, staged.file, old)?
+    std.os.ftruncate(mut staged.file, e.size)?
+    finish(dir, name, staged.part, staged.file, e, old, !(download is .Upload))?
     dir.sync()?
+    installed = true
 }
 
 priv fn receive_data(mut s: link.Stream, dir: std.os.DirFd, name: [u8], e: Entry, file: std.os.Fd, old: Option<std.sys.CStat>)

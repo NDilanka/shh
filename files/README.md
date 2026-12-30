@@ -53,8 +53,9 @@ copy, an existing destination directory selects the source basename. Trees,
 symlinks, special files, missing inputs and unsupported partials cannot
 produce a match. It does not compare permissions or timestamps between
 endpoints. A normal completed copy retains no version record. When a
-destination still has a marked partial, the verifier checks its recorded
-source version or batch digest too. That marker can rule out a match but
+destination still has a marked partial for the selected copy, the verifier
+checks its recorded source version or batch digest too. Download checks
+ignore unrelated partials and empty lock files. A matching marker can rule out a match but
 cannot identify a writer or certify completion.
 
 Both files must be readable. Linux `O_NOATIME` avoids changing access times,
@@ -89,7 +90,9 @@ its `cp --check` test dispatcher independently of the paired CLI build.
 
 - Parse the two raw operands with `files.parse`. Exactly one must start
   `alias:`; prefix a local name containing a colon with `./`. Resolve the
-  returned `alias` through the paired host store. Open kind `file` with
+  returned `alias` through the paired host store. Bind downloads with
+  `files.bind_download_host(mut plan, login.der)` using that same
+  authenticated login's saved certificate pin. Open kind `file` with
   `files.params(plan)`. Only after acceptance call `files.run(mut plan, mut
   stream)`. On loss the outcome may be unknown. Invoke the same copy again
   to resume, with fresh authorization; never assume a lost receipt means no
@@ -118,11 +121,22 @@ its `cp --check` test dispatcher independently of the paired CLI build.
   Paths stay bytes on Linux. Windows cannot represent invalid UTF-8, reserved
   device names, trailing dots/spaces or characters such as `\`, `:` or `*`;
   a Windows endpoint must refuse incompatible names, never substitute them.
-- Stage a regular file beside its destination as `.shh-part-` followed by the
-  SHA-256 of the leaf name. A marked partial is private to the receiving
-  account. A changed source version, an unmarked collision, a hard link or
-  an active writer stops the copy. Inspect and move aside stale partials
-  before deliberately starting over. Never remove an unknown collision.
+- Upload staging uses `.shh-part-` followed by the SHA-256 of the leaf name.
+  Downloads lock that same pathname and append a separate binding digest
+  to the name used for data. The digest covers the verified host pin, exact
+  requested remote path and each entry's path within a tree. The alias and
+  host address do not identify a source. The sender still authorizes each
+  new request, and the receiver checks the source version and every reused
+  block. Without a trusted pin, resume is disabled for that download.
+  Older unbound or differently bound partials are left where they are and
+  reported by name; the new copy starts fresh without cleanup. An unsafe
+  reserved lock or a changed source version in the matching stage still
+  stops the copy. Successful downloads can leave an empty lock file at the
+  original name. Keep that inode so an older reader cannot lock a detached
+  file while another downloader locks a replacement. No download data is
+  written to the empty lock file. An older client can refuse that destination
+  because it cannot use the lock file as a partial. The exact generated names
+  are reserved.
   A competing single-file download returns `files.Error.LocalInUse` before
   writing. Display `files.message` and exit 255, without an additional
   unknown-result warning. A running or stalled local writer keeps the lock.

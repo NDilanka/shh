@@ -1,0 +1,162 @@
+namespace files
+
+priv linear struct StagedFile {
+    priv file: std.os.Fd,
+    priv part: std.bytes.Bytes,
+    priv anchor: Option<std.os.Fd>,
+    priv clean_hint: bool,
+}
+
+priv fn scoped_part(legacy: [u8], binding: [u8]) -> std.bytes.Bytes {
+    let path = bytes(legacy)
+    path.push_byte('-')
+    path.push_str(std.enc.hex_str(binding))
+    path
+}
+
+priv fn stage_hash(name: [u8]) -> bool {
+    if name.len() != 64 { return false }
+    for b in name { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+priv fn private_stage_name(name: [u8]) -> bool {
+    if name.len() < 74 || !std.bytes.eq(name[0..10], b".shh-part-") || !stage_hash(name[10..74]) { return false }
+    name.len() == 74 || (name.len() == 139 && name[74] == '-' && stage_hash(name[75..139]))
+}
+
+priv fn anchor_value(file: std.os.Fd) -> i32 needs { std.os.Libc, Native } {
+    if std.sys.stat_size(file.fstat() ?? return -1) != 0 { return -1 }
+    let marker = buffer(1)
+    let n = Native.marker(file.borrow().raw_fd(), c"user.shh.anchor", mut marker.slice_mut(0, 1)) ?? return -1
+    if n != 1 || marker.byte(0) > 1 { return -1 }
+    marker.byte(0).to_i32()
+}
+
+priv fn private_anchor(st: std.sys.CStat) -> bool needs { Native } {
+    std.sys.stat_mode(st) & 0xf000 == 0x8000 && std.sys.stat_nlink(st) == 1
+        && std.sys.stat_uid(st) == Native.owner()
+}
+
+priv fn lock_download(dir: std.os.DirFd, legacy: [u8]) -> (std.os.Fd, bool)
+    needs { std.os.Libc, Native } fails { Error, std.os.Errno }
+{
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    for _ in 0..3 {
+        let before = existing(dir, legacy)?
+        if before is .Some(st) && !private_anchor(st) { fail .UnsafeAnchor }
+        let created = before.is_none()
+        let file = dir.open_at_bytes(legacy, if created { flags | std.os.O_CREAT | std.os.O_EXCL } else { flags },
+            if created { 0o600 } else { 0 }) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST || code == std.os.ENOENT { continue }
+                if code == std.os.ELOOP || code == std.os.EACCES { fail Error.UnsafeAnchor }
+                fail std.os.Errno { code }
+            },
+        }
+        errdefer std.os.close_quiet(move file)
+        lock(file.borrow().raw_fd())?
+        let opened = file.fstat()?
+        let named = existing(dir, legacy)?
+        if !(named is .Some(st) && matches_id(st, file_id(opened))) {
+            std.os.close_quiet(move file)
+            continue
+        }
+        if !private_anchor(opened) { fail .UnsafeAnchor }
+        return (move file, created)
+    }
+    fail .Busy
+}
+
+priv fn leftover_parent(dir: std.os.DirFd) -> str needs { std.os.Libc } {
+    let proc = std.os.DirFd.open_dir_nofollow("/proc/self/fd") ?? return "destination directory"
+    defer proc.close_quiet()
+    let name = "${dir.raw_fd()}"
+    let out = buffer(4096)
+    let n = std.os.readlinkat(proc, name, mut out.slice_mut(0, 4096)) ?? return "destination directory"
+    let raw = out.view_of()[0..n]
+    for b in raw { if b < 32 || b == 127 { return "destination directory" } }
+    std.text.from_utf8_slice(raw) catch { std.Malformed => "destination directory" }
+}
+
+priv fn announce_leftovers(dir: std.os.DirFd, legacy: [u8], current: [u8], older: bool) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let scan = dir.open_dir_at_nofollow_bytes(b".")?
+    defer scan.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let count: u64 = 0
+    loop {
+        let .Some(child) = cursor.next(scan, mut buf, 32768)? else { break }
+        let name = buf.view_of()[child.name_off..child.name_off + child.name_len]
+        if std.bytes.eq(name, current) { continue }
+        if name.len() == legacy.len() + 65 && name[legacy.len()] == '-' && std.bytes.eq(name[0..legacy.len()], legacy) {
+            if !stage_hash(name[legacy.len() + 1..]) { continue }
+        } else if !(older && std.bytes.eq(name, legacy)) { continue }
+        count += 1
+        if names.len() < 4 { names.push(std.text.from_utf8_slice(name) ?? "") }
+    }
+    if count == 0 { return false }
+    let parent = leftover_parent(dir)
+    let details = ""
+    for name in names {
+        if !details.is_empty() { details = "$details, " }
+        details = "$details'$parent/$name'"
+    }
+    if count > names.len() { details = "$details and ${count - names.len()} more in '$parent'" }
+    std.os.eprint("shh: unrelated partial copies left at $details.\n") ?? ()
+    true
+}
+
+priv fn open_download_stage(dir: std.os.DirFd, name: [u8], legacy: [u8], version: [u8], download: DownloadScope)
+    -> StagedFile needs { std.os.Libc, Native, Grant } fails { Error, std.os.Errno }
+{
+    let bound = buffer(32)
+    let reuse: Reuse = if download is .Paired(scope) {
+        bound.clear()
+        bound.push_bytes(scope)
+        .BoundDownload
+    } else {
+        if Native.challenge(mut bound.slice_mut(0, 32), 0)? != 32 { fail .Unsafe }
+        .CleanDownload
+    }
+    let part = scoped_part(legacy, bound)
+    let (anchor, created) = lock_download(dir, legacy) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOSPC {
+                let _ = announce_leftovers(dir, legacy, part, true) ?? false
+                fail Error.NoSpace
+            }
+            fail std.os.Errno { code }
+        },
+        _ => ?,
+    }
+    errdefer std.os.close_quiet(move anchor)
+    let value = anchor_value(anchor)
+    let known = created || value >= 0
+    let other = if !created && value != 0 { announce_leftovers(dir, legacy, part, !known) ?? true } else { false }
+    // Keep the legacy name even after success: older clients may already hold its inode.
+    if known { let _ = Native.mark(anchor.borrow().raw_fd(), c"user.shh.anchor", b"\x01", 0)? }
+    let file = open_stage(dir, name, part, version, bound, .None, reuse) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOSPC && !other { let _ = announce_leftovers(dir, legacy, part, !known) ?? false }
+            fail std.os.Errno { code }
+        },
+        _ => ?,
+    }
+    StagedFile { file: move file, part: move part, anchor: .Some(move anchor), clean_hint: known && !other }
+}
+
+priv fn close_staged(move staged: StagedFile, installed: bool) needs { std.os.Libc, Native } {
+    let StagedFile { file, anchor, clean_hint, .. } = move staged
+    std.os.close_quiet(move file)
+    match move anchor {
+        .Some(guard) => {
+            if installed && clean_hint { let _ = Native.mark(guard.borrow().raw_fd(), c"user.shh.anchor", b"\x00", 0) ?? 0 }
+            std.os.close_quiet(move guard)
+        },
+        .None => (),
+    }
+}
