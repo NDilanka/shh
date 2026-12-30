@@ -3,25 +3,29 @@ namespace winfiles
 @derive(Copy, Eq)
 pub enum Publication { Installed, Unknown }
 
+priv const FILETIME_UNIX_EPOCH: u64 = 116444736000000000
+
 priv fn valid_time(t: std.os.Timespec) -> bool {
     t.sec >= 0 && t.sec <= 253402300799 && t.nsec >= 0 && t.nsec < 1000000000
 }
 
 pub fn validate_metadata(metadata: LocalMetadata, size: u64) fails { Error } {
-    if metadata.mode != 0o600 || metadata.size != size || size > FILE_LIMIT
-        || !valid_time(metadata.times.access) || !valid_time(metadata.times.modified) { fail .Unsupported }
+    if metadata.size != size || size > FILE_LIMIT { fail .Unsupported }
+    if metadata.mode != 0o600 || !valid_time(metadata.times.access) || !valid_time(metadata.times.modified) {
+        fail .Metadata
+    }
 }
 
-priv fn file_time(t: std.os.Timespec) -> std.rt.WinFileTime {
-    let ticks = std.rt.WIN_FILETIME_UNIX_EPOCH_TICKS + t.sec.to_u64() * 10000000 + t.nsec.to_u64() / 100
-    std.rt.WinFileTime { lo: (ticks & 0xffffffff).to_u32(), hi: (ticks >> 32).to_u32() }
+priv fn file_time(t: std.os.Timespec) -> [u32; 2] {
+    let ticks = FILETIME_UNIX_EPOCH + t.sec.to_u64() * 10000000 + t.nsec.to_u64() / 100
+    [(ticks & 0xffffffff).to_u32(), (ticks >> 32).to_u32()]
 }
 
 priv fn set_times(file: std.os.Fd, times: std.os.FileTimes) needs { Native } fails { Error } {
     let ok = std.os.with_win32_handle(file.borrow()) { h =>
         let access = file_time(times.access)
         let modified = file_time(times.modified)
-        Native.set_time(h, .None, mut access, mut modified)
+        Native.set_time(h, 0, access, modified)
     } ?? 0
     if ok == 0 { fail .Denied }
 }

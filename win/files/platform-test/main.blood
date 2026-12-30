@@ -80,6 +80,7 @@ pub fn main() -> u8 {
             winfiles.Error.Changed => report(.Changed, 25),
             winfiles.Error.Denied => report(.Denied, 26),
             winfiles.Error.InUse => report(.InUse, 27),
+            winfiles.Error.Metadata => report(.Metadata, 28),
             winfiles.Error.Unknown => report(.Unknown, 29),
             std.os.Errno { code } => { std.sys.Stdio.eprintln("OS error $code"); 65 },
             std.sys.IoError { .. } => 66,

@@ -7,6 +7,7 @@ import msvcrt
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,9 @@ class TestCopyPlatform(unittest.TestCase):
     def test_preflight_names_and_scope(self):
         self.call("path", path=str(self.dest).replace("\\", "/"))
         self.call("path", path=r".\target.bin")
+        self.call("path", path=".")
         self.call("path", path=self.dest.drive.lower() + str(self.dest)[2:])
+        self.call("path", 22, path=str(self.dest) + "\\")
         for bad in [r"C:relative", "C:", r"\\?\C:\target", r"\\server\share",
                     r"\rooted", "bad:stream", "a. ", "dots.", "CON", "nul.tar.gz",
                     "Lpt².exe", "COM¹", "a<b", "a*b", "a|b", "a?b", "a\"b", ".shh-partials"]:
@@ -85,7 +88,7 @@ class TestCopyPlatform(unittest.TestCase):
         (directory / "Data").write_bytes(b"unrelated")
         self.call("publish", 21, path=directory, remote="data")
         self.assertFalse((directory / ".shh-partials").exists())
-        self.call("publish", path=directory, remote="new.bin")
+        self.call("publish", path=str(directory) + "\\", remote="new.bin")
         installed = (directory / "new.bin").stat()
         self.assertEqual(installed.st_mtime_ns, 1700000000123456700)
         self.assertEqual(installed.st_atime_ns, 1700000000123456700)
@@ -217,7 +220,19 @@ class TestCopyPlatform(unittest.TestCase):
         self.assertEqual(absent.read_bytes(), b"unexpected")
 
     def test_permission_mapping_refused_before_stage(self):
-        self.call("bad-mode", 22)
+        self.call("bad-mode", 28)
+        self.assertFalse(self.partial.parent.exists())
+        self.assertEqual(self.dest.read_bytes(), b"old")
+        self.dest.chmod(stat.S_IREAD)
+        try:
+            self.call("source", 28)
+        finally:
+            self.dest.chmod(stat.S_IWRITE)
+
+    def test_refuse_linked_source_or_existing_target(self):
+        os.link(self.dest, self.root / "other-name")
+        self.call("source", 23)
+        self.call("publish", 23)
         self.assertFalse(self.partial.parent.exists())
         self.assertEqual(self.dest.read_bytes(), b"old")
 

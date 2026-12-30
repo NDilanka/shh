@@ -1,13 +1,14 @@
 namespace winfiles
 
 @derive(Copy, Eq)
-pub enum Error { Name, CaseAlias, Unsupported, Unsafe, Busy, Changed, Denied, InUse, Unknown }
+pub enum Error { Name, CaseAlias, Unsupported, Metadata, Unsafe, Busy, Changed, Denied, InUse, Unknown }
 
 pub fn message(e: Error) -> str {
     match e {
         .Name => "Name cannot be stored on Windows.",
         .CaseAlias => "The path uses a different spelling or an alias of an existing Windows name.",
         .Unsupported => "Windows copy requires a regular file on a local, case-insensitive NTFS drive.",
+        .Metadata => "Windows copy cannot preserve these file permissions or timestamps.",
         .Unsafe => "Unsafe path, link, or partial-file permissions.",
         .Busy => "Another copy to this file is still running on this machine. This attempt changed nothing.",
         .Changed => "Source or destination changed. Check both files.",
@@ -57,6 +58,7 @@ priv fn absolute(local: str, cwd: str) -> str fails { Error } {
     let base = cwd.replace("/", "\\")
     if !drive(base) { fail .Unsupported }
     let root = normalize_drive(base)
+    if path == "." || path == ".\\" { return move root }
     let rel = if path.starts_with(".\\") { path[2..].clone() } else { move path }
     if root.ends_with("\\") { "$root$rel" } else { "$root\\$rel" }
 }
@@ -84,17 +86,24 @@ pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
     needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
     let text = std.text.from_utf8_slice(local) catch { _ => fail Error.Name }
     let full = absolute(text, cwd)?
-    if full.len() > 32760 || full.ends_with("\\") { fail .Name }
+    if full.len() > 32760 { fail .Name }
     let root = full[..3].clone()
-    let tail = full[3..].clone()
+    let directory_only = full.ends_with("\\")
+    let tail = if directory_only && full.len() > 3 { full[3..full.len() - 1].clone() } else { full[3..].clone() }
     let parts: Vec<str> = []
-    for part in tail.split("\\") { parts.push(validate_leaf(part)?) }
-    if parts.is_empty() { fail .Name }
+    if !tail.is_empty() {
+        for part in tail.split("\\") { parts.push(validate_leaf(part)?) }
+    } else if full.len() != 3 { fail .Name }
     if Native.drive_type(std.sys.to_win32_wide_path(root)) != 3 { fail .Unsupported }
     let base = pin_root(root)?
     let handles: Vec<u64> = [base]
     errdefer close_guards(handles)
     if Native.ntfs(base) == 0 { fail .Unsupported }
+    if parts.is_empty() {
+        if direction == .Send { fail .Unsupported }
+        let id = file_id(base)?
+        return LocalPath { guard: move handles, parent: move root, leaf: "", identity: id }
+    }
     let path = root
     for i in 0..parts.len() - 1 {
         if !path.ends_with("\\") { path.push("\\") }
@@ -112,6 +121,7 @@ pub fn resolve(local: [u8], direction: LocalDirection, cwd: str) -> LocalPath
         handles.push(pin_child(h, leaf, path)?)
         leaf = ""
     } else {
+        if directory_only { fail .Unsupported }
         let _ = snapshot(dir, path, leaf, current)?
         if direction == .Send && current.is_none() { fail .Denied }
     }

@@ -45,11 +45,12 @@ priv fn snapshot(dir: std.os.DirFd, parent: str, leaf: str, stat: Option<std.sys
     let kind = std.sys.stat_mode(st) & 0xf000
     if kind == 0xa000 { fail .Unsafe }
     if kind != 0x8000 { fail .Unsupported }
+    if std.sys.stat_nlink(st) != 1 { fail .Unsafe }
     let file = dir.open_at_bytes(leaf, READ | std.os.o_nofollow(), 0)?
     defer std.os.close_quiet(move file)
     inspect(file, child_path(parent, leaf), false)?
     let seen = stamp(file)?
-    if !same_stat(st, seen.info) { fail .Changed }
+    if !same_stat(st, seen.info) || std.sys.stat_nlink(seen.info) != 1 { fail .Changed }
     .Some(move seen)
 }
 
@@ -87,12 +88,14 @@ pub fn open_source(path: LocalPath) -> LocalSource needs { Native, std.os.Libc }
     let observed = stamp(file)?
     let st = observed.info
     if std.sys.stat_size(st) < 0 || std.sys.stat_size(st).to_u64() > FILE_LIMIT { fail .Unsupported }
+    if std.sys.stat_mode(st) & 0o200 == 0 { fail .Metadata }
     let .Some(named) = snapshot(dir, path.parent, path.leaf, stat_child(dir, path.leaf)?)? else { fail .Changed }
     if named.id != observed.id || !same_stat(named.info, observed.info) { fail .Changed }
     let data = std.bytes.Bytes.new()
     data.push_bytes(b"shh-windows-source-v1")
     encode_stamp(mut data, observed)
     let version = sha256(data)?
+    // Export the agreed private mode, not a translation of the source DACL.
     let metadata = LocalMetadata { size: std.sys.stat_size(st).to_u64(), mode: 0o600,
         times: std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) } }
     validate_metadata(metadata, metadata.size)?

@@ -40,8 +40,8 @@ pub extern service Native {
     @target(os: "windows")
     priv fn reopen(handle: u64, access: u32, sharing: u32, flags: u32) -> u64 = "ReOpenFile"
     @target(os: "windows")
-    priv fn set_time(handle: u64, creation: Option<std.rt.WinPtr>, mut access: std.rt.WinFileTime,
-        mut modified: std.rt.WinFileTime) -> i32 = "SetFileTime"
+    priv fn set_time(handle: u64, creation: u64, @ptr access: [u32],
+        @ptr modified: [u32]) -> i32 = "SetFileTime"
     @target(os: "windows")
     priv fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
     @target(os: "windows")
