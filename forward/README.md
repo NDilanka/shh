@@ -239,6 +239,15 @@ On the event loop call `h.step(mut stream, now_ns)` with monotonic nanoseconds:
   `h.disconnect(id)` track individual clients. Use `(registration, id)` as
   the handle, never the reusable wire slot. `Finished` retires the listener.
 
+`forward.ready_ports(interests, millis)` polls merged borrowed interests
+without taking ownership. It reports read, write, hangup and error separately,
+including invalid descriptors as errors. Use the nearest deadline for the
+timeout, zero if already due and `-1` if no deadline. Timeout and interruption
+both return no ready descriptors; check deadlines again after either.
+Drain readable bytes even if hangup is also reported. Retire registrations
+before closing or replacing a descriptor: its number alone cannot detect
+reuse. Step only a listener with a ready descriptor or due deadline.
+
 On a stream interruption call `h.detach()` and close the old stream.
 Reauthenticate before attaching another. Removal, expiry or permanent stop:
 close the stream and call `h.stop()` until cleanup is confirmed. `h.close()`
