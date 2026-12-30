@@ -52,7 +52,7 @@ priv fn unchanged(dir: std.os.DirFd, e: Entry, old: Option<std.sys.CStat>, hash:
     matches(file, 0, e.size, hash)?
 }
 
-priv fn receive_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64)
+priv fn receive_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits, depth: u64, download: DownloadScope)
     needs { std.sys.Net, std.os.Libc, Native, Grant } fails { Error, std.sys.IoError, std.os.Errno }
 {
     let count = std.bytes.load_u16_le(take(mut s, 2)?, 0).to_u64()
@@ -83,11 +83,12 @@ priv fn receive_batch(mut s: link.Stream, dir: std.os.DirFd, mut limits: Limits,
         if need.byte(i) == 0 {
             if item.old is .Some(before) { verify(dir, name, before)? }
         } else {
-            let part = stage_name(name)?
-            let file = stage(dir, name, part, item.sum)?
-            defer std.os.close_quiet(move file)
-            store(file, 0, item.data, item.sum)?
-            finish(dir, name, part, file, item.entry, item.old)?
+            let staged = stage(dir, name, item.sum, child_download(download, name)?)?
+            let installed = false
+            defer { close_staged(move staged, installed) }
+            store(staged.file, 0, item.data, item.sum)?
+            finish(dir, name, staged.part, staged.file, item.entry, item.old, !(download is .Upload))?
+            installed = true
         }
     }
     dir.sync()?

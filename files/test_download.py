@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
         for _ in range(128):
             stream.write(os.urandom(1 << 20))
     dst = root / "output"
-    stage = root / (".shh-part-" + hashlib.sha256(dst.name.encode()).hexdigest())
+    anchor = root / (".shh-part-" + hashlib.sha256(dst.name.encode()).hexdigest())
     cmd = [exe, "box:data", dst.name]
     for mode in ("running", "stalled", "killed"):
         dst.write_bytes(b"old")
@@ -29,9 +29,11 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
         first = sp.Popen(cmd, cwd=root, stdout=sp.DEVNULL, stderr=sp.PIPE, start_new_session=True)
         try:
             limit = time.monotonic() + 10
-            while not stage.exists() or stage.stat().st_size < 262144:
+            while not (stages := [p for p in root.glob(anchor.name + "-*") if p.stat().st_size >= 262144]):
                 assert first.poll() is None and time.monotonic() < limit
                 time.sleep(.001)
+            stage, = stages
+            lock_inode = anchor.stat().st_ino
             if mode == "killed":
                 first.kill()
                 assert first.wait(timeout=3) == -signal.SIGKILL
@@ -55,7 +57,7 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
                 assert first.wait(timeout=30) == 0
             else:
                 assert second.returncode == 0, second.stderr
-            assert not stage.exists() and dst.read_bytes() == source.read_bytes()
+            assert anchor.stat().st_ino == lock_inode and not stage.exists() and dst.read_bytes() == source.read_bytes()
             print(mode, "second exit", second.returncode, "exact bytes")
         finally:
             if first.poll() is None:

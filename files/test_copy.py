@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import stat
 import subprocess as sp
@@ -38,7 +39,13 @@ def compare(src, dst):
     if src.is_symlink():
         assert os.readlink(src) == os.readlink(dst)
     elif src.is_dir():
-        assert set(os.listdir(src)) == set(os.listdir(dst))
+        names = set(os.listdir(src))
+        extra = set(os.listdir(dst)) - names
+        assert names <= set(os.listdir(dst))
+        for name in extra:
+            path = dst / name
+            assert re.fullmatch(r"\.shh-part-[0-9a-f]{64}", name)
+            assert path.stat().st_size == 0 and os.getxattr(path, "user.shh.anchor") == b"\x00"
         for child in src.iterdir():
             compare(child, dst / child.name)
     else:
@@ -117,16 +124,21 @@ def safety():
     assert old.read_bytes() == b"old"
 
 
-def partial(dst):
-    return dst.with_name(".shh-part-" + hashlib.sha256(os.fsencode(dst.name)).hexdigest())
+def partial(dst, download=False):
+    legacy = dst.with_name(".shh-part-" + hashlib.sha256(os.fsencode(dst.name)).hexdigest())
+    if not download:
+        return legacy
+    files = list(dst.parent.glob(legacy.name + "-*"))
+    assert len(files) <= 1
+    return files[0] if files else None
 
 
 def pause(paths, dst, offset):
-    part = partial(dst)
     p = sp.Popen([binary, *paths], stderr=sp.PIPE, start_new_session=True)
     deadline = time.monotonic() + 15
     while p.poll() is None and time.monotonic() < deadline:
-        if part.exists() and part.stat().st_size >= offset:
+        part = partial(dst, download=os.fsdecode(paths[0]).startswith("box:"))
+        if part is not None and part.exists() and part.stat().st_size >= offset:
             os.killpg(p.pid, signal.SIGSTOP)
             return p
     if p.poll() is None:
@@ -152,7 +164,7 @@ def cuts():
             os.killpg(p.pid, signal.SIGKILL)
             p.communicate(timeout=5)
             assert dst.read_bytes() == b"old"
-            marker = partial(dst)
+            marker = partial(dst, download=not up)
             assert point <= marker.stat().st_size <= size
             with marker.open("r+b") as f:
                 f.write(b"wrong")
@@ -178,7 +190,7 @@ def cuts():
         assert p.returncode != 0 and dst.read_bytes() == b"old" and b"changed" in err, err
         copy(*paths, ok=False)
         assert dst.read_bytes() == b"old"
-        partial(dst).unlink()
+        partial(dst, download=not up).unlink()
         print("interruptions verified", "up" if up else "down", args.cuts, flush=True)
     directory = Path("host/moving")
     directory.mkdir()
