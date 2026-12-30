@@ -88,6 +88,7 @@ priv struct Saved {
 
 pub linear struct Console {
     priv saved: Saved
+    priv viewport: u64
     priv input: std.bytes.Bytes = std.bytes.Bytes.new()
     priv high: u16 = 0
 }
@@ -131,16 +132,18 @@ pub fn Console.open() -> Console needs { Native, std.os.Libc } fails { std.sys.I
     if !setup || !committed || std.os.term_win_exit_set_undo(RESET) != 0 || std.os.term_win_exit_end_op() != 0 {
         fail std.sys.io(.Invalid, "cannot enter raw console")
     }
-    Console { saved }
+    Console { saved, viewport: viewport_size() }
 }
 
-pub fn Console.size(_c: Console) -> u64 needs { std.os.Libc } {
+priv fn viewport_size() -> u64 needs { std.os.Libc } {
     let sz = std.os.term_winsize(1) ?? return (24u64 << 16) | 80u64
     (sz.rows.to_u64() << 16) | sz.cols.to_u64()
 }
 
+pub fn Console.size(_c: Console) -> u64 needs { std.os.Libc } { viewport_size() }
+
 pub fn Console.poll(mut c: Console, fd: std.os.BorrowedFd, events: u32, ms: i32) -> i32
-    needs { Native } {
+    needs { Native, std.os.Libc } {
     let read = events & 1 != 0
     let write = events & 2 != 0
     let display = events & 8 != 0
@@ -176,7 +179,7 @@ priv fn append_unit(mut c: Console, unit: u16) {
     else { let _ = c.input.push_scalar(if std.utf16.is_low_surrogate(unit) { 0xfffd } else { unit.to_u32() }) }
 }
 
-priv fn sample(mut c: Console) -> bool needs { Native } fails { WaitError } {
+priv fn sample(mut c: Console) -> bool needs { Native, std.os.Libc } fails { WaitError } {
     let queued = 0u32
     if Native.pending_input(c.saved.input, mut queued) == 0 { fail .Wait }
     if queued == 0 { return false }
@@ -200,14 +203,19 @@ priv fn sample(mut c: Console) -> bool needs { Native } fails { WaitError } {
             }
         }
     }
-    resized
+    if !resized { return false }
+    // A window-buffer event can repeat without changing the visible viewport.
+    let size = viewport_size()
+    let changed = size != c.viewport
+    c.viewport = size
+    changed
 }
 
 /// The console provider borrows the original standard console handles.
 /// Leave the standard handles installed until this console is closed.
 /// A pending decoded key or resize forces a zero-time network check, not a blocking wait.
 pub fn Console.wait(mut c: Console, sockets: [SocketInterest], handles: [u64], keyboard: bool,
-    deadline: Option<u64>) -> ConsoleReady needs { Native }
+    deadline: Option<u64>) -> ConsoleReady needs { Native, std.os.Libc }
     fails { WaitError } {
     let locals: Vec<u64> = []
     for h in handles { locals.push(h) }
@@ -218,22 +226,24 @@ pub fn Console.wait(mut c: Console, sockets: [SocketInterest], handles: [u64], k
         let resized = keyboard && c.input.is_empty() && sample(mut c)?
         let end: Option<u64> = if resized || (keyboard && !c.input.is_empty()) { .Some(0) } else { deadline }
         let ready = wait_ready(sockets, locals.view_of(), end)?
+        let woke = false
         if keyboard {
             let bit = 1u64 << handles.len()
-            let woke = ready.handles & bit != 0
+            woke = ready.handles & bit != 0
             ready.handles &= ~bit
             if woke && c.input.is_empty() { resized = sample(mut c)? || resized }
-            if woke && !resized && c.input.is_empty() && ready.handles == 0
-                && !(deadline is .Some(limit) && std.perf.now_ns() >= limit) {
-                let network = false
-                for event in ready.sockets {
-                    if event.read || event.write || event.closed || event.fault { network = true }
-                }
-                // A native focus/menu event can make the handle readable without yielding a VT key.
-                if !network { continue }
-            }
         }
-        return ConsoleReady { network: move ready, input: keyboard && !c.input.is_empty(), resized }
+        let input = keyboard && !c.input.is_empty()
+        if (woke || ready.timed_out) && !resized && !input && ready.handles == 0
+            && !(deadline is .Some(limit) && std.perf.now_ns() >= limit) {
+            let network = false
+            for event in ready.sockets {
+                if event.read || event.write || event.closed || event.fault { network = true }
+            }
+            // Neither an ignored input record nor an early timeout can satisfy the caller's wait.
+            if !network { continue }
+        }
+        return ConsoleReady { network: move ready, input, resized }
     }
 }
 
