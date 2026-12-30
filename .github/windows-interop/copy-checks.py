@@ -163,7 +163,7 @@ def run(guest, client, alias, directory, checked, require, line):
     bad_names = directory / "names"
     bad_names.mkdir()
     refused = copy(remote("AUX.txt"), bad_names, label="refuse a Linux name Windows cannot store", code=255)
-    require(b"name Windows cannot store" in refused.stderr and not list(bad_names.iterdir()),
+    require(b"invalid file data or an invalid local path" in refused.stderr and not list(bad_names.iterdir()),
             "reserved name did not get a refusal before staging")
     checked(guest("mkdir", "-m", "700", f"{ROOT}/folder"), "make private Linux folder")
     copy(remote("folder"), bad_names, label="refuse downloading a folder", code=255)
@@ -171,6 +171,26 @@ def run(guest, client, alias, directory, checked, require, line):
     require(not list(bad_names.iterdir()), "a refused folder copy wrote into the Windows target")
     checked(guest("test", "!", "-e", f"{ROOT}/should-not-exist"), "check refused upload left no Linux target")
     print("Windows refused the reserved incoming name and folders without creating targets", flush=True)
+
+    make("mode-0644.bin", 97, 39)
+    checked(guest("chmod", "644", f"{ROOT}/mode-0644.bin"), "set the disposable Linux source to 0644")
+    require(checked(guest("stat", "-c", "%a", f"{ROOT}/mode-0644.bin"), "verify refused source mode").stdout.strip()
+            == b"644", "Linux source did not have mode 0644")
+    metadata_dir = directory / "metadata-refusal"
+    metadata_dir.mkdir()
+    existing = metadata_dir / "existing.bin"
+    old_bytes = b"keep existing Windows file"
+    existing.write_bytes(old_bytes)
+    old_info = existing.stat()
+    rejected = copy(remote("mode-0644.bin"), existing, label="refuse mode 0644 without replacing output", code=255)
+    require(not rejected.stdout and b"Windows refused the file, folder or file metadata." in rejected.stderr,
+            "mode 0644 did not get a metadata refusal")
+    info = existing.stat()
+    require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) ==
+            (old_info.st_dev, old_info.st_ino, old_info.st_size, old_info.st_mtime_ns)
+            and existing.read_bytes() == old_bytes and list(metadata_dir.iterdir()) == [existing],
+            "mode 0644 refusal changed the Windows output or created a partial")
+    print("A Linux 0644 download was refused without changing the existing Windows file or creating a partial", flush=True)
 
     make("resume-download.bin", LARGE, 65)
     download = directory / "resume-download.bin"
