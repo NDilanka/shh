@@ -124,6 +124,14 @@ foreign.chmod(0o700)
 fingerprint = digest(foreign)
 assert b"not overwritten" in run("install", first, expected=255, shadow_first=True).stderr
 assert digest(foreign) == fingerprint and not install_root.exists() and not shim.exists()
+foreign_target = shadow / "foreign-program"
+foreign.rename(foreign_target)
+foreign.symlink_to(foreign_target)
+assert b"not overwritten" in run("install", first, expected=255, shadow_first=True).stderr
+assert foreign.readlink() == foreign_target and digest(foreign_target) == fingerprint
+assert not install_root.exists() and not shim.exists()
+foreign.unlink()
+foreign_target.rename(foreign)
 shim.symlink_to(foreign)
 assert b"not overwritten" in run("install", first, expected=255).stderr
 assert shim.is_symlink() and digest(foreign) == fingerprint
@@ -134,6 +142,8 @@ assert b"invalid local bundle" in run("install", root / "missing", expected=255)
 assert not install_root.exists()
 pause_at_checkpoint("before-init", "install", first)
 assert not install_root.exists() and not shim.exists()
+pause_at_checkpoint("after-init", "install", first)
+assert (install_root / "format").is_file() and not current.exists() and not shim.exists()
 assert b"hashes" in run("install", bad, expected=255).stderr
 assert not current.exists() and not shim.exists()
 assert not list(versions.iterdir())
@@ -152,12 +162,16 @@ unrecognized_program.unlink()
 
 assert b"hashes" in run("update", bad, expected=255).stderr
 assert exact_generation(first) == before
-pause_at_checkpoint("before", "update", second)
-assert exact_generation(first) == before
+for checkpoint in ("after-first-program", "after-generation", "before"):
+    pause_at_checkpoint(checkpoint, "update", second)
+    assert exact_generation(first) == before
+    assert b"match" in run("verify").stdout
+    assert b"Secure Human Handshake" in run("--help", program=shim).stdout
 pause_at_checkpoint("after", "update", second)
 assert exact_generation(second) != before and before.exists()
 assert b"match" in run("verify").stdout
-run("update", second)
+assert b"Secure Human Handshake" in run("--help", program=shim).stdout
+assert b"cannot rule out commands still running after a host crash" in run("update", second).stderr
 exact_generation(second)
 
 with (home / "daemon.log").open("w+b") as output:
@@ -203,7 +217,10 @@ previous_program.write_bytes(b"damaged retained program")
 previous_program.chmod(0o500)
 pause_at_checkpoint("after-remove-file", "remove")
 assert not shim.is_symlink() and not current.is_symlink()
-assert b"Pairings and SSH did not change" in run("remove").stdout
+removed = run("remove")
+assert b"Pairings and SSH did not change" in removed.stdout
+assert b"cannot rule out commands still running after a host crash" in removed.stderr
+assert b"Uninstalling does not stop those commands" in removed.stderr
 assert not shim.is_symlink() and not current.is_symlink() and not list(versions.iterdir())
 assert not list(install_root.glob(".current-*"))
 assert directory_hashes(home / ".shh") == client_pairings
@@ -231,6 +248,7 @@ def confirm_forget():
                 transcript.extend(os.read(master, 8192))
         assert b"Type forget to continue: " in transcript
         assert b"does not revoke devices on another machine" in transcript and b"erase backups" in transcript
+        assert b"Uninstalling does not stop those commands" in transcript
         os.write(master, b"forget\n")
         status = proc.wait(timeout=5)
         while select.select([master], [], [], 0)[0]:
@@ -264,5 +282,6 @@ assert not (state / "host.json").exists() and (state / "shhd.lock").is_file()
 assert not list((home / ".shh").glob("alias-*.cbor"))
 assert directory_hashes(ssh) == ssh_before and digest(foreign) == fingerprint
 print("PATH and target collisions, checksum failure, and interrupted install, update and removal passed.")
+print("Offline update and removal warned about work left after a host crash; removal said it does not stop that work.")
 print("The running host and unknown worker blocked removal; real pairing and marker worked from the installed programs.")
 print(f"Default removal kept pairings, unknown records blocked forgetting, and confirmed forgetting removed supported records. All {len(ssh_before)} SSH files stayed unchanged.")

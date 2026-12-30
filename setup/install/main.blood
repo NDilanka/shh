@@ -66,6 +66,10 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
     if uid == 0 { return fail_install("do not run this as root. Nothing changed.") }
     let home = std.sys.Env.var("HOME") ?? return fail_install("set HOME to your private home directory. Nothing changed.")
     std.sys.Stdio.eprintln("Test machines only. SHH has not been reviewed for security.")
+    if args[0] is "update" | "remove" {
+        std.sys.Stdio.eprintln("shh-install: this offline check cannot rule out commands still running after a host crash. This includes ordinary commands and one-shot terminal commands.")
+        if args[0] == "remove" { std.sys.Stdio.eprintln("shh-install: Uninstalling does not stop those commands.") }
+    }
     if forget {
         if !std.sys.Stdio.is_tty(0) { return fail_install("confirm removing pairings in a terminal. Nothing changed.") }
         std.sys.Stdio.eprintln("Remove local pairing keys and host enrollments too? This does not revoke devices on another machine or erase backups.")
