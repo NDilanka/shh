@@ -1,0 +1,109 @@
+namespace term
+
+priv struct LocalConsole {
+    priv tty: i32 = -1
+    priv track_resize: bool = false
+    // Zero or one linear console. Indexed access borrows it mutably without
+    // moving the host out of the client between input and output calls.
+    priv windows: Vec<winconsole.Console> = std.Vec.new_linear<winconsole.Console>()
+}
+
+priv fn console_open(mode: Mode) -> LocalConsole
+    needs { Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        if mode == .History { return LocalConsole {} }
+        let host = winconsole.Console.open()?
+        let c = LocalConsole {}
+        c.windows.push(move host)
+        return move c
+    }
+    let tty = if mode == .History { 1 } else { Tty.raw(RESET) }
+    if tty < 0 { fail std.sys.io(.Invalid, "a local terminal is required") }
+    LocalConsole { tty, track_resize: mode == .Create || mode == .Attach }
+}
+
+priv fn console_close(move c: LocalConsole) -> bool needs { Sys, Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let LocalConsole { tty, windows, .. } = move c
+    let ok = true
+    for host in move windows {
+        // Host.close owns alternate-screen exit. Reset the remote modes
+        // individually: DECSTR also discards conhost's saved main cursor.
+        let reset = "\x18\x1b[?2026l\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[0m\x1b[?25h\x1b[0 q"
+        if !winconsole.Console.close(move host, reset) { ok = false }
+    }
+    if !(std.os.target() is .Windows) && tty != 1 {
+        let restored = Tty.restore()
+        let closed = Sys.close(tty)
+        ok = restored == 0 && closed == 0
+    }
+    ok
+}
+
+priv fn console_size(c: LocalConsole) -> u64 needs { Sys, terminal.HostSys, std.os.Libc } {
+    if std.os.target() is .Windows {
+        if c.windows.is_empty() { return 0 }
+        return c.windows[0].size()
+    }
+    Sys.size(c.tty)
+}
+
+priv fn socket_poll(fd: std.os.BorrowedFd, events: u32, ms: i32) -> i32 needs { Sys, winconsole.Native } {
+    if std.os.target() is .Windows {
+        return winconsole.socket_poll(fd, events, ms)
+    }
+    Sys.poll([fd.raw_fd()], events, ms)
+}
+
+priv fn finish_poll(fd: std.os.BorrowedFd, events: u32, output: i32) -> i32 needs { Sys, winconsole.Native } {
+    if std.os.target() is .Windows { return socket_poll(fd, events, 10000) }
+    let gone = POLL_HANGUP << 1
+    let ready = Sys.poll([fd.raw_fd(), output], events | gone, 10000)
+    if ready < 0 || ready & gone.to_i32() != 0 { return -1 }
+    ready & 3
+}
+
+priv fn console_poll(mut c: LocalConsole, fd: std.os.BorrowedFd, events: u32) -> i32
+    needs { Sys, winconsole.Native, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if std.os.target() is .Windows {
+        if c.windows.is_empty() {
+            if events & 8 != 0 { return 8 }
+            return socket_poll(fd, events, 80)
+        }
+        return c.windows[0].poll(fd, events, 80)
+    }
+    let resize = if c.track_resize { Sys.resize_fd() } else { -1 }
+    let gone = POLL_HANGUP << 1
+    let ready = Sys.poll([fd.raw_fd(), c.tty, resize], events | gone | (if resize >= 0 { 16u32 } else { 0u32 }),
+        if c.track_resize && resize < 0 { 80 } else { -1 })
+    if ready < 0 || ready & gone.to_i32() != 0 { return -1 }
+    if ready & 16 != 0 { drain_wake(resize) }
+    ready & 15
+}
+
+priv fn console_read(mut c: LocalConsole, mut data: std.bytes.Bytes) -> i32 needs { Sys } {
+    if std.os.target() is .Windows {
+        if c.windows.is_empty() { return -1 }
+        return c.windows[0].read(mut data)
+    }
+    receive(c.tty, mut data)
+}
+
+priv fn stdout_output(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let n = std.num.min(out.len(), 4096)
+    if (try std.sys.Stdio.write_out_no_sigpipe(out.view_of()[0..n])).is_err() { return false }
+    out.consume(n)
+    true
+}
+
+priv fn console_write(mut c: LocalConsole, mut data: std.bytes.Bytes) -> bool
+    needs { Sys, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if std.os.target() is .Windows {
+        if c.windows.is_empty() {
+            if (try std.sys.Stdio.write_out(data.view_of())).is_err() { return false }
+        } else if !c.windows[0].write(data.view_of()) { return false }
+        data.clear()
+        return true
+    }
+    if c.tty == 1 { return stdout_output(mut data) }
+    flush(c.tty, mut data)
+}

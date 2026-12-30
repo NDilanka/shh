@@ -10,7 +10,7 @@ priv fn local_host(move stream: link.Stream, a: link.Access) needs { term.Sys, s
     term.serve(mut stream, r, .Some(a.clone()))?
 }
 
-priv fn local_client(folder: str, mode: term.Mode, guest: bool) -> u8 needs { term.Sys, term.Tty, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn local_client(folder: str, mode: term.Mode, guest: bool) -> u8 needs { term.Sys, term.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let worker = link.Worker { socket: "$folder/socket", id: "default", kind: "terminal", owner: "fixture", generation: 1 }
     let share: link.Share = if mode == .View { .Read } else if guest { .Write } else { .None }
     let access = link.Access { worker, share, grantee: if guest { "writer" } else { "viewer" }, generation: 1 }
@@ -33,7 +33,7 @@ priv fn local_client(folder: str, mode: term.Mode, guest: bool) -> u8 needs { te
 }
 
 priv fn local_attempt(mut c: term.Client, access: link.Access, kind: str, body: Vec<u8>) -> link.Continuation
-    needs { term.Sys, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { term.Sys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let (client, host) = link.pair()?
     let queue = std.sync.Channel.new<link.Stream>(1)
     defer queue.close_drain({ move left => left.close() })
@@ -84,10 +84,13 @@ priv fn overlap(folder: str) -> u32 needs { std.sys.Unix, std.sys.Net, std.sys.F
     pid
 }
 
-priv fn run_fixture() -> u8 needs { term.Sys, term.Tty, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+priv fn run_fixture() -> u8 needs { term.Sys, term.Tty, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.tasks.Tasks, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native } {
     let args = std.os.args()
     if args.len() < 2 { return 255 }
     let folder = args[1]
+    if args[0] == "command-host" || args[0] == "command-client" {
+        return command_probe(args) ?? 255
+    }
     if args[0] == "overlap" {
         let pid = overlap(folder) ?? return 255
         return if (try std.sys.Stdio.write_out("$pid\n")).is_ok() { 0 } else { 255 }
@@ -130,7 +133,7 @@ priv fn run_fixture() -> u8 needs { term.Sys, term.Tty, std.sys.Fs, std.sys.Stdi
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, term.Sys, term.Tty, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, term.Sys, term.Tty, std.tasks.PoolTasks, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, winconsole.Native } {
         run_fixture()
     }
 }
