@@ -148,7 +148,7 @@ def cleanup(name):
         print("Disposable guest cleanup timed out; the runner will be discarded", flush=True)
 
 
-def probe(archive, directory):
+def probe(archive, directory, exercise=None):
     if registered():
         raise RuntimeError("refusing to alter a runner that already has any registered distro")
     run = int(os.environ["GITHUB_RUN_ID"])
@@ -170,10 +170,13 @@ def probe(archive, directory):
             datagram(name, guest, client)
             kernel = "Linux kernel" if mode == 2 else "Windows syscall translation, not a Linux kernel"
             print(f"WSL {mode}: boot and exact private Windows-to-guest UDP round trip passed ({kernel})", flush=True)
-            return
         except (RuntimeError, ValueError, OSError, sp.TimeoutExpired) as err:
             why = str(err) if isinstance(err, RuntimeError) else type(err).__name__
             print(f"WSL {mode}: {why}", flush=True)
+        else:
+            if exercise is not None:
+                exercise(name, guest, client, mode)
+            return
         finally:
             cleanup(name)
     raise SystemExit("neither WSL version passed the private UDP pilot")

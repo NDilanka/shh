@@ -2,31 +2,65 @@ name: Windows to Linux private interop
 
 on:
   workflow_dispatch:
+    inputs:
+      session:
+        description: Build both products and test a paired session
+        type: boolean
+        default: false
   push:
-    # Explicit manual pilot ref until workflow_dispatch is available on main.
-    branches: [droid/windows-interop-pilot]
+    # Explicit launch refs until workflow_dispatch is available on main.
+    branches: [droid/windows-interop-pilot, droid/windows-interop-session]
 
 permissions:
   contents: read
 
+env:
+  PRODUCT_REF: 613df6c64dca403933f9fe0acd2d92098f1c0551
+
 jobs:
   guest:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check out the pinned product revision
+        if: inputs.session || github.ref_name == 'droid/windows-interop-session'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ env.PRODUCT_REF }}
+          path: product
       - name: Export a clean Linux guest and hash the artifact
+        env:
+          FULL_SESSION: ${{ inputs.session || github.ref_name == 'droid/windows-interop-session' }}
         run: |
           set -euo pipefail
-          docker build --target guest --tag shh-interop-guest .github/windows-interop
+          context="$RUNNER_TEMP/guest-context"
+          mkdir "$context"
+          cp .github/windows-interop/{Dockerfile,wsl.conf,udp-probe.py} "$context/"
+          target=guest
+          if [ "$FULL_SESSION" = true ]; then
+            test "$(git -C product rev-parse HEAD)" = "$PRODUCT_REF"
+            mkdir "$context/product"
+            git -C product archive HEAD | tar -xf - -C "$context/product"
+            target=session
+          fi
+          docker build --target "$target" --tag shh-interop-guest "$context"
           guest=$(docker create --network none shh-interop-guest)
           trap 'docker rm "$guest" >/dev/null' EXIT
           out="$RUNNER_TEMP/linux-guest"
           mkdir "$out"
           docker export "$guest" -o "$out/guest.tar"
           (cd "$out" && sha256sum guest.tar > SHA256SUMS)
+          if [ "$FULL_SESSION" = true ]; then
+            scratch=$(mktemp -d)
+            docker cp "$guest":/opt/shh/shhd "$scratch/shhd"
+            docker cp "$guest":/opt/shh/shh-term-worker "$scratch/shh-term-worker"
+            (cd "$scratch" && sha256sum shhd shh-term-worker > "$out/PRODUCT-SHA256SUMS")
+            printf '%s\n' "$PRODUCT_REF" > "$out/PRODUCT-REVISION"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clean-linux-guest
@@ -37,7 +71,7 @@ jobs:
   windows:
     needs: guest
     runs-on: windows-2025
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -47,7 +81,52 @@ jobs:
           name: clean-linux-guest
           path: ${{ runner.temp }}/linux-guest
       - name: Boot the disposable guest and check private UDP only
+        if: '!inputs.session && github.ref_name != ''droid/windows-interop-session'''
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python .github/windows-interop/wsl-pilot.py "$env:RUNNER_TEMP\linux-guest" "$env:RUNNER_TEMP"
+      - name: Check out the same pinned product revision
+        if: inputs.session || github.ref_name == 'droid/windows-interop-session'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ env.PRODUCT_REF }}
+          path: product
+      - name: Build the native Windows client and test the paired session
+        if: inputs.session || github.ref_name == 'droid/windows-interop-session'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location "$env:GITHUB_WORKSPACE\product"
+          if ((git rev-parse HEAD).Trim() -ne $env:PRODUCT_REF) { throw 'Unexpected product revision' }
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Unexpected Blood archive'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+          $env:BLOOD_DB = "$env:RUNNER_TEMP\client-db"
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\client-cache"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          & .\win\native.ps1
+          $native = "$PWD\build\win64\pin"
+          $env:INCLUDE = "$native\include;$env:INCLUDE"
+          $env:LIB = "$native\lib;$env:LIB"
+          $out = [System.IO.Directory]::CreateTempSubdirectory().FullName
+          blood pkg fetch
+          blood build remote.windows.main -o "$out\shh.exe"
+          python "$env:GITHUB_WORKSPACE\.github\windows-interop\session.py" `
+            "$env:RUNNER_TEMP\linux-guest" "$env:RUNNER_TEMP" "$out\shh.exe" "$env:GITHUB_WORKSPACE\product\win" "$env:PRODUCT_REF"
+          & "$env:GITHUB_WORKSPACE\.github\windows-interop\render-console.ps1" `
+            "$env:RUNNER_TEMP\paired-screen.json" "$env:RUNNER_TEMP\windows-linux-console.png"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.session || github.ref_name == 'droid/windows-interop-session'
+        with:
+          name: windows-linux-console
+          path: ${{ runner.temp }}/windows-linux-console.png
+          retention-days: 7
+          if-no-files-found: error
