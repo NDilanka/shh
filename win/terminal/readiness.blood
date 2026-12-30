@@ -21,6 +21,7 @@ pub struct SocketReady {
     pub read: bool = false
     pub write: bool = false
     pub closed: bool = false
+    pub fault: bool = false
     pub read_error: i32 = 0
     pub write_error: i32 = 0
     pub close_error: i32 = 0
@@ -53,13 +54,20 @@ priv fn mask(interest: SocketInterest) -> i32 {
     }
 }
 
-priv fn write_level(socket: u64, interest: SocketInterest) -> bool needs { Native } fails { WaitError } {
-    if !(interest is .Stream { write: true, .. }) { return false }
-    // FD_WRITE is reissued after a blocked send, not after every successful send.
-    // A one-shot registration on an already-connected bridge needs its current level.
-    let e = Event { socket, requested: std.sys.WSA_POLLWRNORM }
+priv fn stream_level(socket: u64, interest: SocketInterest) -> SocketReady needs { Native } fails { WaitError } {
+    let .Stream { read, write, .. } = interest else { return SocketReady {} }
+    if !read && !write { return SocketReady {} }
+    // Re-arming a Winsock event does not reliably repeat an already-collected
+    // close or a writable edge. Sample the level without consuming socket I/O.
+    let e = Event { socket,
+        requested: (if read { std.sys.WSA_POLLRDNORM } else { 0 }) | (if write { std.sys.WSA_POLLWRNORM } else { 0 }) }
     if Native.wait(mut e, 1, 0) < 0 || e.ready & std.sys.WSA_POLLNVAL != 0 { fail .Collect }
-    e.ready & std.sys.WSA_POLLWRNORM != 0
+    SocketReady {
+        read: e.ready & std.sys.WSA_POLLRDNORM != 0,
+        write: e.ready & std.sys.WSA_POLLWRNORM != 0,
+        closed: e.ready & std.sys.WSA_POLLHUP != 0,
+        fault: e.ready & std.sys.WSA_POLLERR != 0,
+    }
 }
 
 priv fn timeout_ms(deadline: Option<u64>) -> u32 {
@@ -95,9 +103,10 @@ priv fn arm(interests: [SocketInterest], at: u64, mut waiters: Vec<u64>, extras:
             fail WaitError.Arm
         }
         waiters.push(event)
-        let writable = try write_level(socket, interest)
+        let level = try stream_level(socket, interest)
         let waited = try {
-            let end: Option<u64> = if writable? { .Some(0) } else { deadline }
+            let hint = level?
+            let end: Option<u64> = if hint.read || hint.write || hint.closed || hint.fault { .Some(0) } else { deadline }
             arm(interests, at + 1, mut waiters, extras, end, mut ready)?
         }
         let native = NetworkEvents {}
@@ -114,10 +123,12 @@ priv fn arm(interests: [SocketInterest], at: u64, mut waiters: Vec<u64>, extras:
         let read = native.events & FD_READ != 0
         let write = native.events & FD_WRITE != 0
         let closed = native.events & FD_CLOSE != 0
+        let hint = level?
         ready.sockets[at] = SocketReady {
-            read,
-            write: write || writable?,
-            closed,
+            read: read || hint.read,
+            write: write || hint.write,
+            closed: closed || hint.closed,
+            fault: hint.fault,
             read_error: if read { native.errors[0] } else { 0 },
             write_error: if write { native.errors[1] } else { 0 },
             close_error: if closed { native.errors[5] } else { 0 },
@@ -128,6 +139,7 @@ priv fn arm(interests: [SocketInterest], at: u64, mut waiters: Vec<u64>, extras:
 /// One wait using the live system monotonic clock. Owners must not already have a
 /// Winsock event association on these sockets. Extra handles are borrowed events
 /// (or console input) and must remain live throughout this call.
+/// A stream hangup is a hint to drain or check the owner, not a clean EOF.
 pub fn wait_ready(interests: [SocketInterest], handles: [u64], deadline: Option<u64>)
     -> Ready needs { Native } fails { WaitError } {
     let count = interests.len() + handles.len()

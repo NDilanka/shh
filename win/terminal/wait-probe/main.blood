@@ -87,7 +87,7 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
         let typed = !key.is_empty()
         if mode == "blocking" {
             if typed || !detached(udp.borrow()) { return 12 }
-            if !r.network.timed_out { continue }
+            if !r.network.timed_out || (end is .Some(limit) && std.perf.now_ns() < limit) { continue }
             std.sys.Stdio.eprintln("restored")
             let byte = [0u8; 1]
             let n = std.os.with_win32_socket(tcp.borrow()) { sock => Probe.recv(sock, mut byte, 1, 0) } ?? -1
@@ -102,15 +102,22 @@ priv fn drive(mut c: winconsole.Console, mode: str, go: u64, cancel: u64, extra:
         }
         if mode == "timer" {
             if typed || d.read || s.read { return 16 }
-            if r.network.timed_out { return 0 }
+            if r.network.timed_out && (end is .Some(limit) && std.perf.now_ns() >= limit) { return 0 }
             continue
         }
         if mode == "writable" { return if s.write && !d.write && s.write_error == 0 { 0 } else { 17 } }
         if end is .Some(limit) && std.perf.now_ns() >= limit
-            && !r.input && !r.resized && !d.read && !s.read && !s.closed { return 18 }
+            && !r.input && !r.resized && !d.read && !s.read && !s.closed && !s.fault { return 18 }
         if mode == "reset" {
             if s.close_error == 10054 || s.read_error == 10054 { return 0 }
-            if s.closed { return 19 }
+            if s.closed || s.read || s.fault {
+                let result = try std.sys.Net.recv_upto(tcp, mut received, 64)
+                match result {
+                    .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.ECONNRESET => return 0,
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+                    _ => return 19,
+                }
+            }
             if typed {
                 let n = key.len()
                 std.sys.Stdio.eprintln("unexpected key count during reset: $n")

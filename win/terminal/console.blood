@@ -84,7 +84,7 @@ pub fn Console.poll(mut c: Console, fd: std.os.BorrowedFd, events: u32, ms: i32)
     let bridge = SocketInterest.Stream { fd, read, write, restore_blocking: false }
     let ready = c.wait([bridge], [], events & 4 != 0, end) ?? return -1
     let net = ready.network.sockets[0]
-    let broken = net.read_error != 0 || net.write_error != 0 || net.close_error != 0
+    let broken = net.fault || net.read_error != 0 || net.write_error != 0 || net.close_error != 0
     if broken && !read { return -1 }
     (if read && (net.read || net.closed || broken) { 1 } else { 0 })
         | (if write && net.write && net.write_error == 0 { 2 } else { 0 })
