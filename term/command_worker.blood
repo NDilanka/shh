@@ -135,27 +135,51 @@ priv fn command_worker_pump(mut child: pty.Pty, wake: i32) -> bool needs { Sys, 
 /// Losing the supervisor closes the socket even on SIGKILL.
 pub fn command_worker_main(args: Vec<str>) -> u8
     needs { Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 3 || Sys.adopt() != 0 || Sys.hungup(0) != 0 { return 255 }
-    let size = std.num.parse_u64(args[1]) ?? 0
-    if !valid_size(size) || args[2].is_empty() { return 255 }
-    let options = account_options(account(2), command_size(size)) ?? return 255
+    let start = 1u64
+    let reservation: Option<CommandReservation> = if args[0] == "recorded-pty" {
+        if args.len() < 5 { return 255 }
+        let run = command_at(args[1]) ?? return 255
+        let .Some(saved) = run else { return 255 }
+        if saved.nonce != args[2] { return 255 }
+        start = 3
+        .Some(move saved)
+    } else { .None }
+    if args.len() < start + 2 { return command_stopped(reservation) }
+    let size = std.num.parse_u64(args[start]) ?? 0
+    if !valid_size(size) || args[start + 1].is_empty() || Sys.adopt() != 0 || Sys.hungup(0) != 0 {
+        return command_stopped(reservation)
+    }
+    let options = account_options(account(2), command_size(size)) ?? return command_stopped(reservation)
     let wake = Sys.watch_children()
-    if wake < 0 { return 255 }
+    if wake < 0 { return command_stopped(reservation) }
     // Do not spawn a PTY until the launcher has taken ownership.
     let go = [0u8; 1]
-    if Sys.poll([0], 1, 5000) != 1 || Sys.hungup(0) != 0 || Sys.read(0, mut go) != 1 || go[0] != 1 { return 255 }
-    let child = pty.Pty.spawn(args[2], args.slice(3, args.len()), options) ?? return 255
+    if Sys.poll([0], 1, 5000) != 1 || Sys.hungup(0) != 0 || Sys.read(0, mut go) != 1 || go[0] != 1 {
+        return command_stopped(reservation)
+    }
+    let child = pty.Pty.spawn(args[start + 1], args.slice(start + 2, args.len()), options) catch {
+        _ => {
+            if !reap_command() { return 255 }
+            return command_stopped(reservation)
+        },
+    }
     let drained = command_worker_pump(mut child, wake)
     let status = child.kill_and_close()
     if !reap_command() { return 255 }
-    // Only the helper's exact wait status proves cleanup. The relay can
-    // lose its result frame without losing proof that the job stopped.
-    if !drained { return COMMAND_STOPPED }
+    // The supervisor can lose its channel even after a normal exit. Publish
+    // proof from this worker, independently of any result reaching the client.
+    let stopped = command_stopped(reservation)
+    if stopped != COMMAND_STOPPED || !drained { return stopped }
     let result = std.bytes.Bytes.new()
     if !worker_result(mut result, status) { return COMMAND_STOPPED }
     while !result.is_empty() {
         if Sys.poll([1], 2 | POLL_HANGUP, 1000) != 2 || !flush(1, mut result) { break }
     }
+    COMMAND_STOPPED
+}
+
+priv fn command_stopped(reservation: Option<CommandReservation>) -> u8 needs { std.os.Libc } {
+    if reservation is .Some(r) && (try commit_stop(r.worker, r.text)).is_err() { return 255 }
     COMMAND_STOPPED
 }
 

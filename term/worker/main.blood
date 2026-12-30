@@ -6,7 +6,7 @@ pub fn main() -> u8 {
         if args.is_empty() { return 255 }
         match args[0] {
             "worker" => term.worker_main(args),
-            "command-pty" => term.command_worker_main(args),
+            "command-pty" | "recorded-pty" => term.command_worker_main(args),
             _ => 255,
         }
     }
