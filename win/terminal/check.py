@@ -143,7 +143,7 @@ def run(exe, mode, expected):
                     keyboard(source, "a\x03\u2713")
                 else:
                     keyboard(source, "\x03")
-            assert proc.wait(timeout=10) == expected, (mode, proc.returncode)
+            assert proc.wait(timeout=10) == expected, (mode, proc.returncode, proc.stderr.read().decode(errors="replace"))
             assert state() == before, (mode, "mode or code page not restored", state(), before)
             if alternate:
                 restored = main_snapshot(out)

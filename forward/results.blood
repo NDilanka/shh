@@ -83,6 +83,7 @@ priv fn record_result(fd: i32, outcome: Outcome) needs { Posix } fails { Error }
 }
 
 priv const DEFAULT_CLAIMS: i32 = 4096
+priv const MAX_CLAIMS: i32 = 65536
 
 priv fn fingerprint(name: [u8], command: [u8]) -> Vec<u8> needs { Posix } fails { Error } {
     if command.is_empty() { return [] }
@@ -123,6 +124,45 @@ priv fn read_record(fd: i32, digest: [u8]) -> Outcome needs { Posix } fails { Er
     decode(data.view_of()[33..end])
 }
 
+/// Call after revocation and live-handler retirement. An unsettled record is
+/// not proof a command is alive, but cannot authorize cleanup completion.
+pub fn has_unsettled_commands(store: str, removal: link.Revocation) -> bool
+    needs { Posix, std.os.Libc } fails { Error, std.os.Errno } {
+    if !store.starts_with("/") || store.contains("\0") ||
+        !simple_name(removal.device) || removal.generation == 0 { fail .InvalidCommand }
+    let prefix = std.bytes.of_str("${removal.device}.${removal.generation}.")
+    let raw = Posix.store(std.bytes.of_str("$store\0"))
+    if raw < 0 { fail .Io }
+    let dir = std.os.DirFd.from_raw(raw)
+    defer dir.close_quiet()
+    // Share the publication lock only while taking the name snapshot. Reads
+    // of an old device's records must not hold up claims by other devices.
+    let _ = Posix.lock(raw, 5)?
+    let names: Vec<Vec<u8>> = []
+    let count: u64 = 0
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while cursor.next(dir, mut buf, 4096)? is .Some(entry) {
+        count += 1
+        if count > MAX_CLAIMS.to_u64() { fail .Io }
+        let name = buf.view_of()[entry.name_off..entry.name_off + entry.name_len]
+        if name.len < prefix.len() || !name[0..prefix.len()].eq(prefix) { continue }
+        let id = std.text.from_utf8_slice(name[prefix.len()..]) ?? ""
+        if !valid_id(id) { return true }
+        let leaf = name.to_vec()
+        leaf.push(0)
+        names.push(move leaf)
+    }
+    let _ = Posix.lock(raw, 8)?
+    for leaf in names {
+        let record = Posix.record(raw, leaf, false)
+        if record < 0 { return true }
+        defer close_fd(mut record)
+        if read_record(record, [])? is .Unknown | .Running { return true }
+    }
+    false
+}
+
 priv linear struct Record { priv fd: i32 }
 priv enum Claim { Owned(Record), Previous(Outcome), Full }
 
@@ -145,7 +185,7 @@ priv fn claim(store: str, principal: link.Principal, id: str, command: [u8], lim
     }
     if prior != -2 { fail .Io }
     if command.is_empty() { return .Previous(.Unknown) }
-    if limit <= 0 || limit > 65536 { return .Full }
+    if limit <= 0 || limit > MAX_CLAIMS { return .Full }
     let count = Posix.count(dir, limit)
     if count < 0 { fail .Io }
     if count >= limit { return .Full }

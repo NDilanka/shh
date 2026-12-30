@@ -46,17 +46,35 @@ Grant only the rights you need. `exec` and `terminal` are not confined to `--roo
 
 A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
 
-## Git and rsync on Linux
+## Git, rsync and Ansible on Linux
 
 Use the explicit `--tool` mode on a paired alias with an `exec` grant. For ordinary Git, set `GIT_SSH_COMMAND='shh --tool'`. For rsync, use `rsync -s -e 'shh --tool' SOURCE mybox:DESTINATION`. [`git-remote-shh`, `git shh-push` and `shh-sync`](../files/git/README.md) are available in `build/` after `cli/check.sh`. They do not read SSH configuration or fall back to SSH.
 
-An accepted `ConnectTimeout` limits sign-in, not the running command. Unsupported routing, authentication and control options are refused before sending a command. Tool-mode commands are not tracked across invocations. If a reply is missing, check the host before repeating the command. The Windows preview does not offer tool mode.
+An accepted `ConnectTimeout` limits sign-in, not the running command. Unsupported routing, authentication, terminal and control options are refused before sending a command. Tool-mode commands are not tracked across invocations. If a reply is missing, check the host before repeating the command. The Windows preview does not offer tool mode.
+
+For Ansible on the private test network, use the built-in SSH connection plugin with an explicit replacement executable. In a private `ansible.cfg`, set:
+
+```ini
+[defaults]
+timeout = 10
+[ssh_connection]
+ssh_executable = /absolute/path/to/test/shh
+ssh_args = --tool -C -o ControlMaster=auto -o ControlPersist=60s
+usetty = False
+pipelining = True
+transfer_method = piped
+retries = 0
+```
+
+Use the paired alias in the inventory. The host needs Python for Python modules. Check the host account on the host: this tool mode cannot confirm an SSH username against the pairing. Keep `piped` to avoid separate SFTP or SCP executables, and do not use this profile for tasks that need a terminal. Compression and shared connections are not available. The private check `cli/tool_checks.py --rsync /path/to/rsync --ansible-site /path/to/site-packages` verifies the configured copy and then checks that repeating it changes nothing.
 
 ## Terminal cleanup
 
 `shh list mybox` reports `exited` when a matching durable stop record lets it retire the registration. `state unknown` means the worker did not answer and cleanup is not proved. A missing socket, a process exit, a reboot or an old worker without a receipt cannot establish that the worker and its jobs are gone. A worker ID is never reused. Keep the whole host state together, including the empty files in `terminal-ids`.
 
 On the host, `shhd remove DEVICE_ID` revokes access first. It returns 255 if cleanup cannot be confirmed. Check `shhd devices` for `cleanup pending` and affected terminal IDs. **A process may still be running.** The daemon retries cleanup, including before binding on restart. A valid but unconfirmed registration stays blocked for the removed device and unrelated devices cannot attach to it. Other authorized devices can still do their own work. Corrupt or unreadable registration data prevents startup.
+
+A plain command can outlive a daemon crash. If the device has a command ledger entry without a settled outcome, removal remains `cleanup pending` across restart. The ledger cannot tell whether that command is still alive, and this check cannot detect untracked work. Do not treat revocation, a missing process, or an unknown command result as proof that the work stopped.
 
 Before switching host versions, run the **candidate** `shhd terminal-workers --json` under the same host account. Accept the inventory only on exit 0 with one complete `{"workers":[...]}` JSON document. Busy or oversized registry snapshots fail without an inventory; interrupted output is not an inventory. The command releases the registry lock before probing workers or writing output. Known live workers report control and record versions, the executable path and its filesystem device/inode, and whether the candidate understands both versions. A worker that cannot be positively identified is `unknown`, not stopped. Do not remove old files while a live worker uses them or an unknown worker might, or assume this snapshot includes terminals created after it was taken. The command sends no terminal input, marks nothing stopped and does not change any registration.
 
@@ -113,6 +131,7 @@ python3 cli/end_to_end.py --check-isolation
 python3 cli/end_to_end.py --commands-only
 python3 cli/end_to_end.py
 python3 -B cli/check_registry.py
+python3 -B cli/check_command_cleanup.py
 python3 -B cli/check_capacity.py --jobs 96 --rounds 5
 blood build remote.slow.main -o build/slow
 python3 -B cli/check_net_load.py
@@ -131,4 +150,4 @@ unshare --map-current-user --net --pid --mount-proc --fork --keep-caps \
   python3 -B cli/check_worker_update.py /path/to/frozen/build "$PWD/build"
 ```
 
-For idle CPU and context switches, run `python3 -B cli/check_idle.py --protocol shh --case CASE`. Use `zero`, `terminal`, `forward`, `many` (32 listeners for one device and one for another), or `silent` (an open forwarded TCP connection without payload). The private OpenSSH control uses `--protocol ssh --nss /path/to/libnss_wrapper.so` with disposable account records, keys and a listener on the same private cable. The 33-listener control runs 33 separate SSH connections; it does not measure a multiplexed connection. Counters include the private process descendants, separately for the client and host. Context switches are a measure of scheduling activity, not a count of kernel wake events. `--seconds 3` is a fixture pilot; use the default 60-second interval for comparison.
+For idle CPU and context switches, run `python3 -B cli/check_idle.py --protocol shh --case CASE`. Use `zero`, `terminal`, `forward`, `many` (32 listeners for one device and one for another), or `silent` (an open forwarded TCP connection without payload). The private OpenSSH control uses `--protocol ssh --nss /path/to/libnss_wrapper.so` with disposable account records, keys and a listener on the same private cable. For 33 listeners, OpenSSH uses one login with 33 `-L` options; SHH uses separate paired connections. Counters include all private process descendants, separately for each side, and report process, thread and transport counts. Context switches are a measure of scheduling activity, not a count of kernel wake events. `--seconds 3` is a fixture pilot; use the default 60-second interval for comparison.

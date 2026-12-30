@@ -27,6 +27,9 @@ priv fn tool_client(args: Vec<str>, start: u64) -> u8
         handshake.ClientStore, handshake.OpenSSL, quic.Native, std.tasks.Tasks, std.sys.Process, forward.Posix,
         winconsole.Native } {
     let call = forward.parse_tool(args) catch {
+        forward.ToolError.Unsupported(option)
+            if option == "-t" || std.text.ascii_lower_str(option.clone()) == "-o requesttty" =>
+            return error("tool mode does not support a terminal. No command sent."),
         forward.ToolError.Unsupported(option) => return error("unsupported or invalid $option; no command sent"),
     }
     let deadline = call.dial_deadline(start) ?? sign_in_deadline(start)

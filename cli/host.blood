@@ -65,11 +65,11 @@ priv fn begin(peer: u64, id: quic.StreamId, principal: link.Principal, now: u64,
 
 // A stalled worker must not block QUIC progress for other devices.
 priv fn maintenance(root: str, requests: std.sync.Channel<link.Revocation>, results: std.sync.Channel<u64>, wake: i32)
-    needs { std.os.Libc, std.os.EpollSys, std.sys.Fs, term.Sys } {
+    needs { std.os.Libc, std.os.EpollSys, std.sys.Fs, term.Sys, forward.Posix } {
     loop {
         let removal = requests.recv() ?? return
-        let result: Option<Vec<str>> = try { stop_terminals(root, removal) catch {
-            handshake.Error.Busy => [],
+        let result: Option<PendingRemoval> = try { finish_removal(root, removal) catch {
+            handshake.Error.Busy => PendingRemoval {},
             _ => ?,
         } }
         let generation = if result.is_some() { removal.generation } else { 0 }
@@ -446,15 +446,18 @@ priv fn listen(root: str, shell: str, ip: str, port: u16, limit: i32)
     for d in devices {
         if !d.pending { continue }
         let removal = link.Revocation { device: d.id.clone(), generation: d.generation }
-        let ids = stop_terminals(root, removal) catch {
+        let pending = finish_removal(root, removal) catch {
             handshake.Error.Busy => {
                 std.sys.Stdio.eprintln("shhd: access revoked; cleanup confirmation pending. A process may still be running.")
-                []
+                PendingRemoval {}
             },
             _ => ?,
         }
-        for id in ids {
+        for id in pending.terminals {
             std.sys.Stdio.eprintln("shhd: access revoked; terminal $id cleanup pending. A process may still be running.")
+        }
+        if pending.commands {
+            std.sys.Stdio.eprintln("shhd: access revoked; command cleanup pending. A process may still be running.")
         }
     }
     let config = quic.ServerConfig {

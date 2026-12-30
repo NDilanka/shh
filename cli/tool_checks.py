@@ -36,22 +36,27 @@ def run_tool(endpoint, program, *args, expected=0):
     finally:
         stop(child)
     require(child.returncode == expected,
-            f"{program} {' '.join(args)} returned {child.returncode}:\n{err.decode(errors='replace')}")
+            f"{program} {' '.join(args)} returned {child.returncode}:\n"
+            f"{err.decode(errors='replace')}\n{out[-4096:].decode(errors='replace')}")
     return sp.CompletedProcess(args, child.returncode, out, err)
 
 
-def playbook(host, client, site_packages, data):
+def ansible_runtime(host, client, site_packages):
     python = shutil.which("python3")
     stdlib = sysconfig.get_path("stdlib")
     for endpoint in (host, client):
         endpoint.sandbox += bindings({"/usr/bin/python3": python})
         endpoint.sandbox += ["--ro-bind", stdlib, stdlib, "--ro-bind", "/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"]
+        endpoint.sandbox += ["--ro-bind", "/usr/lib/locale/C.utf8", "/usr/lib/locale/C.utf8", "--setenv", "LANG", "C.UTF-8"]
     remote_tools = {"/bin/" + name: shutil.which(name) for name in ("chmod", "mkdir", "rm", "dd")}
     host.sandbox += bindings(remote_tools)
     client.sandbox += ["--ro-bind", str(site_packages), "/ansible-site",
                        "--setenv", "PYTHONPATH", "/ansible-site",
                        "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
                        "--setenv", "ANSIBLE_CONFIG", "/home/test/ansible.cfg"]
+
+
+def playbook(host, client, data):
     (client.home / "inventory").write_text("lab ansible_python_interpreter=/usr/bin/python3\n")
     (client.home / "ansible.cfg").write_text("""[defaults]
 inventory = /home/test/inventory
@@ -93,6 +98,8 @@ def verify(host, client, peer, stack, rsync, rsync_lib, ansible_site):
     client.sandbox += ["--setenv", "GIT_SSH_COMMAND", "shh --tool", "--setenv", "GIT_TRACE_PACKET", "1"]
     for endpoint in (host, client):
         require(b"rsync  version" in run_tool(endpoint, "/bin/rsync", "--version").stdout, "invalid rsync executable")
+    if ansible_site is not None:
+        ansible_runtime(host, client, ansible_site)
 
     with network(peer), socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind((HOST, 0))
@@ -114,6 +121,11 @@ def verify(host, client, peer, stack, rsync, rsync_lib, ansible_site):
     require(all(b"no command sent" in p.stderr.lower() for p in (unknown_option, account, port_change))
             and b"invalid arguments" in implicit.stderr and not (host.home / "forbidden").exists(),
             "an unsupported or implicit tool call reached the account")
+    for options in [("-t",), ("-tt",), ("-o", "RequestTTY=force")]:
+        refused = client.run("--tool", *options, "lab", "printf bad > forbidden", expected=255)
+        require(not refused.stdout and b"tool mode does not support a terminal. No command sent." in refused.stderr
+                and not (host.home / "forbidden").exists(), "a terminal tool call did not stop before sending work")
+    print("Explicit tool mode preserved binary input and output and refused requested terminals before work.", flush=True)
     code = client.run("--tool", "-C", "-v", "lab", "printf result; exit 255", expected=255)
     require(code.stdout == b"result" and b"compression unavailable" in code.stderr and b"unknown" not in code.stderr,
             "tool stdout, verbose notice or remote exit 255 was lost")
@@ -164,7 +176,7 @@ def verify(host, client, peer, stack, rsync, rsync_lib, ansible_site):
     print("rsync paths, exit 23, upload and download bytes, and shh-sync checksum repair passed.", flush=True)
 
     if ansible_site is not None:
-        playbook(host, client, ansible_site, data)
+        playbook(host, client, data)
 
     stop(daemon)
     config = client.run("--tool", "-G", "-p", str(port), "lab")
