@@ -46,6 +46,28 @@ Grant only the rights you need. `exec` and `terminal` are not confined to `--roo
 
 A plain `shh mybox` **starts a new shell**. Check `shh list mybox` first if you lost your terminal. Attach using the same paired device and ID. Disconnecting does not end a job. Do not count on workers surviving service restart, logout or reboot. An automatic address change requires one suitable replacement address. Set `SHH_BIND` again for new clients after moving. Test a recovered listener with a **new** request, not by resending interrupted bytes.
 
+## Git, rsync and Ansible on Linux
+
+Use the explicit `--tool` mode on a paired alias with an `exec` grant. For ordinary Git, set `GIT_SSH_COMMAND='shh --tool'`. For rsync, use `rsync -s -e 'shh --tool' SOURCE mybox:DESTINATION`. [`git-remote-shh`, `git shh-push` and `shh-sync`](../files/git/README.md) are available in `build/` after `cli/check.sh`. They do not read SSH configuration or fall back to SSH.
+
+An accepted `ConnectTimeout` limits sign-in, not the running command. Unsupported routing, authentication, terminal and control options are refused before sending a command. Tool-mode commands are not tracked across invocations. If a reply is missing, check the host before repeating the command. The Windows preview does not offer tool mode.
+
+For Ansible on the private test network, use the built-in SSH connection plugin with an explicit replacement executable. In a private `ansible.cfg`, set:
+
+```ini
+[defaults]
+timeout = 10
+[ssh_connection]
+ssh_executable = /absolute/path/to/test/shh
+ssh_args = --tool -C -o ControlMaster=auto -o ControlPersist=60s
+usetty = False
+pipelining = True
+transfer_method = piped
+retries = 0
+```
+
+Use the paired alias in the inventory. The host needs Python for Python modules. Check the host account on the host: this tool mode cannot confirm an SSH username against the pairing. Keep `piped` to avoid separate SFTP or SCP executables, and do not use this profile for tasks that need a terminal. Compression and shared connections are not available. The private check `cli/tool_checks.py --rsync /path/to/rsync --ansible-site /path/to/site-packages` verifies the configured copy and then checks that repeating it changes nothing.
+
 ## Terminal cleanup
 
 `shh list mybox` reports `exited` when a matching durable stop record lets it retire the registration. `state unknown` means the worker did not answer and cleanup is not proved. A missing socket, a process exit, a reboot or an old worker without a receipt cannot establish that the worker and its jobs are gone. A worker ID is never reused. Keep the whole host state together, including the empty files in `terminal-ids`.
@@ -93,6 +115,8 @@ A confirmed busy result means this attempt did not start. No queue will run it l
 An authenticated identity-store busy reply occurs before a work stream starts. SHH retries only that sign-in reply, at most twice. If it is still busy, try the operation again later. A pairing that stops on this reply does not spend the invitation, although the original alias remains reserved. Use the same still-valid invitation with a different name. Do not remove the reserved record to make an uncertain pairing look new.
 
 The client uses one 15-second sign-in budget, including saved-alias access, TLS and authentication retries. It does not impose a time limit on running work or carry the initial cutoff into recovery. On a sign-in timeout before a work request, it says nothing started; after a missing work reply, the result stays unknown. A pairing timeout is different: enrollment may already have committed, and the alias stays reserved. Check on the host before requesting another invitation.
+
+On Linux, use explicit `--tool` for [Git and rsync](../files/git/README.md). For example, `rsync -ais -e 'shh --tool' ./data/ mybox:backup/`. `-o ConnectTimeout=N` changes only the sign-in budget; zero keeps the default. Tool mode joins the command tail as shell text. For literal arguments and tracked results, use `shh NAME -- PROGRAM ARG...` instead. Neither mode falls back to SSH.
 
 An active download holds a local lock. A second download to that file exits 255 without writing to it. Let the original finish or stop it deliberately before retrying. The guarded upload and download protocol requires compatible versions at both ends.
 

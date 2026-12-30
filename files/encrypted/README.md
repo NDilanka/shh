@@ -28,13 +28,15 @@ python3 files/encrypted/loopback.py python3 files/encrypted/parallel.py ./build/
 python3 files/encrypted/loopback.py python3 files/encrypted/endings.py ./build/file-trial
 python3 files/encrypted/loopback.py python3 files/encrypted/check.py ./build/file-trial
 python3 files/encrypted/loopback.py python3 files/test_copy.py ./build/file-trial --disk --files 12000 --mib 128 --cuts 6
-python3 files/encrypted/loopback.py python3 files/test_tools.py --exec-local ./build/file-trial --helper ./build/git-remote-shh --mib 128
+blood build forward.encrypted.main -o ./build/tool-trial
+python3 files/encrypted/loopback.py python3 files/test_tools.py --exec-local ./build/tool-trial --helper ./build/git-remote-shh --mib 128
 ```
 
 The larger copy run needs several GiB and takes minutes. Use the same
 `test_copy.py` command with `--files 100000 --mib 1024 --cuts 12` instead.
-The `--exec-local` argument selects the test dispatch convention (`argv` or
-`shell`), **not** the transport: `file-trial` always calls `trial.run`.
+For Git and rsync the tool-enabled fixture handles `--tool` and literal
+`argv` separately. `--exec-local` describes the fixture convention, not the
+transport: `tool-trial` uses QUIC, while `forward.local.main` is a socketpair.
 A completed fixture requires both the authenticated pump and its worker
 to complete. `endings.py` also checks the actual client status separately.
 It contrasts clean half-closes with a missing final FIN after an upload

@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
     assert b"Windows preview" in help_text and b"shh cp FROM" not in help_text
     assert b"not paired" in invoke("lab").stderr
     for args in [("cp", r"C:\fixture.bin", "lab:file"), ("cp", "lab:file", "D:/folder/file"),
-                 ("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab")]:
+                 ("cp", "--check", "lab:file", "out"), ("-N", "-L", "4023:127.0.0.1:4024", "lab"),
+                 ("--tool", "lab", "true")]:
         disabled = invoke(*args)
         assert not disabled.stdout and b"not available on Windows. Nothing sent." in disabled.stderr
     assert b"invalid arguments" in invoke("pair", "lab", "extra").stderr
