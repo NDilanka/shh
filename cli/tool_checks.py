@@ -1,4 +1,4 @@
-"""Use real Git and rsync through the paired CLI, in two disposable namespaces."""
+"""Use real Git, rsync and optionally Ansible through the paired CLI."""
 
 import argparse
 import contextlib
@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess as sp
 import sys
+import sysconfig
 import tempfile
 import time
 from urllib.parse import quote
@@ -39,7 +40,50 @@ def run_tool(endpoint, program, *args, expected=0):
     return sp.CompletedProcess(args, child.returncode, out, err)
 
 
-def verify(host, client, peer, stack, rsync, rsync_lib):
+def playbook(host, client, site_packages, data):
+    python = shutil.which("python3")
+    stdlib = sysconfig.get_path("stdlib")
+    for endpoint in (host, client):
+        endpoint.sandbox += bindings({"/usr/bin/python3": python})
+        endpoint.sandbox += ["--ro-bind", stdlib, stdlib, "--ro-bind", "/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"]
+    remote_tools = {"/bin/" + name: shutil.which(name) for name in ("chmod", "mkdir", "rm", "dd")}
+    host.sandbox += bindings(remote_tools)
+    client.sandbox += ["--ro-bind", str(site_packages), "/ansible-site",
+                       "--setenv", "PYTHONPATH", "/ansible-site",
+                       "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+                       "--setenv", "ANSIBLE_CONFIG", "/home/test/ansible.cfg"]
+    (client.home / "inventory").write_text("lab ansible_python_interpreter=/usr/bin/python3\n")
+    (client.home / "ansible.cfg").write_text("""[defaults]
+inventory = /home/test/inventory
+remote_tmp = /home/test/temp
+timeout = 10
+retry_files_enabled = False
+[ssh_connection]
+ssh_executable = /bin/shh
+ssh_args = --tool -C -o ControlMaster=auto -o ControlPersist=60s
+usetty = False
+pipelining = True
+transfer_method = piped
+retries = 0
+""")
+    (client.home / "ansible-source").write_bytes(data)
+    (client.home / "play.yml").write_text("""- hosts: lab
+  gather_facts: false
+  tasks:
+    - name: Copy the same file once
+      ansible.builtin.copy:
+        src: /home/test/ansible-source
+        dest: /home/test/ansible-copy
+        mode: '0600'
+""")
+    for changed in (1, 0):
+        result = run_tool(client, "/usr/bin/python3", "-m", "ansible.cli.playbook", "play.yml")
+        require(f"changed={changed}".encode() in result.stdout and b"failed=0" in result.stdout
+                and (host.home / "ansible-copy").read_bytes() == data, "Ansible playbook did not preserve bytes or idempotence")
+    print("Configured Ansible playbook copied exact bytes, then changed nothing; piped transfer and 10s sign-in budget.", flush=True)
+
+
+def verify(host, client, peer, stack, rsync, rsync_lib, ansible_site):
     git = shutil.which("git")
     require(git is not None, "Git is required")
     tools_for(host, {"/bin/git": git, "/bin/git-upload-pack": git, "/bin/git-receive-pack": git,
@@ -119,6 +163,9 @@ def verify(host, client, peer, stack, rsync, rsync_lib):
     require((host.home / "synced/a file's.bin").read_bytes() == data, "shh-sync missed a same-size corruption")
     print("rsync paths, exit 23, upload and download bytes, and shh-sync checksum repair passed.", flush=True)
 
+    if ansible_site is not None:
+        playbook(host, client, ansible_site, data)
+
     stop(daemon)
     config = client.run("--tool", "-G", "-p", str(port), "lab")
     require(config.stdout == f"hostname lab\nport {port}\n".encode() and not config.stderr,
@@ -139,6 +186,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rsync", type=lambda path: Path(path).resolve(strict=True), required=True)
     parser.add_argument("--rsync-lib", type=lambda path: Path(path).resolve(strict=True))
+    parser.add_argument("--ansible-site", type=lambda path: Path(path).resolve(strict=True),
+                        help="Ansible Core site-packages for this Python version")
     args = parser.parse_args()
     require(os.geteuid() != 0, "run as an ordinary user")
     if "SHH_TEST_PARENT_NET" not in os.environ:
@@ -151,7 +200,7 @@ def main():
         os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(args.rsync_lib), os.environ.get("LD_LIBRARY_PATH"))))
     with tempfile.TemporaryDirectory() as work, cable() as peer, contextlib.ExitStack() as stack:
         host, client = Endpoint(Path(work), peer, "shhd"), Endpoint(Path(work), 1, "shh")
-        verify(host, client, peer, stack, args.rsync, args.rsync_lib)
+        verify(host, client, peer, stack, args.rsync, args.rsync_lib, args.ansible_site)
 
 
 if __name__ == "__main__":
