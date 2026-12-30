@@ -31,7 +31,7 @@ priv fn exercise(args: Vec<str>) -> u8
     if op == "pin" { wait()?; return 0 }
     let grant = if op == "different-grant" { [7u8; 32] } else { GRANT }
     let version = if op == "different-source" { [3u8; 32] } else { VERSION }
-    let size = PAYLOAD.len()
+    let size = if op == "different-size" { 2u64 } else { PAYLOAD.len() }
     let time = std.os.Timespec { sec: 1700000000, nsec: 123456700 }
     let metadata = winfiles.LocalMetadata { size,
         mode: if op == "bad-mode" { 0o644 } else { 0o600 },

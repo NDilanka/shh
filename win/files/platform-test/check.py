@@ -180,6 +180,7 @@ class TestCopyPlatform(unittest.TestCase):
         self.assertEqual(self.dest.read_bytes(), b"old")
         self.partial_refusal("different-grant")
         self.partial_refusal("different-source")
+        self.partial_refusal("different-size")
         self.partial_refusal("publish-clean")
         self.assertEqual(self.partial.read_bytes(), PAYLOAD[:6])
         self.call("publish")

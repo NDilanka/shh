@@ -134,7 +134,7 @@ pub fn acquire(path: LocalPath, remote_leaf: [u8], size: u64, source_version: [u
     let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
     if !same_stat(seen.info, st) || seen.id != file_id(pin)? || std.sys.stat_nlink(st) != 1 { fail .Unsafe }
     let length = std.sys.stat_size(st)
-    if length < 0 || length.to_u64() > size || (created && length != 0) { fail .Changed }
+    if length < 0 || (created && length != 0) { fail .Changed }
     let resume: Option<ResumeEvidence> = if binding.is_empty() {
         .None
     } else {
@@ -147,6 +147,7 @@ pub fn acquire(path: LocalPath, remote_leaf: [u8], size: u64, source_version: [u
         for i in 0..32 { token[i] = source_version[i] }
         .Some(ResumeEvidence { token, binding: digest })
     }
+    if length.to_u64() > size { fail .Changed }
     LocalStage { file: move file, prefix: length.to_u64(), size, folder, parent: path.identity,
         leaf: move leaf, id: seen.id, old: move old, resume }
 }
