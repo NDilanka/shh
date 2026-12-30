@@ -165,18 +165,62 @@ pub struct ConsoleReady {
     pub resized: bool
 }
 
-priv fn append_unit(mut c: Console, unit: u16) {
+@derive(Copy)
+priv struct KeyModifiers {
+    priv shift: bool
+    priv alt: bool
+    priv ctrl: bool
+}
+
+priv fn KeyModifiers.number(m: KeyModifiers) -> u32 {
+    1u32 + (if m.shift { 1 } else { 0 }) + (if m.alt { 2 } else { 0 }) + (if m.ctrl { 4 } else { 0 })
+}
+
+priv fn printable(cp: u32) -> bool { cp >= 0x20 && cp != 0x7f && (cp < 0x80 || cp >= 0xa0) }
+
+priv fn append_modified(mut c: Console, cp: u32, mods: KeyModifiers) {
+    // ESC followed by a VT introducer would merge this key with the next input.
+    let introduces = cp is 0x1b | '[' | 'O' | 'P' | ']' | '_' | '^' | 'X'
+    if printable(cp) && !(mods.alt && !mods.shift && !mods.ctrl && !introduces) {
+        c.input.push_str(modified_key(cp, mods.number()))
+    } else {
+        if mods.alt { c.input.push_byte(27) }
+        let _ = c.input.push_scalar(cp)
+    }
+}
+
+priv fn append_character(mut c: Console, cp: u32, vk: u16, mods: KeyModifiers) {
+    if vk == 0 {
+        let _ = c.input.push_scalar(cp)
+        return
+    }
+    if (mods.alt || mods.ctrl) && (cp < 0x20 || cp == 0x7f) && vk >= 0x41 && vk <= 0x5a
+        && (mods.shift || cp is 8 | 9 | 10 | 13 | 27 | 127) {
+        let letter = if mods.shift { vk.to_u32() } else { (vk + 32).to_u32() }
+        append_modified(mut c, letter, mods)
+    } else if cp == 27 {
+        c.input.push_str(modified_key(27, mods.number()))
+    } else if mods.alt || mods.ctrl {
+        append_modified(mut c, cp, mods)
+    } else {
+        let _ = c.input.push_scalar(cp)
+    }
+}
+
+priv fn append_unit(mut c: Console, unit: u16, vk: u16, mods: KeyModifiers) {
     if c.high != 0 {
         if std.utf16.is_low_surrogate(unit) {
-            let _ = c.input.push_scalar(std.utf16.surrogate_scalar(c.high, unit))
+            let cp = std.utf16.surrogate_scalar(c.high, unit)
             c.high = 0
+            append_character(mut c, cp, vk, mods)
             return
         }
         let _ = c.input.push_scalar(0xfffd)
         c.high = 0
     }
     if std.utf16.is_high_surrogate(unit) { c.high = unit }
-    else { let _ = c.input.push_scalar(if std.utf16.is_low_surrogate(unit) { 0xfffd } else { unit.to_u32() }) }
+    else if std.utf16.is_low_surrogate(unit) { let _ = c.input.push_scalar(0xfffd) }
+    else { append_character(mut c, unit.to_u32(), vk, mods) }
 }
 
 priv fn csi_key(last: str, modifier: u32) -> str {
@@ -185,11 +229,9 @@ priv fn csi_key(last: str, modifier: u32) -> str {
 
 priv fn modified_key(code: u32, modifier: u32) -> str { "\x1b[27;$modifier;$code~" }
 
-priv fn native_key(vk: u16, state: u32) -> str {
-    let shift = state & 0x10 != 0
-    let alt = state & 0x03 != 0
-    let ctrl = state & 0x0c != 0
-    let m = 1u32 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
+priv fn native_key(vk: u16, mods: KeyModifiers) -> str {
+    let KeyModifiers { shift, alt, ctrl } = mods
+    let m = mods.number()
     let cursor = match vk {
         0x23 => "F", 0x24 => "H", 0x25 => "D", 0x26 => "A", 0x27 => "C", 0x28 => "B", _ => "",
     }
@@ -228,13 +270,20 @@ priv fn append_key(mut c: Console, record: std.sys.WinInputRecord) {
     let vk = (record.d1 >> 16).to_u16()
     if record.d0 == 0 && !(vk == 0x12 && unit != 0) { return }
     let repeats = std.num.max(1u32, record.d1 & 0xffff)
-    if unit != 0 || ((vk == 0 || vk == 0xe7) && record.d2 & 0xffff == 0) {
-        for _ in 0..repeats { append_unit(mut c, unit) }
+    let state = record.d3
+    let mods = KeyModifiers { shift: state & 0x10 != 0, alt: state & 0x03 != 0, ctrl: state & 0x0c != 0 }
+    // Conhost's VT units and VK_PACKET text must not be encoded a second time.
+    let raw = record.d0 != 0 && vk != 0 && vk != 0xe7
+    let altgr_text = state & 0x0f == 0x09 && printable(unit.to_u32())
+    let text_vk = if raw && !altgr_text { vk } else { 0 }
+    let force_vk = text_vk != 0 && (vk == 0x1b
+        || ((vk is 0x08 | 0x09 | 0x0d) && (mods.shift || mods.alt || mods.ctrl))
+        || (vk == 0x20 && (mods.ctrl || (mods.shift && unit == 0x20))))
+    if (unit != 0 && !force_vk) || ((vk == 0 || vk == 0xe7) && record.d2 & 0xffff == 0) {
+        for _ in 0..repeats { append_unit(mut c, unit, text_vk, mods) }
         return
     }
-    // Win32 can deliver a virtual key without a UTF-16 unit even in VT mode.
-    // Match Blood 0.0.26's fallback only for those records, never for translated input.
-    let key = native_key(vk, record.d3)
+    let key = native_key(vk, mods)
     if key.is_empty() { return }
     if c.high != 0 {
         let _ = c.input.push_scalar(0xfffd)
