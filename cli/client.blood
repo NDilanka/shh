@@ -216,15 +216,6 @@ pub fn client(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
     report(cmd, job, outcome)
 }
 
-priv fn linux_arguments() -> Option<Vec<str>> needs { std.sys.Env } {
-    let args: Vec<str> = []
-    for raw in std.os.args_bytes() {
-        let word = raw.to_str() ?? return .None
-        args.push(move word)
-    }
-    .Some(move args)
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, winconsole.Native,
         forward.Posix, handshake.OpenSSL, handshake.LinuxStore, quic.Native, std.tasks.PoolTasks,

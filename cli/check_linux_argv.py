@@ -18,6 +18,7 @@ import end_to_end as e
 INVALID = b"word-\xff space"
 REPLACEMENT = "word-� space"
 ERROR = b"shh: invalid UTF-8 in arguments. Nothing sent.\n"
+OWNER_ERROR = b"shhd: invalid UTF-8 in arguments. Nothing changed.\n"
 
 
 def put(root, name, data):
@@ -75,6 +76,25 @@ def paired(root, peer, stack, args):
     return host, client, share
 
 
+def owner_paths(host, client, baseline):
+    bad_name = b"grant-\xff -- space"
+    good_name = "grant-� -- space"
+    raw_root = os.path.join(os.fsencode(host.home), bad_name)
+    os.mkdir(raw_root, 0o700)
+    put(raw_root, b"marker", b"raw-byte root")
+    replacement_root = host.home / good_name
+    replacement_root.mkdir(mode=0o700)
+    (replacement_root / "marker").write_bytes(b"replacement-character root")
+    invalid = b"/home/test/" + bad_name
+    valid = "/home/test/" + good_name
+    invitation = host.run("invite", "--allow", "file.read", "--root", invalid if baseline else valid).stdout
+    client.run("pair", "owner-root", data=invitation)
+    client.run("cp", "owner-root:marker", "owner-root-marker")
+    e.require((client.home / "owner-root-marker").read_bytes() == b"replacement-character root",
+              "owner invitation used the wrong file root")
+    return invalid
+
+
 def cases(host, client, share, sock, baseline):
     source = REPLACEMENT
     script = "printf '[%s]' \"$@\"; /bin/cat \"$1\""
@@ -90,6 +110,7 @@ def cases(host, client, share, sock, baseline):
     (ssh / "config").write_text(f"Host sample\n  HostName {e.HOST}\n")
     imported = client.run("import", "sample")
     e.require(b"sample: saved a hint, not a pairing." in imported.stdout, "valid import was rejected")
+    bad_root = owner_paths(host, client, baseline)
     e.require(client_udp(sock) > 0, "packet monitor missed the positive sign-in control")
 
     raw_shell = b"/bin/cat '" + INVALID + b"'"
@@ -99,18 +120,7 @@ def cases(host, client, share, sock, baseline):
         client.run("cp", INVALID, "lab:invalid")
         e.require((share / "invalid").read_bytes() == b"replacement-character file", "baseline copy did not select wrong file")
         print("Baseline: malformed direct, shell, tool and copy operands selected the different U+FFFD filename")
-        raw_root = os.path.join(os.fsencode(host.home), b"grant-\xff")
-        os.mkdir(raw_root, 0o700)
-        put(raw_root, b"marker", b"raw-byte root")
-        replacement_root = host.home / "grant-�"
-        replacement_root.mkdir(mode=0o700)
-        (replacement_root / "marker").write_bytes(b"replacement-character root")
-        invitation = host.run("invite", "--allow", "file.read", "--root", b"/home/test/grant-\xff").stdout
-        client.run("pair", "owner-root", data=invitation)
-        client.run("cp", "owner-root:marker", "owner-root-marker")
-        e.require((client.home / "owner-root-marker").read_bytes() == b"replacement-character root",
-                  "baseline host owner did not select different root")
-        print("Unchanged owner entry: shhd invite with malformed --root selected the different U+FFFD directory")
+        print("Baseline: shhd invite with malformed --root granted the different U+FFFD directory")
         return
 
     result_path = client.home / "result"
@@ -130,12 +140,19 @@ def cases(host, client, share, sock, baseline):
         for words in rejected:
             outcome = client.run(*words, expected=255, fds=(fd,))
             e.require(outcome.stdout == b"" and outcome.stderr == ERROR, "missing local UTF-8 refusal")
+    refused = host.run("invite", "--allow", "file.read", "--root", bad_root, expected=255)
+    e.require(refused.stdout == b"" and refused.stderr == OWNER_ERROR, "invalid root issued an invitation")
+    for key, value in (("--root", ""), ("--", "/home/test/share")):
+        refused = host.run("invite", "--allow", "file.read", key, value, expected=255)
+        e.require(refused.stdout == b"" and b"invalid grant options" in refused.stderr,
+                  "the owner entry changed empty or -- option handling")
     e.require(client_udp(sock) == 0, "rejected argv emitted an outbound UDP packet")
     e.require(result_path.read_bytes() == b"untouched", "invalid argv wrote an SHH command result")
     e.require(snapshot(host.home) == before_host and snapshot(client.home) == before_client,
               "invalid argv changed host or client saved state")
     print("Well-formed Unicode, literal U+FFFD, spaces, empty argv, --, import and its literal alias passed")
     print("Malformed direct, shell, tool, copy, comparison and import refused locally")
+    print("Owner invite refused a malformed root; a Unicode root with spaces and -- still selected the exact directory")
     print("No sign-in packets, remote effects, result writes or saved-state changes on refusal")
 
 
