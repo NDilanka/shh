@@ -27,6 +27,11 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
+#ifdef __linux__
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -2336,6 +2341,89 @@ uint64_t blood_quic_conn_expiry(void *ptr) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->conn) return UINT64_MAX;
     return ngtcp2_conn_get_expiry2(c->conn);
+}
+
+uint32_t blood_quic_has_events(void *ptr) {
+    const bq_conn *c = ptr;
+    return c && c->ev_len != 0;
+}
+
+uint32_t blood_quic_address_check_active(void *ptr) {
+    const bq_conn *c = ptr;
+    if (!c || !c->conn) return 0;
+    if (c->silent || c->held_since || c->writable_head || c->blocked_head || c->dgram_tx_head ||
+        !ngtcp2_path_eq(ngtcp2_conn_get_path2(c->conn), &c->validated.path)) return 1;
+    ngtcp2_conn_info info;
+    ngtcp2_conn_get_conn_info2(c->conn, &info);
+    return info.bytes_in_flight != 0;
+}
+
+int32_t blood_quic_address_open(void) {
+#ifdef __linux__
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) return -1;
+    struct sockaddr_nl local = {
+        .nl_family = AF_NETLINK,
+        .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_LINK,
+    };
+    if (bind(fd, (const struct sockaddr *)&local, sizeof(local)) == 0) return fd;
+    close(fd);
+#endif
+    return -1;
+}
+
+void blood_quic_address_close(int32_t fd) {
+#ifdef __linux__
+    if (fd >= 0) close(fd);
+#else
+    (void)fd;
+#endif
+}
+
+/* Notifications carry no routing authority. Report only a hint or lost coverage. */
+int32_t blood_quic_address_drain(int32_t fd) {
+#ifdef __linux__
+    int32_t changed = 0;
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        uint8_t buffer[16384];
+        struct sockaddr_nl sender = {0};
+        struct iovec iov = { .iov_base = buffer, .iov_len = sizeof(buffer) };
+        struct msghdr msg = { .msg_name = &sender, .msg_namelen = sizeof(sender), .msg_iov = &iov, .msg_iovlen = 1 };
+        ssize_t got = recvmsg(fd, &msg, MSG_DONTWAIT);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return (errno == EAGAIN || errno == EWOULDBLOCK) ? changed : -1;
+        }
+        if (msg.msg_namelen < sizeof(sender) || sender.nl_family != AF_NETLINK || sender.nl_pid != 0) continue;
+        if (got == 0 || (msg.msg_flags & MSG_TRUNC)) return -1;
+        for (size_t at = 0; at < (size_t)got;) {
+            size_t remaining = (size_t)got - at;
+            struct nlmsghdr header;
+            if (remaining < sizeof(header)) return -1;
+            memcpy(&header, buffer + at, sizeof(header));
+            if (header.nlmsg_len < sizeof(header) || header.nlmsg_len > remaining) return -1;
+            switch (header.nlmsg_type) {
+            case NLMSG_ERROR:
+            case NLMSG_OVERRUN:
+                return -1;
+            case RTM_NEWADDR:
+            case RTM_DELADDR:
+            case RTM_NEWROUTE:
+            case RTM_DELROUTE:
+            case RTM_NEWLINK:
+            case RTM_DELLINK:
+                changed = 1;
+                break;
+            }
+            if (header.nlmsg_len == remaining) break;
+            at += NLMSG_ALIGN(header.nlmsg_len);
+        }
+    }
+    return changed;
+#else
+    (void)fd;
+    return -1;
+#endif
 }
 
 int32_t blood_quic_conn_handle_expiry(void *ptr, uint64_t now_ns) {
