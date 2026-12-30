@@ -23,11 +23,11 @@ pub shareable extern service Posix {
     priv fn poll(@ptr mut fds: [Event], count: u64, millis: i32) -> i32 fails { std.os.Errno } = "poll"
     priv fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
     priv fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
-    priv fn socket(port: u16, path: [u8], listen: bool, mut bound: u16, mut inode: u64) -> i32 = "shh_forward_socket"
+    priv fn socket(port: u16, path: [u8], listen: bool, mut bound: u16, mut inode: u64, mut directory: i32) -> i32 = "shh_forward_socket"
     priv fn accept(fd: i32) -> i32 fails { std.os.Errno } = "shh_forward_accept"
     priv fn connected(fd: i32) -> bool = "shh_forward_connected"
     priv fn abort(fd: i32) = "shh_forward_abort"
-    priv fn unlink(path: [u8], inode: u64) -> bool = "shh_forward_unlink"
+    priv fn unlink(path: [u8], inode: u64, directory: i32) -> bool = "shh_forward_unlink"
     priv fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
 }
 

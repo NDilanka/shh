@@ -37,6 +37,12 @@ pub fn route(flag: str, value: str) -> Route fails { Error } {
     result
 }
 
+pub fn unix_route(flag: str, spec: str) -> Route fails { Error } {
+    let result = route(flag, spec)?
+    if result.listener.path.is_empty() || result.destination.path.is_empty() { fail .InvalidCommand }
+    result
+}
+
 pub struct Route {
     pub listener: Endpoint
     pub destination: Endpoint
@@ -99,6 +105,7 @@ pub struct Listener {
     priv fd: i32 = -1
     priv port: u16 = 0
     priv inode: u64 = 0
+    priv directory: i32 = -1
     priv path: Vec<u8>
 }
 
@@ -106,14 +113,16 @@ pub fn Listener.open(ep: Endpoint) -> Listener needs { Posix } fails { Error } {
     let path = ep.name()
     let port: u16 = 0
     let inode: u64 = 0
-    let fd = Posix.socket(ep.port, path, true, mut port, mut inode)
+    let directory: i32 = -1
+    let fd = Posix.socket(ep.port, path, true, mut port, mut inode, mut directory)
     if fd < 0 { fail .Io }
-    Listener { fd, port, inode, path: move path }
+    Listener { fd, port, inode, directory, path: move path }
 }
 
 pub fn Listener.close(mut l: Listener) needs { Posix } {
+    if l.inode != 0 { let _ = Posix.unlink(l.path, l.inode, l.directory) }
     close_fd(mut l.fd)
-    if l.inode != 0 { let _ = Posix.unlink(l.path, l.inode) }
+    close_fd(mut l.directory)
     l.inode = 0
 }
 

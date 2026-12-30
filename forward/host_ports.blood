@@ -177,8 +177,10 @@ pub fn HostPorts.stop(mut h: HostPorts) -> bool needs { Posix } {
     if h.attached { h.detach() }
     // On Linux close releases the sole descriptor even on EINTR. Never retry
     // an fd number that could since have been reused. Path cleanup can retry.
+    let unlinked = h.listener.inode == 0 || Posix.unlink(h.listener.path, h.listener.inode, h.listener.directory)
     close_fd(mut h.listener.fd)
-    if h.listener.inode != 0 && !Posix.unlink(h.listener.path, h.listener.inode) { return false }
+    if !unlinked { return false }
+    close_fd(mut h.listener.directory)
     h.listener.inode = 0
     let _ = Posix.add(LISTENER_POOL, -1)
     h.stopped = true

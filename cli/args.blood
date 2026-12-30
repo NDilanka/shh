@@ -11,6 +11,7 @@ priv enum Action {
     Copy { source: str, destination: str }
     CheckCopy(files.Plan)
     Forward(str)
+    UnixForward(forward.Route)
 }
 
 priv struct Command {
@@ -95,8 +96,16 @@ priv fn parse(args: Vec<str>) -> Option<Command> {
             return .Some(Command { host: move host, action: .Status(args[2].clone()) })
         }
     }
-    if at == 0 && args.len() == 4 && args[0] == "-N" && args[1] == "-L" && alias(args[3]) {
-        return .Some(Command { host: args[3].clone(), action: .Forward(args[2].clone()) })
+    if at == 0 && args[0] == "-N" && args.len() == 4 && (args[1] == "-L" || args[1] == "-R") { at += 1 }
+    if args.len() == at + 3 && (args[at] == "-L" || args[at] == "-R") && alias(args[at + 2]) &&
+        fd < 0 && id.is_empty() {
+        let spec = args[at + 1]
+        if (try forward.unix_route(args[at], spec)) is .Ok(route) {
+            return .Some(Command { host: args[at + 2].clone(), action: .UnixForward(move route) })
+        }
+        if at == 1 && args[0] == "-N" && args[at] == "-L" && !spec.contains("/") {
+            return .Some(Command { host: args[at + 2].clone(), action: .Forward(spec.clone()) })
+        }
     }
     if at >= args.len() || !alias(args[at]) { return .None }
     let host = args[at].clone()

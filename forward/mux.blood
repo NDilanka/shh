@@ -53,7 +53,8 @@ pub fn Slot.connect(mut s: Slot, route: Route, ports: Vec<u16>, port: u16) needs
     }
     let ignored: u16 = 0
     let inode: u64 = 0
-    s.fd = Posix.socket(dest.port, dest.name(), false, mut ignored, mut inode)
+    let directory: i32 = -1
+    s.fd = Posix.socket(dest.port, dest.name(), false, mut ignored, mut inode, mut directory)
     if s.fd < 0 { s.end() } else { s.phase = .Dial }
 }
 
