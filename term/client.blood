@@ -21,13 +21,13 @@ priv struct ClientState {
 }
 
 pub fn Client.start(mode: Mode, session: str) -> Client
-    needs { Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } fails { std.sys.IoError } {
+    needs { Tty, std.os.Libc, winconsole.Native } fails { std.sys.IoError } {
     if (mode == .Create && !session.is_empty()) || (mode != .Create && !valid_id(session)) { fail std.sys.io(.Invalid, "terminal session") }
     let console = console_open(mode)?
     Client { state: ClientState { mode, session: session.clone() }, console: move console }
 }
 
-pub fn Client.close(move c: Client) needs { Sys, Tty, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn Client.close(move c: Client) needs { Sys, Tty, std.sys.Stdio, std.os.Libc, winconsole.Native } {
     let Client { state, console } = move c
     if !console_close(move console) { std.sys.Stdio.eprintln("shh: terminal reset or restoration failed") }
     if !state.typed.is_empty() {

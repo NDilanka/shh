@@ -7,25 +7,28 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     defer a.close()
     if (try a.set_nonblocking(true)).is_err() { b.close(); return 32 }
     let alternate = mode.starts_with("alt-")
-    if mode == "idle" {
+    if mode == "idle" || mode == "idle-before" {
         defer b.close()
-        // A newly attached conhost can send a focus report even without a key press.
-        if !c.write(b"\x1b[?1004l") { return 31 }
-        let settle = std.perf.now_ns() + 100000000
-        while std.perf.now_ns() < settle {
-            let discarded = std.bytes.Bytes.new()
-            let ready = c.poll(a.borrow(), 5, 20)
-            if ready < 0 || ready & 1 != 0 { return 31 }
-            if ready & 4 != 0 {
-                let _ = c.read(mut discarded)
-                let bytes = discarded.view_of()
-                let at = 0u64
-                while at + 3 <= bytes.len() && (bytes[at..at + 3].eq(b"\x1b[I") || bytes[at..at + 3].eq(b"\x1b[O")) {
-                    at += 3
+        if mode == "idle-before" {
+            // Only the historical adapter must disable its startup focus mode.
+            if !c.write(b"\x1b[?1004l") { return 31 }
+            let settle = std.perf.now_ns() + 100000000
+            while std.perf.now_ns() < settle {
+                let discarded = std.bytes.Bytes.new()
+                let ready = c.poll(a.borrow(), 5, 20)
+                if ready < 0 || ready & 1 != 0 { return 31 }
+                if ready & 4 != 0 {
+                    let _ = c.read(mut discarded)
+                    let bytes = discarded.view_of()
+                    let at = 0u64
+                    while at + 3 <= bytes.len() && (bytes[at..at + 3].eq(b"\x1b[I") || bytes[at..at + 3].eq(b"\x1b[O")) {
+                        at += 3
+                    }
+                    if at != bytes.len() { return 31 }
                 }
-                if at != bytes.len() { return 31 }
             }
         }
+        if mode == "idle" { std.sys.Stdio.eprintln("waiting") }
         let end = std.perf.now_ns() + 10000000000
         let returns = 0u64
         let early = 0u64
@@ -45,8 +48,7 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
         return 0
     }
     if alternate {
-        // Host.open_options has already selected the alternate screen.
-        if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { b.close(); return 17 }
+        if !c.write(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { b.close(); return 17 }
         let initial = c.size()
         std.sys.Stdio.eprintln("ready")
         let resized = false
@@ -89,9 +91,7 @@ priv fn exercise(mut c: winconsole.Console, mode: str) -> u8
     a.finish()?
     if winconsole.socket_poll(b.borrow(), 1, 2000) != 1 || b.read(mut got, 1)? != 0 { return 16 }
     if alternate { return 0 }
-    // Like a fresh shell picture, leave the host's alternate buffer before
-    // resizing the main console viewport.
-    if !c.write(b"\x1b[?1049l\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
+    if !c.write(b"\x1b[2J\x1b[H\x1b[31mR\x1b[0m") { return 17 }
     let size = c.size()
     std.sys.Stdio.eprintln("ready")
     let keys = std.bytes.Bytes.new()
