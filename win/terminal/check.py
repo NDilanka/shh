@@ -5,9 +5,11 @@ import io
 import msvcrt
 import os
 from queue import Queue, Empty
+import re
 import subprocess
 import sys
 from threading import Thread
+import time
 
 
 class Point(ctypes.Structure):
@@ -52,6 +54,40 @@ def flags(file):
     value = w.DWORD()
     assert kernel.GetConsoleMode(handle(file), ctypes.byref(value))
     return value.value
+
+
+def mode_readback(source, screen, phase):
+    inp, out = handle(source), handle(screen)
+    original = flags(screen)
+    query = "\x1b[?1004$p\x1b[?2004$p"
+    count = w.DWORD()
+    assert kernel.SetConsoleMode(out, original | 5)
+    try:
+        assert kernel.WriteConsoleW(out, query, len(query), ctypes.byref(count), None)
+        assert count.value == len(query)
+    finally:
+        assert kernel.SetConsoleMode(out, original)
+    replies = ""
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        assert kernel.GetNumberOfConsoleInputEvents(inp, ctypes.byref(count))
+        if count.value:
+            batch = (Event * min(count.value, 64))()
+            assert kernel.ReadConsoleInputW(inp, batch, len(batch), ctypes.byref(count))
+            replies += "".join(e.char for e in batch[:count.value] if e.type == 1 and e.down)
+            modes = dict(re.findall(r"\x1b\[\?(1004|2004);([0-4])\$y", replies))
+            if len(modes) == 2:
+                print(f"{phase}: focus={modes['1004']} paste={modes['2004']}", flush=True)
+                return
+        time.sleep(0.01)
+    raise AssertionError(f"{phase}: incomplete mode readback {replies.encode('utf-8').hex()}")
+
+
+def report_window_visibility():
+    kernel.GetConsoleWindow.restype = w.HWND
+    hwnd = kernel.GetConsoleWindow()
+    visible = bool(hwnd and ctypes.windll.user32.IsWindowVisible(w.HWND(hwnd)))
+    print(f"private console has a visible window: {visible}", flush=True)
 
 
 def probe_line(proc, phase):
@@ -126,22 +162,29 @@ def run(exe, mode, expected):
 
         before = state()
         assert before[0] & 4 and kernel.FlushConsoleInputBuffer(handle(source))
+        if mode == "modes":
+            report_window_visibility()
+            mode_readback(source, out, "before SHH")
         alternate = mode.startswith("alt-")
         if alternate:
             snapshot = main_snapshot(out, seed=True)
         proc = subprocess.Popen([exe, mode], stdin=source, stdout=out, stderr=subprocess.PIPE)
         try:
             if mode == "modes":
-                for label in ("on", "off", "on", "reattach"):
+                for label in ("initial", "on", "off", "on", "reattach"):
                     report = probe_line(proc, "remote console modes")
                     assert report == f"modes {label}".encode(), (label, report, proc.poll())
                     text = "one\r\ntwo\r\n"
-                    if label == "off":
-                        keyboard(source, text + "\x1b[I")
+                    if label in ("initial", "off"):
+                        keyboard(source, text + "\x1b[I!")
                     else:
-                        keyboard(source, "\x1b[I\x1b[200~" + text + "\x1b[201~")
+                        keyboard(source, "\x1b[I\x1b[200~" + text + "\x1b[201~!")
+                    report = probe_line(proc, "native mode readback")
+                    assert report.startswith(f"modes readback {label} ".encode()), report
+                    print(report.decode("ascii"), flush=True)
                 assert proc.wait(timeout=10) == expected, (mode, proc.returncode, proc.stderr.read())
                 assert state() == before, (mode, "mode or code page not restored")
+                mode_readback(source, out, "after SHH")
                 return
             if mode != "reset":
                 assert probe_line(proc, "initial paint") == b"ready", proc.poll()
@@ -207,6 +250,8 @@ def check(exe, normal_repeats=1, standalone=False):
             p = subprocess.run([sys.executable, __file__, exe, case, str(code)], timeout=25,
                                creationflags=subprocess.CREATE_NEW_CONSOLE, capture_output=True)
             assert p.returncode == 0, (case, attempt, p.stderr.decode(errors="replace"))
+            if case == "modes":
+                print(p.stdout.decode("ascii"), end="", flush=True)
             if attempt % 25 == 0:
                 print(f"{case} passed {attempt}/{count} fresh consoles", flush=True)
         print(case, "passed with original console modes and code pages")

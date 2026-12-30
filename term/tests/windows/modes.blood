@@ -5,9 +5,10 @@ priv fn mode_input(mut s: link.Stream, offset: u64, cursor: u64, on: bool, label
     let frames = std.bytes.Bytes.new()
     let keys = std.bytes.Bytes.new()
     let painted = false
-    let expected = if on { "\x1b[200~one\r\ntwo\r\n\x1b[201~" } else { "one\r\ntwo\r\n\x1b[I" }
+    let expected = if on { "\x1b[200~one\r\ntwo\r\n\x1b[201~!" } else { "one\r\ntwo\r\n\x1b[I!" }
     let setting = if on { "1" } else { "2" }
-    let focus_mode = "\x1b[?1004;$setting\x24y"
+    let focus_on = b"\x1b[?1004;1\x24y"
+    let focus_off = b"\x1b[?1004;2\x24y"
     let paste_mode = "\x1b[?2004;$setting\x24y"
     loop {
         if s.read(mut frames, 4096)? == 0 { return .None }
@@ -31,14 +32,17 @@ priv fn mode_input(mut s: link.Stream, offset: u64, cursor: u64, on: bool, label
             frames.consume(13 + n)
         }
         let start = 0u64
-        let focus_reply = false
+        let focus = 0u8
         let paste_reply = false
         let focus_event = false
         while keys.len() > start {
             let bytes = keys.view_of()[start..keys.len()]
-            if !focus_reply && bytes.starts_with(focus_mode) {
-                focus_reply = true
-                start += focus_mode.len()
+            if focus == 0 && bytes.starts_with(focus_on) {
+                focus = 1
+                start += focus_on.len()
+            } else if focus == 0 && bytes.starts_with(focus_off) {
+                focus = 2
+                start += focus_off.len()
             } else if !paste_reply && bytes.starts_with(paste_mode) {
                 paste_reply = true
                 start += paste_mode.len()
@@ -47,8 +51,10 @@ priv fn mode_input(mut s: link.Stream, offset: u64, cursor: u64, on: bool, label
                 start += 3
             } else { break }
         }
-        if painted && keys.len() - start >= expected.len() {
-            if focus_reply && paste_reply && (!on || focus_event) && keys.view_of()[start..keys.len()].eq(expected) {
+        if painted && keys.view_of().ends_with(b"!") {
+            if focus != 0 && paste_reply && (!on || (focus == 1 && focus_event))
+                && keys.view_of()[start..keys.len()].eq(expected) {
+                std.sys.Stdio.eprintln("modes readback $label focus=$focus paste=$setting")
                 return .Some(offset + keys.len())
             }
             std.sys.Stdio.eprintln("unexpected mode input $label: ${std.enc.hex_str(keys.view_of())}")
@@ -65,12 +71,13 @@ priv fn modes_peer(move s: link.Stream, resumed: bool, progress: std.sync.Atomic
     let offset = progress.load(.Acquire)
     let cursor = 0u64
     record(mut response, 16, offset, b"0123456789abcdefjob")
-    let phases = if resumed { 1u64 } else { 3u64 }
+    let phases = if resumed { 1u64 } else { 4u64 }
     for i in 0..phases {
-        let on = i != 1
-        let modes = if on { "\x1b[?1004h\x1b[?2004h" } else { "\x1b[?1004l\x1b[?2004l" }
+        let initial = !resumed && i == 0
+        let on = resumed || i == 1 || i == 3
+        let modes = if initial { "" } else if on { "\x1b[?1004h\x1b[?2004h" } else { "\x1b[?1004l\x1b[?2004l" }
         let output = "$modes\x1b[?1004\x24p\x1b[?2004\x24p\x1b[H\x1b[31mR\x1b[0m"
-        let label = if resumed { "reattach" } else if on { "on" } else { "off" }
+        let label = if resumed { "reattach" } else if initial { "initial" } else if on { "on" } else { "off" }
         cursor = if i == 0 { 0 } else { cursor + output.len() }
         record(mut response, if i == 0 { 17 } else { 18 }, cursor, output)
         s.send(response.view_of())?
