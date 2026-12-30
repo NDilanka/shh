@@ -163,6 +163,35 @@ uint64_t shh_term_size(int32_t fd) {
     return ((uint64_t)size.ws_row << 16) | size.ws_col;
 }
 
+static int resize_pipe[2] = {-1, -1};
+static int resize_hook;
+static struct sigaction resize_previous;
+
+static void on_resize(int sig) {
+    (void)sig;
+    int saved = errno;
+    const uint8_t pulse = 1;
+    ssize_t ignored = write(resize_pipe[1], &pulse, 1);
+    (void)ignored;
+    errno = saved;
+}
+
+int32_t shh_term_resize_fd(void) {
+    return resize_hook ? resize_pipe[0] : -1;
+}
+
+static void start_resize_watch(void) {
+    sigset_t blocked;
+    if (pthread_sigmask(SIG_SETMASK, NULL, &blocked) != 0 || sigismember(&blocked, SIGWINCH) ||
+        sigaction(SIGWINCH, NULL, &resize_previous) || resize_previous.sa_handler != SIG_DFL) return;
+    // Keep these two CLOEXEC descriptors for the process lifetime: an
+    // in-flight handler may still write after the old disposition is restored.
+    if (resize_pipe[0] < 0 && pipe2(resize_pipe, O_NONBLOCK | O_CLOEXEC)) return;
+    struct sigaction action = {.sa_handler = on_resize};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGWINCH, &action, NULL) == 0) resize_hook = 1;
+}
+
 // A separate file description avoids changing O_NONBLOCK in the invoking shell.
 // A guard retains only the tty and a pipe: even SIGKILL closes the write end.
 static int guard_pipe = -1;
@@ -198,6 +227,7 @@ static int raw_tty(const char *path, const uint8_t *reset, uint64_t len) {
         return -1;
     }
     guard_pipe = fds[1];
+    start_resize_watch();
     return tty;
 }
 
@@ -213,6 +243,10 @@ int32_t shh_term_raw_input(void) {
 }
 
 int32_t shh_term_restore(void) {
+    if (resize_hook) {
+        sigaction(SIGWINCH, &resize_previous, NULL);
+        resize_hook = 0;
+    }
     close(guard_pipe);
     guard_pipe = -1;
     int status;
