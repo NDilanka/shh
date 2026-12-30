@@ -30,6 +30,7 @@ class Probe(unittest.TestCase):
     def call(self, operation, expected=0, data=b"", root=None):
         p = subprocess.run([EXE, operation, root or self.root], input=data, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, expected, (operation, p.returncode, p.stderr))
+        return p
 
     @contextmanager
     def held(self, operation):
@@ -125,7 +126,8 @@ class Probe(unittest.TestCase):
 
     def test_deny_delete_reader(self):
         with self.reader(3) as reader:
-            self.call("replace", 62)
+            denied = self.call("replace", 62)
+            print(denied.stderr.decode("ascii").strip(), flush=True)
             self.assertEqual(reader.read(), b"old")
             self.assertEqual(self.target.read_bytes(), b"old")
             self.assertEqual(self.stage.read_bytes(), NEW)
