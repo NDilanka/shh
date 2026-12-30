@@ -27,23 +27,38 @@ func exercise(ch ssh.Channel) error {
 			}
 			controls = "\x1b[?1004" + suffix + "\x1b[?2004" + suffix
 		}
-		if _, err := fmt.Fprintf(ch, "%s\x1b[H%d", controls, i); err != nil {
+		if _, err := fmt.Fprintf(ch, "%s\x1b[?1004$p\x1b[?2004$p\x1b[H%d", controls, i); err != nil {
 			return err
 		}
 		got, err := in.ReadBytes('!')
 		if err != nil {
 			return fmt.Errorf("phase %d: read input (%x): %w", i, got, err)
 		}
+		mode := 2
+		if enabled {
+			mode = 1
+		}
+		focus := []byte(fmt.Sprintf("\x1b[?1004;%d$y", mode))
+		paste := []byte(fmt.Sprintf("\x1b[?2004;%d$y", mode))
+		focusReply, pasteReply, report := false, false, false
+		for {
+			switch {
+			case !focusReply && bytes.HasPrefix(got, focus):
+				got, focusReply = got[len(focus):], true
+			case !pasteReply && bytes.HasPrefix(got, paste):
+				got, pasteReply = got[len(paste):], true
+			case enabled && (bytes.HasPrefix(got, []byte("\x1b[I")) || bytes.HasPrefix(got, []byte("\x1b[O"))):
+				got, report = got[3:], true
+			default:
+				goto validated
+			}
+		}
+	validated:
+		if !focusReply || !pasteReply || (enabled && !report) {
+			return fmt.Errorf("phase %d: missing terminal mode reply or focus report, remaining input %x", i, got)
+		}
 		want := []byte("one\r\ntwo\r\n\x1b[I!")
 		if enabled {
-			var reports int
-			for bytes.HasPrefix(got, []byte("\x1b[I")) || bytes.HasPrefix(got, []byte("\x1b[O")) {
-				got = got[3:]
-				reports++
-			}
-			if reports == 0 {
-				return fmt.Errorf("phase %d: no focus report forwarded", i)
-			}
 			want = []byte("\x1b[200~one\r\ntwo\r\n\x1b[201~!")
 		}
 		if !bytes.Equal(got, want) {
