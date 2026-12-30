@@ -27,6 +27,18 @@ test "literal argv, shell string and command receipts are separate" {
     }
 }
 
+test "Unix forwarding accepts only exact filesystem endpoints in either direction" {
+    assert parse(["-L", "/private/client:/private/host", "target"]) is
+        .Some(Command { action: .UnixForward(route), .. }) && !route.reverse
+    assert parse(["-N", "-R", "/private/host:/private/client", "target"]) is
+        .Some(Command { action: .UnixForward(route), .. }) && route.reverse
+    assert parse(["-N", "-L", "9000:127.0.0.1:8000", "target"]) is .Some(Command { action: .Forward(_), .. })
+    assert parse(["-L", "/private/client:localhost:8000", "target"]).is_none()
+    assert parse(["-R", "/private/../client:/private/host", "target"]).is_none()
+    assert parse(["-N", "-L", "9000:/private/host", "target"]).is_none()
+    assert parse(["-R", "abstract:abstract", "target"]).is_none()
+}
+
 test "exactly one copy endpoint is remote" {
     assert parse(["cp", "./a:b", "box:"]) is .Some(Command { host, .. }) && host == "box"
     assert parse(["cp", "box:file", "./out"]) is .Some(Command { host, .. }) && host == "box"

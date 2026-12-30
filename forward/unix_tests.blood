@@ -1,0 +1,24 @@
+namespace forward
+
+test "a Unix route checks the exact paths and both current direction rights" {
+    provide { std.sys.Host } {
+        for flag in ["-L", "-R"] {
+            let configured = unix_route(flag, "/private/source:/private/destination")?
+            let wrong_path = unix_route(flag, "/private/source:/private/neighbor")?
+            let direction = if flag == "-L" { "forward.local" } else { "forward.reverse" }
+            let other = if flag == "-L" { "forward.reverse" } else { "forward.local" }
+            let principal = link.Principal { device: "peer", generation: 1, rights: ["forward.unix", direction.clone()] }
+            let (client, host) = link.pair()?
+            defer client.close()
+            defer host.close()
+            client.open(configured.kind(), configured.params()?)?
+            let request = host.request(principal)?
+            assert configured.allowed(request) && !wrong_path.allowed(request)
+            let refreshed = request.clone()
+            refreshed.principal.rights = ["forward.unix", other]
+            assert !configured.allowed(refreshed)
+            refreshed.principal.rights = [direction]
+            assert !configured.allowed(refreshed)
+        }
+    }
+}
