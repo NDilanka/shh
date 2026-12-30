@@ -1,0 +1,39 @@
+namespace remote
+
+@derive(std.Json)
+priv struct WorkerRow {
+    priv terminal: str
+    priv state: str
+    priv control: Option<u32> = .None
+    priv records: Option<u32> = .None
+    priv program: Option<str> = .None
+    priv file_device: Option<u64> = .None
+    priv file_inode: Option<u64> = .None
+    priv compatible: Option<bool> = .None
+}
+
+priv fn inspect_registered_workers(root: str) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, term.Sys }
+    fails { std.os.Errno, std.sys.IoError } {
+    let lock = std.os.open("$root/registry.lock", std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move lock)
+    let st = lock.fstat()?
+    if std.sys.stat_mode(st) != 0x8180 || std.sys.stat_nlink(st) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail std.sys.io(.Invalid, "terminal registry lock")
+    }
+    std.os.flock(lock, .Shared)?
+    for entry in std.sys.Fs.list("$root/sessions")? {
+        if !hex_id(entry.name, 32) { fail std.sys.io(.Invalid, "terminal ID") }
+        let worker: Option<link.Worker> = try registered(root, entry.name)
+        let info: term.WorkerInspection = if worker is .Some(w) { term.inspect_worker(w) } else { .Unknown { records: .None } }
+        let row: WorkerRow = match info {
+            .Live { versions, program, file_device, file_inode } => WorkerRow {
+                terminal: entry.name.clone(), state: "live", control: .Some(versions.control), records: .Some(versions.records),
+                program: .Some(program.clone()), file_device: .Some(file_device), file_inode: .Some(file_inode),
+                compatible: .Some(term.worker_compatible(versions)),
+            },
+            .Unknown { records } => WorkerRow { terminal: entry.name.clone(), state: "unknown", records },
+        }
+        std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
+    }
+}
