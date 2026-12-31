@@ -1,0 +1,80 @@
+namespace shh
+
+priv fn file_mode(st: std.sys.Stat) -> str {
+    "0${st.mode / 64 % 8}${st.mode / 8 % 8}${st.mode % 8}"
+}
+
+priv fn children(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    if dir != "" {
+        let list = std.sys.Fs.list_lossless(dir)?
+        if list.invalid.len() != 0 { fail std.Malformed { at: 0 } }
+        for e in list.entries { names.push(e.name.clone()) }
+        names.sort()
+    }
+    names
+}
+
+priv struct Comparison {
+    priv before: str
+    priv after: str
+    priv prefix: str = ""
+    priv run: str = ""
+}
+
+priv fn compare_trees(c: Comparison, mut rows: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unavailable } {
+    let before = c.before
+    let after = c.after
+    let prefix = c.prefix
+    let a = children(before)?
+    let b = children(after)?
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() || j < b.len() {
+        let existed = j == b.len() || i < a.len() && a[i] <= b[j]
+        let present = i == a.len() || j < b.len() && b[j] <= a[i]
+        let name = if existed { a[i].clone() } else { b[j].clone() }
+        let path = "$prefix$name"
+        let old = "$before/$name"
+        let new = "$after/$name"
+        let left = if existed { std.sys.Fs.stat(old)? } else { std.sys.Fs.stat(new)? }
+        let right = if present { std.sys.Fs.stat(new)? } else { left }
+        let change = if !present { "Removed" } else if !existed { "Added" }
+            else if left.kind != right.kind { "Replaced" }
+            else if left.kind is .File && left.file_id() != right.file_id() { "Changed" }
+            else if left.kind is .Symlink && std.sys.Fs.read_link(old)? != std.sys.Fs.read_link(new)? { "Retargeted" }
+            else if left.mode != right.mode { "Mode" } else { "" }
+        if change != "" {
+            let from = if existed { file_mode(left) } else { "" }
+            let to = if present { file_mode(right) } else { "" }
+            rows.push("$change\t$from\t$to\t${std.enc.hex_str(path)}\n")
+            if rows.len() > 49152 {
+                if c.run != "" { put("${c.run}/preview", "large-changes")? }
+                fail Unavailable {}
+            }
+        }
+        let prior = if existed && left.kind is .Dir { old.clone() } else { "" }
+        let latest = if present && right.kind is .Dir { new.clone() } else { "" }
+        if prior != "" || latest != "" {
+            compare_trees(Comparison { before: prior, after: latest, prefix: "$path/", run: c.run.clone() }, mut rows)?
+        }
+        if existed { i += 1 }
+        if present { j += 1 }
+    }
+}
+
+priv fn project_summary(run: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Unavailable } {
+    let dir = std.sys.Fs.resolve("$run/workspace")?
+    let n = if std.sys.Fs.exists("$run/resume")? { 2u64 } else { 1u64 }
+    let before = tree_path(dir, n)?
+    let after = std.sys.Fs.resolve("$run/output")?
+    if tree_path(dir, n+1)? != after { fail Unavailable {} }
+    let rows = ""
+    let from = file_mode(std.sys.Fs.stat(before)?)
+    let to = file_mode(std.sys.Fs.stat(after)?)
+    if from != to { rows.push("Mode\t$from\t$to\t2e\n") }
+    compare_trees(Comparison { before, after, run: run.clone() }, mut rows)?
+    rows
+}

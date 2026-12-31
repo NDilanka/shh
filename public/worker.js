@@ -1,9 +1,23 @@
-const shell = 'shh-local-3';
-const assets = ['/','/browser.js','/device.js','/style.css','/decisions.wasm','/fonts/inter.woff2'];
-self.addEventListener('install', e => e.waitUntil(caches.open(shell).then(c => c.addAll(assets))));
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-self.addEventListener('fetch', e => {
-  const u = new URL(e.request.url);
-  if (e.request.method === 'GET' && u.origin === self.location.origin && assets.includes(u.pathname))
-    e.respondWith(caches.open(shell).then(c => c.match(u.pathname)));
+// The host defines shell and assets.
+addEventListener('install', event => {
+  const requests = Object.entries(assets).map(([path, integrity]) =>
+    new Request(path, {integrity, credentials:'omit', cache:'no-store', redirect:'error'}));
+  event.waitUntil(caches.open(shell).then(cache => cache.addAll(requests)));
+});
+
+// Let open tabs keep their installed version.
+addEventListener('activate', event => event.waitUntil((async () => {
+  await clients.claim();
+  for (const key of await caches.keys()) {
+    if (key !== shell && (key.startsWith('shh-shell-') || /^shh-local-\d+$/.test(key)))
+      await caches.delete(key);
+  }
+})()));
+
+addEventListener('fetch', event => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== 'GET' || url.origin !== location.origin || url.search) return;
+  const path = url.pathname === '/' || url.pathname === '/index.html' ? '/shell.html' : url.pathname;
+  if (Object.hasOwn(assets, path))
+    event.respondWith(caches.open(shell).then(cache => cache.match(path)));
 });

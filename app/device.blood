@@ -16,32 +16,48 @@ priv fn escape(text: str) -> str {
 }
 
 priv fn show_hex(hex: str) -> str fails { std.Malformed, Invalid } {
-    escape(plain(hex)?)
+    visible(plain(hex)?, false)
 }
 
-priv fn show_files(rows: Vec<str>, start: u64) -> str fails { std.Malformed, Invalid } {
+priv fn show_files(rows: Vec<str>, start: u64, modes: bool) -> str fails { std.Malformed, Invalid } {
     if rows.len() <= start || rows[rows.len() - 1] != "" { fail Invalid {} }
     let html = ""
+    let links: Vec<str> = []
+    let files = 0u64
     for i in start..rows.len() - 1 {
         let f = rows[i].split("\t")
-        if f.len() == 4 && f[0] == "F" {
-            let path = show_hex(f[2])?
-            let text = show_hex(f[3])?
-            html.push("<div class='file'><label>$path <small>${escape(f[1])}</small></label><code>$text</code></div>")
-        } else if f.len() == 3 && f[0] == "D" {
-            html.push("<label>${show_hex(f[2])?}/ <small>${escape(f[1])}</small></label>")
-        } else { fail Invalid {} }
+        let is_file = f.len() == 4 && f[0] == "F"
+        if !is_file && !(f.len() == 3 && f[0] == "D") { fail Invalid {} }
+        let name = plain(f[2])?
+        let label = "${display(name, false, if modes { 0u8 } else { 2u8 })}${if is_file { "" } else { "/" }}"
+        let heading = if modes { "<label>$label <small>${escape(f[1])}</small></label>" }
+            else { "<h3 id='edit${links.len()}' tabindex='-1'>$label</h3>" }
+        if !modes { links.push(file_pick(links.len(), label, "")) }
+        if is_file {
+            files += 1
+            let text = visible(plain(f[3])?, true)
+            html.push("<div class='file'>$heading<code>$text</code></div>")
+        } else { html.push(heading) }
     }
-    html
+    if modes { return html }
+    let folders = links.len() - files
+    let title = "${files} ${if files == 1 { "file" } else { "files" }}${if folders == 0 { "" } else if folders == 1 { ", 1 folder" } else { ", $folders folders" }}"
+    "<p>First request. There's no earlier run to compare with.</p><h2>$title</h2>${file_links(links, "Workspace files", if folders == 0 { "files" } else { "entries" })}$html"
 }
 
 priv struct Review {
     priv slot: str
     priv directory: str
     priv command: str
+    priv raw_command: str
     priv revision: str
+    priv overview: str
     priv files: str
     priv grant: str
+    priv previous: str
+    priv scroll_review: bool
+    priv blocked: str
+    priv baseline: str
     priv provenance: str
 }
 
@@ -54,13 +70,57 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
        q[2] != std.enc.hex_str(std.crypto.sha256("${rows[0]}\n")) { fail Invalid {} }
     let h = rows[0].split("\t")
     if h.len() != 8 || h[0] != "E1" || h[1].len() != 2 || h[1] < "01" || h[1] > "20" || h[4] != "droid" { fail Invalid {} }
+    let previous = ""
+    let scroll_review = false
+    let blocked = ""
+    let baseline = ""
+    let overview = ""
+    let files = ""
+    if rows.len() >= 2 && rows[1].starts_with("B1\t") {
+        let pin = rows[1][3..rows[1].len()]
+        if rows.len() != 3 || rows[2] != "" || h[3] != "1" || pin.len() != 64 ||
+            std.enc.hex_str(std.enc.hex_decode_vec(pin)?) != pin { fail Invalid {} }
+        baseline = pin.clone()
+        overview = "<p>You chose this version on your computer. Its files aren't shown here, and the command can read all of them.</p>"
+        files = "<label>Project baseline · generation 1</label><code>$pin</code>"
+    } else if rows.len() >= 3 && (rows[1].starts_with("B2\t") || rows[1].starts_with("X2\t")) {
+        let version = rows[1].split("\t")
+        if h[3] != "2" || version.len() < 4 || version.len() > 5 || !fingerprint(version[1])? || !fingerprint(version[2])? ||
+           !fingerprint(version[3])? { fail Invalid {} }
+        baseline = version[1].clone()
+        previous = version[3].clone()
+        let note = if version.len() == 5 { version[4].clone() } else { "" }
+        let v = Versions {}
+        if version[0] == "X2" {
+            if rows.len() != 3 || rows[2] != "" { fail Invalid {} }
+            blocked = review_reason(note)
+        } else {
+            if note != "" && note != "text" && note != "lookalikes" { fail Invalid {} }
+            v = versions(rows, note == "lookalikes")?
+            if v.limited { blocked = review_reason("bounds") }
+        }
+        overview = v.overview.clone()
+        scroll_review = v.has_changes
+        files = "<label>Selected baseline</label><code>$baseline</code><label>Generation 2 · not a new baseline</label><code>${version[2]}</code><label>Previous approval</label><code>$previous</code>${v.full}"
+    } else {
+        scroll_review = true
+        overview = show_files(rows, 1, false)?
+        let modes = ""
+        for i in 1u64..rows.len()-1 {
+            let item = rows[i].split("\t")
+            modes.push("\n${escape(item[1])} ${show_hex(item[2])?}")
+        }
+        files = "<pre>Permissions$modes</pre>"
+    }
+    let command = plain(q[3])?
+    if baseline != "" && !text_limit(command) { blocked = "a command line is too long to review here" }
     let session = show_hex(h[5])?
     let rpc = show_hex(h[6])?
     let tool = show_hex(h[7])?
     let origin = "Droid · ${escape(h[1])} · ${escape(h[2])} · generation ${escape(h[3])}\nSession $session\nRequest $rpc\nTool $tool\nRevision ${q[1]}"
     let dir = show_hex(q[5])?
     let directory = if dir == "." { "/work" } else { "/work/$dir" }
-    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), files: show_files(rows, 1)?, grant: show_hex(q[6])?, provenance: origin }
+    Review { slot: h[1].clone(), directory, command: visible(command, true), raw_command: utf8_facts("Command", command), revision: q[1].clone(), overview, files, previous, scroll_review, blocked, baseline, grant: show_hex(q[6])?, provenance: origin }
 }
 
 priv fn identity(r: Review) -> str {
@@ -81,7 +141,9 @@ priv fn entries(fields: Vec<str>) -> Vec<Item> fails { std.Malformed, Invalid } 
     let queue: Vec<Item> = []
     if fields[2] != "" {
         let r = review(fields[2])?
-        queue.push(Item { slot: r.slot.clone(), state: fields[3].clone(), question: fields[2].clone() })
+        let successor = fields.len() >= 13 && fields[9] == "queue" && fields[10] == r.slot &&
+            fields[11] == "pending" && fields[3] == "applied"
+        if !successor { queue.push(Item { slot: r.slot.clone(), state: fields[3].clone(), question: fields[2].clone() }) }
     }
     if fields.len() > 9 {
         if fields[9] != "queue" || (fields.len()-10) % 3 != 0 { fail Invalid {} }
@@ -123,13 +185,31 @@ priv fn home(queue: Vec<Item>, history: bool) -> str fails { std.Malformed, Inva
     "<main class='dashboard'><div>$title$cards$link</div><div class='support'>$support$limits</div></main><footer>SSH, rearranged. Your agents stay quiet until they need you.</footer>"
 }
 
-priv fn inspect(r: Review) -> str {
-    let intro = "${identity(r)}<h1>Run this command?</h1><p>Droid will work in a private copy. Your original files stay untouched.</p>"
-    let scope = "<div class='permit'>${icon("shield")}<div><strong>One run, on this revision</strong><p>No automatic retries. Output limit: 1 GiB and 100,000 entries.</p></div></div>"
-    let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}</code></details>"
-    let content = "<label>Exact command · ${r.directory}</label>${actual_command(r)}<div class='inputs'>${r.files}</div>$proof$scope"
-    let buttons = "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
-    "<main class='focus'>${back()}$intro<article class='details'>$content</article>$buttons</main>"
+priv fn inspect(r: Review, allowed: bool, seen: bool) -> str {
+    let scope = "<div class='permit'>${icon("shield")}<p>This command can run once on this version. It can read or change the whole private copy, not your originals.</p></div>"
+    let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}\nOutput limit: 1 GiB and 100,000 entries</code>${r.raw_command}${r.files}</details>"
+    let warning = if r.blocked != "" {
+        "<div class='flag'>Read only</div><p>Incomplete review: ${r.blocked}. Review it on the trusted computer.</p>"
+    } else if !allowed {
+        "<div class='flag'>Read only</div><p>Check this baseline and the previous signed answer on your trusted computer before continuing.</p>"
+    } else { "" }
+    let buttons = ""
+    let topic = if r.previous == "" { "files" } else { "changes" }
+    if allowed {
+        let hint = if !r.scroll_review { "" } else {
+            let text = if seen { "Ready to approve" } else { "Reach the end of the $topic to approve." }
+            "<p id='review-status' role='status'>$text</p>"
+        }
+        let guard = if r.scroll_review { " aria-describedby='review-status'" } else { "" }
+        let disabled = if r.scroll_review && !seen { " disabled" } else { "" }
+        buttons = "<div class='review-bar'>$hint<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'$guard$disabled>Approve once</button></div></div>"
+    }
+    let end = if r.scroll_review && allowed { "<p id='review-end' tabindex='0'>End of $topic</p>" } else { "" }
+    let title = if r.previous == "" { "Run this command?" } else { "Run on this version?" }
+    let cmd = "<label>Exact command · ${r.directory}</label>${actual_command(r)}"
+    let intro = "${back()}${identity(r)}<h1>$title</h1>$cmd"
+    let content = "$warning<div class='inputs'>${r.overview}$end</div>$proof$scope"
+    "<main class='focus review'>$intro<article class='details'>$content</article>$buttons</main>"
 }
 
 priv struct Outcome {
@@ -140,7 +220,7 @@ priv struct Outcome {
     priv proof: bool
 }
 
-priv fn holding(reason: str) -> str {
+priv fn holding(reason: str, project: bool) -> str {
     let details = match reason {
         "size" => "The output exceeds 1 GiB.",
         "entries" => "The output exceeds the entry or directory depth limit.",
@@ -151,7 +231,12 @@ priv fn holding(reason: str) -> str {
         "changed" => "Someone edited the workspace during the run.",
         _ => "SHH could not safely publish the result.",
     }
-    "<p>$details It stays in the host’s <strong>output/</strong> folder until you remove this trial.</p>"
+    let location = if project {
+        "On the host, open this job’s output/ folder if present. Otherwise keep upper/ and scratch/ with the managed baseline. They are not a complete checkout."
+    } else {
+        "On the host, open output/ inside this job’s directory. Copy what you need into a new folder."
+    }
+    "<p>$details $location No automatic expiry. Removing this job discards its private files.</p>"
 }
 
 priv fn outcome(r: Review, value: Outcome) -> str {
@@ -178,18 +263,22 @@ priv fn outcome(r: Review, value: Outcome) -> str {
         "unavailable" => "Nothing ran. Ask Droid for a new request and review it again.",
         _ => if result == "accepted" { "Droid accepted the request. Completion is unconfirmed. Inspect the host’s output folder. Do not retry." } else { "Delivery is unconfirmed. Inspect the host’s workspace and logs. Do not retry." },
     }
+    let tests = if choice == "approve" && (state == "applied" || state == "held") {
+        "<h2>Command result</h2><p>Test counts not verified. Command completion does not mean tests passed.</p>"
+    } else { "" }
     let stamp = if state == "queued" { "Signed on this device" } else if proof { "Signed receipt verified" } else { "Signed host update" }
-    let heading = if state == "stale" { "Since you answered" } else if state == "held" { "Private output" } else { "Workspace result" }
+    let heading = if state == "stale" { "Since you answered" } else if state == "held" { "Private output" } else { "File changes" }
     let detail = if files != "" { "<h2>$heading</h2>$files" } else { "" }
     let receipt = "<div class='permit'>${icon("shield")}<div><strong>$stamp</strong><p>Revision ${r.revision[0..12]}</p></div></div>"
     let flag = if state == "stale" { "<div class='flag'>${icon("stop")}Answer refused</div>" } else { "" }
     let link = if state != "queued" { back() } else { "" }
-    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$detail$receipt</article></main>"
+    let check = if state == "unknown" { next("Check status", "status") } else { "" }
+    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$tests$detail$receipt</article>$check</main>"
 }
 
 priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     let f = data.split("\n")
-    if f.len() != 9 { fail Invalid {} }
+    if f.len() != 11 { fail Invalid {} }
     let event = f[0]
     let key = f[2]
     let fields = f[3].split("!")
@@ -208,11 +297,17 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     if event == "receipt" {
         let reply = f[7].split("!")
         if pending == "" || reply.len() != 7 || reply[0] != "R1" ||
-           f[7] != "R1!${reply[1]}!${reply[2]}!$pending" { fail Invalid {} }
+           f[7] != "R1!${reply[1]}!${reply[2]}!$pending" ||
+           (reply[1] == "applied" || reply[1] == "held") && reply[2] != reply[6] { fail Invalid {} }
         return "ok"
     }
     let receipt = f[5].split("!")
     let proof = receipt.len() == 7 && receipt[0] == "R1" && receipt[4] == key
+    // A later snapshot can settle an unknown receipt only for the same signed
+    // question, device and choice. It does not replace the original receipt.
+    let resolved = proof && receipt[1] == "unknown" && fields[2] == receipt[6] &&
+        fields[4] == receipt[5] && fields[5] == key && (fields[3] == "applied" ||
+        fields[3] == "held" || fields[3] == "stale" || fields[3] == "unavailable")
     let label = escape(f[1])
     let queue = entries(fields)?
     let selected = f[8]
@@ -222,7 +317,10 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
             if item.state != "pending" || item.question == "" { continue }
             let r = review(item.question)?
             if r.revision != selected { continue }
-            if event == "question" { return "${header(label)}${inspect(r)}" }
+            let allowed = r.blocked == "" && f[9] == r.baseline && previous_matches(r, receipt, proof, resolved && fields[3] == "applied")?
+            let seen = !r.scroll_review || f[10] == r.revision
+            if event == "question" { return "${header(label)}${inspect(r, allowed, seen)}" }
+            if !allowed || event == "approve" && !seen { fail Invalid {} }
             if proof && receipt[6] == item.question { fail Invalid {} }
             return "A1!$key!$event!${item.question}"
         }
@@ -235,21 +333,19 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     if pending != "" && (claim.len() != 4 || claim[1] != key) { fail Invalid {} }
     let q = if pending != "" { claim[3].clone() } else { receipt[6].clone() }
     let r = review(q)?
-    let state = if pending != "" { "queued" } else { receipt[1].clone() }
+    let state = if pending != "" { "queued" } else if resolved { fields[3].clone() } else { receipt[1].clone() }
     let choice = if pending != "" { claim[2].clone() } else { receipt[5].clone() }
     let result = if fields.len() >= 9 && fields[2] == q && state == "unknown" { fields[8].clone() }
         else if fields.len() >= 7 && fields[2] == q { fields[6].clone() } else { "" }
     let output = if state == "stale" { difference(q, fields, queue)? }
     else if state == "held" {
         let reason = if fields.len() >= 9 && fields[2] == q { fields[8].clone() } else { "" }
-        holding(reason)
+        holding(reason, r.baseline != "")
     }
     else if state == "applied" && choice == "approve" && result != "" {
-        if fields.len() < 9 || fields[8] != "complete" { "<p>Open the full workspace on the host. This result has no text preview.</p>" }
-        else if fields[7] == "" { "<p>The workspace is now empty.</p>" }
-        else { show_files(plain(fields[7])?.split("\n"), 0)? }
+        result_changes(q, fields)?
     } else { "" }
-    let view = outcome(r, Outcome { state, choice, result, files: output, proof })
+    let view = outcome(r, Outcome { state, choice, result, files: output, proof: proof && !resolved })
     "${header(label)}$view"
 }
 

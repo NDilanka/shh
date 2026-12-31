@@ -27,7 +27,7 @@ jobs:
       - name: Install Debian 13 build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates clang-19 curl git libssl-dev lld-19 perl pkg-config python3 util-linux zstd
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang-19 curl git libssl-dev lld-19 nodejs perl pkg-config python3 util-linux zstd
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -53,7 +53,7 @@ jobs:
           else
             make -j2 -f link/handshake/native.mk
           fi
-      - name: Build Linux programs and run the workspace tests
+      - name: Check Linux commands and phone decision Wasm
         run: |
           # Enrollment refuses root, including inside the runner container.
           work=$(mktemp -d)
@@ -65,4 +65,5 @@ jobs:
           chown -R nobody:nogroup "$work"
           cd "$work/src"
           setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
-            env PATH="$work/toolchain:$PATH" HOME="$work" BLOOD_DB="$work/db" BLOOD_CACHE_DIR="$work/cache" bash cli/check.sh
+            env PATH="$work/toolchain:$PATH" HOME="$work" BLOOD_DB="$work/db" BLOOD_CACHE_DIR="$work/cache" \
+            bash -ec 'bash cli/check.sh && node .github/check-phone.mjs build/decisions.wasm'
