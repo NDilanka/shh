@@ -46,6 +46,7 @@ async function post(body) {
 }
 
 export async function connect(api, mount) {
+  if (!navigator.serviceWorker.controller) throw Error('Offline shell unavailable');
   const fragment = location.hash.slice(1);
   history.replaceState(null, '', location.pathname);
   function storageFailed() {
@@ -57,7 +58,7 @@ export async function connect(api, mount) {
   const capacity = 2*1024*1024;
   const input = api.blood_alloc(capacity, 16);
   const output = api.blood_alloc(capacity, 16);
-  let row, selected = '', view = 'home', pairing = fragment;
+  let row, selected = '', recognized = '', view = 'home', pairing = fragment;
   function lastReply() {
     if (!row.verifiedAt) return 'No reply yet';
     const when = new Date(row.verifiedAt);
@@ -67,7 +68,7 @@ export async function connect(api, mount) {
   }
   function step(event, nonce, reply) {
     const data = enc.encode([event, lastReply(), row.key, row.snapshot,
-      row.queued?.body, row.receipt, nonce, reply, selected].join('\n'));
+      row.queued?.body, row.receipt, nonce, reply, selected, row.baseline, recognized].join('\n'));
     if (data.length > capacity) throw Error('Input too long');
     new Uint8Array(api.memory.buffer, input, data.length).set(data);
     const n = api.device(input, data.length, output, capacity);
@@ -103,15 +104,18 @@ export async function connect(api, mount) {
       catch { storageFailed(); return; }
       const enrolling = !row || row.pending;
       if (!row) {
-        const [pin, invite] = pairing.split('.');
+        const [pin, token, baseline = '', ...extra] = pairing.split('.');
+        if (extra.length) throw Error('Invalid invitation');
+        if (baseline) bytes(baseline, 32);
+        const invite = baseline ? token + '.' + baseline : token;
         if (!invite) throw Error('Pairing required');
         bytes(pin, 32);
-        bytes(invite, 24);
+        bytes(token, 24);
         const pair = await crypto.subtle.generateKey('Ed25519', false, ['sign','verify']);
         const key = hex(await crypto.subtle.exportKey('raw', pair.publicKey));
         // Persist before the host can consume the one-time invitation.
         try {
-          await save({key, secret:pair.privateKey, pin, pending:true});
+          await save({key, secret:pair.privateKey, pin, baseline, pending:true});
         } catch {
           storageFailed();
           return;
@@ -135,7 +139,7 @@ export async function connect(api, mount) {
       }
       draw();
       // A tailnet or loopback host can be reachable even when Chrome reports offline.
-      if (row.queued) {
+      if (row.queued && action !== 'status') {
         const proof = await post(row.queued.signed);
         const receipt = await verify(row.pin, proof);
         if (step('receipt', '', receipt) !== 'ok') throw Error('Invalid receipt');
@@ -156,7 +160,7 @@ export async function connect(api, mount) {
     else mount.textContent = 'Could not verify this device. Open a current pairing link from your computer.';
   }
   function home() {
-    selected = '';
+    selected = recognized = '';
     view = 'home';
     history.replaceState(null, '', location.pathname);
     dispatch('refresh').catch(failed);
@@ -170,7 +174,13 @@ export async function connect(api, mount) {
       else home();
       return;
     }
+    if (action === 'recognize' && view === 'question' && selected) {
+      recognized = selected;
+      draw();
+      return;
+    }
     if (action === 'question' || action === 'last') {
+      recognized = '';
       selected = button.dataset.request || '';
       view = action;
       history.pushState({detail:true}, '', '#request');
@@ -184,7 +194,5 @@ export async function connect(api, mount) {
   setInterval(() => {
     if (row?.queued) dispatch('retry').catch(failed);
   }, 4000);
-  await navigator.serviceWorker.register('/worker.js');
-  await navigator.serviceWorker.ready;
   await dispatch('pair').catch(failed);
 }

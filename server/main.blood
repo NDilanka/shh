@@ -1,7 +1,7 @@
 namespace server
 
-pub fn main() fails { std.os.Errno, std.sys.IoError, shh.Unavailable, std.Malformed, std.json.Bad, std.NotFound, crypto.Error, http.RouteConflict } {
-    provide { std.sys.Host, std.os.Libc, crypto.openssl.Sys, crypto.openssl.Live, shh.Trial, shh.Site } {
+pub fn main() fails { std.os.Errno, std.sys.IoError, shh.Unavailable, std.Malformed, crypto.Error, http.RouteConflict } {
+    provide { std.sys.Host, shh.Linux, std.os.Libc, crypto.openssl.Sys, crypto.openssl.Live, shh.Trial, shh.Site } {
         shh.trial()?
     }
 }

@@ -93,8 +93,16 @@ priv fn permission(msg: str, session: str) -> Permission fails { std.json.Bad, U
 
 pub fn initialize(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad, Unavailable } {
+    initialize_as(mut child, mut buf, cwd, "")?
+}
+
+priv fn initialize_as(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str, previous: str) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Unavailable } {
     let init = r#""type":"request","method":"droid.initialize_session","id":"1","params":{"machineId":"isolated","cwd":"/work","modelId":"custom:fixture","autonomyLevel":"off","autoRejectPermissionRequests":false}"#
-    rpc(mut child, std.text.replace(init, r#""/work""#, std.json.encode(cwd)))?
+    let request = if previous == "" { init.clone() } else {
+        std.text.replace(init, r#""params":{"#, "\"params\":{\"sessionId\":${std.json.encode(previous)},")
+    }
+    rpc(mut child, std.text.replace(request, r#""/work""#, std.json.encode(cwd)))?
     for _ in 0u64..128u64 {
         let msg = next(mut child, mut buf)?
         let obj = std.json.Cursor.new(msg)
@@ -105,7 +113,7 @@ pub fn initialize(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str
             if settings.field("autonomyLevel")?.as_str()? != "off" ||
                settings.field("modelId")?.as_str()? != "custom:fixture" { fail Unavailable {} }
             let session = r.field("sessionId")?.as_str()?
-            if session == "" { fail Unavailable {} }
+            if session == "" || previous != "" && session != previous { fail Unavailable {} }
             return session
         }
     }
@@ -114,8 +122,14 @@ pub fn initialize(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str
 
 pub fn begin(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str) -> Permission
     fails { std.sys.IoError, std.Malformed, std.json.Bad, Unavailable } {
-    let session = initialize(mut child, mut buf, cwd)?
-    rpc(mut child, r#""type":"request","method":"droid.add_user_message","id":"2","params":{"text":"Record isolated marker"}"#)?
+    ask(mut child, mut buf, cwd, "")?
+}
+
+priv fn ask(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cwd: str, previous: str) -> Permission
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Unavailable } {
+    let session = initialize_as(mut child, mut buf, cwd, previous)?
+    let prompt = if previous == "" { "Record isolated marker" } else { "Continue the isolated work" }
+    rpc(mut child, "\"type\":\"request\",\"method\":\"droid.add_user_message\",\"id\":\"2\",\"params\":{\"text\":${std.json.encode(prompt)}}")?
     for _ in 0u64..128u64 {
         let msg = next(mut child, mut buf)?
         let obj = std.json.Cursor.new(msg)
@@ -148,7 +162,10 @@ pub fn deliver(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, p: Permissi
             if !resolved || note.field("toolUseId")?.as_str()? != p.tool { fail Unavailable {} }
             outcome = if note.field("isError")?.as_bool()? { "error" } else { "completed" }
             record(run, outcome)?
-        } else if kind == "agent_turn_completed" && outcome != "" { return outcome }
+        } else if kind == "agent_turn_completed" && outcome != "" {
+            if std.sys.Fs.exists("$run/sessions")? { put("$run/turn-complete", p.session)? }
+            return outcome
+        }
         else if kind == "error" || kind == "agent_turn_completed" { fail Unavailable {} }
     }
     fail Unavailable {}
