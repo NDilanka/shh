@@ -39,6 +39,15 @@ pub fn plan_switch(run: str, n: u64) needs { std.sys.Fs }
     put("$run/switch", "${phase[1]}!${n+1}!${std.enc.hex_str(staged)}")?
 }
 
+pub fn retire_unclaimed(run: str) -> str needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    // Absence of a claim is not proof of non-delivery. Only a new exclusive gate
+    // can exclude both a prior grant and any worker still about to issue one.
+    std.sys.Fs.create_dir_mode("$run/gate", 0o700)?
+    std.os.sync_dir(run)?
+    "unavailable"
+}
+
 pub fn recover(run: str, dir: str, answer: str) -> str needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, std.Malformed } {
     let phase = std.sys.Fs.read_text("$run/phase")?.split("!")

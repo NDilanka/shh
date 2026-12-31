@@ -99,7 +99,7 @@ for(const [kind,action] of Object.entries(cases)){
     assert(snapshot[1]===nonce && snapshot[2]===q && snapshot[3]===status);
     if(['approve','rename','held','unknown','managed'].includes(kind))assert.equal(read(dir,'output/release.txt'),notes.trim());
     else assert(!exists(dir,'output/release.txt'));
-    const limits={unavailable:'type',tooLarge:'size',permission:'permission',managed:'changed',held:'changed',unknown:'accepted',deny:'none',expanded:'summary'};
+    const limits={unavailable:'type',tooLarge:'size',permission:'permission',managed:'changed',held:'changed',unknown:'accepted',deny:'none',expanded:'large'};
     const available=limits[kind]||(status==='stale'?'changed':'complete');
     assert.equal(snapshot[8],available);
     if(kind==='tooLarge')assert.equal(statSync(`${dir}/output/full`).size,1073741825);

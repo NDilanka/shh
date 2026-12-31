@@ -53,10 +53,11 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.45 Inter, system-ui, sans-serif;
+  font: 15px/1.45 system-ui, sans-serif;
   letter-spacing: -.015em;
   -webkit-font-smoothing: antialiased;
 }
+:root:not([data-device]) body { font-family: Inter, system-ui, sans-serif }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation }
 button:focus-visible { outline: 3px solid var(--sky); outline-offset: 3px }
 button:active { transform: translateY(1px) }

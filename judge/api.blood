@@ -63,7 +63,8 @@ priv fn dashboard(nonce: str) -> str needs { std.sys.Fs }
     let why = optional("$run/reason")
     if why != "" { return "$primary!$outcome!!$why!queue$extra" }
     if output is .Some(files) { return "$primary!$outcome!${std.enc.hex_str(files)}!complete!queue$extra" }
-    "$primary!$outcome!!summary!queue$extra"
+    let preview = std.sys.Fs.read_text("$run/preview") ?? "summary"
+    "$primary!$outcome!!$preview!queue$extra"
 }
 
 priv fn answer(text: str, q: str) -> str needs { std.sys.Fs, std.sys.Clock }

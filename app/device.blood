@@ -42,6 +42,9 @@ priv struct Review {
     priv revision: str
     priv files: str
     priv grant: str
+    priv previous: str
+    priv blocked: bool
+    priv baseline: str
     priv provenance: str
 }
 
@@ -54,13 +57,37 @@ priv fn review(question: str) -> Review fails { std.Malformed, Invalid } {
        q[2] != std.enc.hex_str(std.crypto.sha256("${rows[0]}\n")) { fail Invalid {} }
     let h = rows[0].split("\t")
     if h.len() != 8 || h[0] != "E1" || h[1].len() != 2 || h[1] < "01" || h[1] > "20" || h[4] != "droid" { fail Invalid {} }
+    let previous = ""
+    let blocked = false
+    let baseline = ""
+    let files = ""
+    if rows.len() >= 2 && rows[1].starts_with("B1\t") {
+        let pin = rows[1][3..rows[1].len()]
+        if rows.len() != 3 || rows[2] != "" || h[3] != "1" || pin.len() != 64 ||
+            std.enc.hex_str(std.enc.hex_decode_vec(pin)?) != pin { fail Invalid {} }
+        baseline = pin.clone()
+        files = "<label>Project baseline · generation 1</label><code>$pin</code><p>No changes since import. The command can read the entire project.</p>"
+    } else if rows.len() >= 3 && (rows[1].starts_with("B2\t") || rows[1].starts_with("X2\t")) {
+        let version = rows[1].split("\t")
+        if h[3] != "2" || version.len() != 4 || !fingerprint(version[1])? || !fingerprint(version[2])? ||
+           !fingerprint(version[3])? { fail Invalid {} }
+        baseline = version[1].clone()
+        previous = version[3].clone()
+        blocked = version[0] == "X2"
+        if blocked && (rows.len() != 3 || rows[2] != "") { fail Invalid {} }
+        let info = if blocked { "" } else { versions(rows)? }
+        files = "<label>Selected baseline</label><code>$baseline</code><label>Generation 2 · not a new baseline</label><code>${version[2]}</code>$info"
+    } else {
+        files = show_files(rows, 1)?
+    }
+    if baseline != "" && !clear_text(plain(q[3])?, false) { blocked = true }
     let session = show_hex(h[5])?
     let rpc = show_hex(h[6])?
     let tool = show_hex(h[7])?
     let origin = "Droid · ${escape(h[1])} · ${escape(h[2])} · generation ${escape(h[3])}\nSession $session\nRequest $rpc\nTool $tool\nRevision ${q[1]}"
     let dir = show_hex(q[5])?
     let directory = if dir == "." { "/work" } else { "/work/$dir" }
-    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), files: show_files(rows, 1)?, grant: show_hex(q[6])?, provenance: origin }
+    Review { slot: h[1].clone(), directory, command: show_hex(q[3])?, revision: q[1].clone(), files, previous, blocked, baseline, grant: show_hex(q[6])?, provenance: origin }
 }
 
 priv fn identity(r: Review) -> str {
@@ -81,7 +108,9 @@ priv fn entries(fields: Vec<str>) -> Vec<Item> fails { std.Malformed, Invalid } 
     let queue: Vec<Item> = []
     if fields[2] != "" {
         let r = review(fields[2])?
-        queue.push(Item { slot: r.slot.clone(), state: fields[3].clone(), question: fields[2].clone() })
+        let successor = fields.len() >= 13 && fields[9] == "queue" && fields[10] == r.slot &&
+            fields[11] == "pending" && fields[3] == "applied"
+        if !successor { queue.push(Item { slot: r.slot.clone(), state: fields[3].clone(), question: fields[2].clone() }) }
     }
     if fields.len() > 9 {
         if fields[9] != "queue" || (fields.len()-10) % 3 != 0 { fail Invalid {} }
@@ -123,13 +152,22 @@ priv fn home(queue: Vec<Item>, history: bool) -> str fails { std.Malformed, Inva
     "<main class='dashboard'><div>$title$cards$link</div><div class='support'>$support$limits</div></main><footer>SSH, rearranged. Your agents stay quiet until they need you.</footer>"
 }
 
-priv fn inspect(r: Review) -> str {
+priv fn inspect(r: Review, allowed: bool, recognized: bool) -> str {
     let intro = "${identity(r)}<h1>Run this command?</h1><p>Droid will work in a private copy. Your original files stay untouched.</p>"
     let scope = "<div class='permit'>${icon("shield")}<div><strong>One run, on this revision</strong><p>No automatic retries. Output limit: 1 GiB and 100,000 entries.</p></div></div>"
     let proof = "<details><summary>Request details</summary><code>${r.provenance}\nGrant: ${r.grant}</code></details>"
     let content = "<label>Exact command · ${r.directory}</label>${actual_command(r)}<div class='inputs'>${r.files}</div>$proof$scope"
-    let buttons = "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
-    "<main class='focus'>${back()}$intro<article class='details'>$content</article>$buttons</main>"
+    let warning = if r.blocked {
+        "<div class='flag'>Read only</div><p>SHH cannot show the full request safely. Review the project and command on the trusted computer.</p>"
+    } else if !allowed {
+        "<div class='flag'>Read only</div><p>Check this baseline and the previous signed answer on your trusted computer before continuing.</p>"
+    } else { "" }
+    let buttons = if !allowed { "" } else if r.previous != "" && !recognized {
+        "<p>Your last approval ended after one run.</p><button class='secondary wide' data-action='recognize'>I recognize this version</button>"
+    } else {
+        "<div class='actions'><button class='secondary' data-action='deny'>Deny</button><button class='primary' data-action='approve'>Approve once</button></div>"
+    }
+    "<main class='focus'>${back()}$intro$warning<article class='details'>$content</article>$buttons</main>"
 }
 
 priv struct Outcome {
@@ -140,7 +178,7 @@ priv struct Outcome {
     priv proof: bool
 }
 
-priv fn holding(reason: str) -> str {
+priv fn holding(reason: str, project: bool) -> str {
     let details = match reason {
         "size" => "The output exceeds 1 GiB.",
         "entries" => "The output exceeds the entry or directory depth limit.",
@@ -151,7 +189,12 @@ priv fn holding(reason: str) -> str {
         "changed" => "Someone edited the workspace during the run.",
         _ => "SHH could not safely publish the result.",
     }
-    "<p>$details It stays in the host’s <strong>output/</strong> folder until you remove this trial.</p>"
+    let location = if project {
+        "On the host, open this job’s output/ folder if present. Otherwise keep upper/ and scratch/ with the managed baseline. They are not a complete checkout."
+    } else {
+        "On the host, open output/ inside this job’s directory. Copy what you need into a new folder."
+    }
+    "<p>$details $location No automatic expiry. Removing this job discards its private files.</p>"
 }
 
 priv fn outcome(r: Review, value: Outcome) -> str {
@@ -178,18 +221,22 @@ priv fn outcome(r: Review, value: Outcome) -> str {
         "unavailable" => "Nothing ran. Ask Droid for a new request and review it again.",
         _ => if result == "accepted" { "Droid accepted the request. Completion is unconfirmed. Inspect the host’s output folder. Do not retry." } else { "Delivery is unconfirmed. Inspect the host’s workspace and logs. Do not retry." },
     }
+    let tests = if choice == "approve" && (state == "applied" || state == "held") {
+        "<h2>Command result</h2><p>Test counts not verified. Command completion does not mean tests passed.</p>"
+    } else { "" }
     let stamp = if state == "queued" { "Signed on this device" } else if proof { "Signed receipt verified" } else { "Signed host update" }
-    let heading = if state == "stale" { "Since you answered" } else if state == "held" { "Private output" } else { "Workspace result" }
+    let heading = if state == "stale" { "Since you answered" } else if state == "held" { "Private output" } else { "File changes" }
     let detail = if files != "" { "<h2>$heading</h2>$files" } else { "" }
     let receipt = "<div class='permit'>${icon("shield")}<div><strong>$stamp</strong><p>Revision ${r.revision[0..12]}</p></div></div>"
     let flag = if state == "stale" { "<div class='flag'>${icon("stop")}Answer refused</div>" } else { "" }
     let link = if state != "queued" { back() } else { "" }
-    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$detail$receipt</article></main>"
+    let check = if state == "unknown" { next("Check status", "status") } else { "" }
+    "<main class='focus'>$link$flag<h1>$title</h1><p>$body</p><article class='details result-card'>${identity(r)}${actual_command(r)}$tests$detail$receipt</article>$check</main>"
 }
 
 priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     let f = data.split("\n")
-    if f.len() != 9 { fail Invalid {} }
+    if f.len() != 11 { fail Invalid {} }
     let event = f[0]
     let key = f[2]
     let fields = f[3].split("!")
@@ -213,6 +260,11 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     }
     let receipt = f[5].split("!")
     let proof = receipt.len() == 7 && receipt[0] == "R1" && receipt[4] == key
+    // A later snapshot can settle an unknown receipt only for the same signed
+    // question, device and choice. It does not replace the original receipt.
+    let resolved = proof && receipt[1] == "unknown" && fields[2] == receipt[6] &&
+        fields[4] == receipt[5] && fields[5] == key && (fields[3] == "applied" ||
+        fields[3] == "held" || fields[3] == "stale" || fields[3] == "unavailable")
     let label = escape(f[1])
     let queue = entries(fields)?
     let selected = f[8]
@@ -222,7 +274,10 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
             if item.state != "pending" || item.question == "" { continue }
             let r = review(item.question)?
             if r.revision != selected { continue }
-            if event == "question" { return "${header(label)}${inspect(r)}" }
+            let allowed = !r.blocked && f[9] == r.baseline && previous_matches(r, receipt, proof, resolved && fields[3] == "applied")?
+            let recognized = r.previous == "" || f[10] == r.revision
+            if event == "question" { return "${header(label)}${inspect(r, allowed, recognized)}" }
+            if !allowed || !recognized { fail Invalid {} }
             if proof && receipt[6] == item.question { fail Invalid {} }
             return "A1!$key!$event!${item.question}"
         }
@@ -235,21 +290,19 @@ priv fn handle(data: str) -> str fails { Invalid, std.Malformed } {
     if pending != "" && (claim.len() != 4 || claim[1] != key) { fail Invalid {} }
     let q = if pending != "" { claim[3].clone() } else { receipt[6].clone() }
     let r = review(q)?
-    let state = if pending != "" { "queued" } else { receipt[1].clone() }
+    let state = if pending != "" { "queued" } else if resolved { fields[3].clone() } else { receipt[1].clone() }
     let choice = if pending != "" { claim[2].clone() } else { receipt[5].clone() }
     let result = if fields.len() >= 9 && fields[2] == q && state == "unknown" { fields[8].clone() }
         else if fields.len() >= 7 && fields[2] == q { fields[6].clone() } else { "" }
     let output = if state == "stale" { difference(q, fields, queue)? }
     else if state == "held" {
         let reason = if fields.len() >= 9 && fields[2] == q { fields[8].clone() } else { "" }
-        holding(reason)
+        holding(reason, r.baseline != "")
     }
     else if state == "applied" && choice == "approve" && result != "" {
-        if fields.len() < 9 || fields[8] != "complete" { "<p>Open the full workspace on the host. This result has no text preview.</p>" }
-        else if fields[7] == "" { "<p>The workspace is now empty.</p>" }
-        else { show_files(plain(fields[7])?.split("\n"), 0)? }
+        result_changes(q, fields)?
     } else { "" }
-    let view = outcome(r, Outcome { state, choice, result, files: output, proof })
+    let view = outcome(r, Outcome { state, choice, result, files: output, proof: proof && !resolved })
     "${header(label)}$view"
 }
 
