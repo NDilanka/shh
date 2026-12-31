@@ -1,13 +1,13 @@
 namespace testpairs
 
-priv layer TestPairs: std.sys.Unix needs { std.sys.Unix, std.sys.Net, PeerName } {
+pub layer TestPairs: std.sys.Unix needs { std.sys.Unix, std.sys.Net, PeerName } {
     fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
         if std.os.target() == .Windows { loopback_pair()? } else { std.sys.Unix.pair()? }
     }
     ..
 }
 
-priv extern service PeerName {
+pub extern service PeerName {
     @target(os: "windows")
     fn peer(sock: u64, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 = "getpeername";
 }

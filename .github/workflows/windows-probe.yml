@@ -2,7 +2,7 @@ name: Windows Blood probe
 
 on:
   push:
-    branches: [droid/windows-blood-probe]
+    branches: [droid/windows-blood-probe, droid/windows-pump]
     paths: ['win/**', 'link/quic/**', 'link/handshake/**', '.github/workflows/windows-probe.yml']
 
 permissions:
@@ -82,9 +82,12 @@ jobs:
           $env:INCLUDE = "$native\include;$env:INCLUDE"
           $env:LIB = "$native\lib;$env:LIB"
           blood pkg fetch
-          blood check link/handshake/ link/quic/
-          blood lint link/handshake/ link/quic/
+          # Blood rejects service wiring in tests behind a false Linux-only guard.
+          $portable = Get-ChildItem link/handshake/*.blood -Exclude package.blood,enroll_tests.blood,live_tests.blood,store_tests.blood
+          blood check $portable.FullName link/quic/ win/pump/
+          blood lint $portable.FullName link/quic/ win/pump/
           blood test --engine native link/handshake/identity_tests.blood
+          blood test --engine native win/pump/
           Copy-Item blood-src/pkg/quic/conn_tests.blood,blood-src/pkg/quic/endpoint_tests.blood,win/verification_tests.blood link/quic/
           blood test --engine native -k 'live loopback UDP IPv4' link/quic/endpoint_tests.blood
           blood test --engine native link/quic/verification_tests.blood

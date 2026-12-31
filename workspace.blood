@@ -1,5 +1,6 @@
 Workspace {
     members: [
+        "win/pump",
         "link/testpairs",
         "app",
         "cli",
