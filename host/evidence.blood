@@ -31,7 +31,7 @@ pub fn evidence(root: str) -> str needs { std.sys.Fs }
     for path in paths {
         let source = "$root/$path"
         let st = std.sys.Fs.stat(source)?
-        let mode = "0${st.mode / 64 % 8}${st.mode / 8 % 8}${st.mode % 8}"
+        let mode = file_mode(st)
         let name = std.enc.hex_str(path)
         if st.kind is .Dir { rows.push("D\t$mode\t$name\n") }
         else {

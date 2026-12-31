@@ -1,13 +1,25 @@
-import {statfsSync,statSync,writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {join} from 'node:path';
+import {mkdirSync,statfsSync,statSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {randomBytes} from 'node:crypto';
 import assert from 'node:assert/strict';
-import {fixture,launch,device,post,pair,clean,exists} from './harness.mjs';
+import {fixture,hostBinary,launch,device,post,pair,clean,exists} from './harness.mjs';
 import {model} from './model.mjs';
 
 const fs=statfsSync(tmpdir());
 assert(fs.type===0x01021994 && fs.bsize*fs.blocks===4194304,
   'Requires an isolated private 4 MiB tmpfs as TMPDIR');
+const project=fixture();
+try{
+  mkdirSync(join(project,'source'),{mode:0o700});
+  mkdirSync(join(project,'state'),{mode:0o700});
+  writeFileSync(join(project,'source/input'),'trial');
+  const input=spawnSync(hostBinary,['--import',join(project,'source')],{cwd:join(project,'state')});
+  assert.notEqual(input.status,0);
+  assert(!exists(project,'state/workspace')&&!exists(project,'state/question'));
+  console.log('low space refused before project import');
+}finally{await clean(project)}
 const before=fixture();
 const fill=await model(before);
 try{
