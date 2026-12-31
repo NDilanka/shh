@@ -44,7 +44,8 @@ priv fn changed_files(before: Vec<str>, after: Vec<str>) -> str fails { Invalid,
             else { "Changed" }
         let first = if old && a.len() == 4 { plain(a[3])? } else { "" }
         let second = if new && b.len() == 4 { plain(b[3])? } else { "" }
-        html.push("<div class='file'><label>$path <small>$mode</small></label>${lines_changed(first, second)}</div>")
+        let tone = if !new || old && a[1] != b[1] { "removed" } else { "added" }
+        html.push("<div class='file'><code class='$tone'>$mode · $path</code>${lines_changed(first, second)}</div>")
     }
     html
 }
@@ -90,4 +91,34 @@ test "changed lines preserve order, empties and markup as text" {
 test "a mixed file replacement is compared to the signed tree" {
     let diff = changed_files(["E1", "F\t0600\t61\t61", "F\t0644\t62\t62", ""], ["F\t0600\t62\t62", "F\t0600\t63\t63", ""])?
     assert diff.contains("Removed") && diff.contains("Added") && diff.contains("0644 → 0600")
+}
+
+priv fn project_changes(rows: str) -> str fails { std.Malformed, Invalid } {
+    let html = ""
+    for row in rows.split("\n") {
+        if row == "" { continue }
+        let f = row.split("\t")
+        if f.len() != 4 { fail Invalid {} }
+        let name = show_hex(f[3])?
+        let mode = if f[1] == f[2] || f[1] == "" || f[2] == "" { "" }
+            else { " · ${escape(f[1])} → ${escape(f[2])}" }
+        let kind = if f[0] == "Removed" || mode != "" { "removed" } else { "added" }
+        html.push("<div class='file'><code class='$kind'>${escape(f[0])}$mode\n$name</code></div>")
+    }
+    html
+}
+
+priv fn result_changes(q: str, fields: Vec<str>) -> str fails { std.Malformed, Invalid } {
+    if fields.len() < 9 || fields[2] != q || !(fields[8] == "complete" || fields[8] == "changes") {
+        return "<p>No full comparison is available here. Check the managed workspace on the host.</p>"
+    }
+    let raw = plain(fields[7])?
+    let changes = if fields[8] == "changes" { project_changes(raw)? } else {
+        changed_files(plain(q.split("|")[4])?.split("\n"), raw.split("\n"))?
+    }
+    if changes == "" { return "<p>No file changes observed.</p>" }
+    let more = if fields[8] == "changes" { "<p>Paths and modes only. Open the managed workspace for contents.</p>" }
+        else if raw == "" { "<p>The workspace is now empty.</p>" }
+        else { "<details><summary>All resulting files</summary>${show_files(raw.split("\n"), 0)?}</details>" }
+    "<p>Check for edits outside your request.</p>$changes$more"
 }

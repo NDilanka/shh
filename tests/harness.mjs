@@ -18,9 +18,9 @@ export async function until(fn, timeout=10000){
   do { if(await fn())return; await delay(50) }while(Date.now()<end);
   throw Error('Condition did not become true');
 }
-export async function launch(dir){
+export async function launch(dir,args=['--fixture']){
   assert(process.env.SHH_BWRAP&&process.env.SHH_DROID);
-  const p=spawn(hostBinary,['--fixture'],{
+  const p=spawn(hostBinary,args,{
     cwd:dir,stdio:['ignore','ignore','inherit'],env:{...process.env,SHH_DATA:dir,SHH_PUBLIC:resolve('public')},
   });
   hosts.add(p);

@@ -1,4 +1,4 @@
-const shell = 'shh-local-3';
+const shell = 'shh-local-4';
 const assets = ['/','/browser.js','/device.js','/style.css','/decisions.wasm','/fonts/inter.woff2'];
 self.addEventListener('install', e => e.waitUntil(caches.open(shell).then(c => c.addAll(assets))));
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
